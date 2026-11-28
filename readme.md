@@ -1901,9 +1901,15 @@ whether to refresh context, start a model turn, or show an alert. Creating a
 watch alone does not guarantee a Grok or ChatGPT alert.
 
 The default `/mcp` endpoint exposes `get_work_overview`, `start_new_agent`,
-`message_existing_agent`, `close_agent`, `get_agent_result`,
+`fork_agent`, `message_existing_agent`, `close_agent`, `get_agent_result`,
 `read_agent_reply`, `configure_notifications`, `switch_tmux_focus`,
 `save_memory`, `get_memory`, `search_memories`, and `delete_memory`.
+
+`fork_agent` takes the source agent's `pane_id` and a `prompt`. It forks the
+source's session as `slopctl fork` does, so the new agent runs the same backend
+and account in the source's working directory with a copy of its conversation,
+then sends the fork the prompt through the same mailbox as `start_new_agent`.
+The source pane receives nothing.
 
 `get_work_overview` shortens replies to excerpts and sets
 `latest_reply_truncated` when it did. `read_agent_reply` returns the complete
