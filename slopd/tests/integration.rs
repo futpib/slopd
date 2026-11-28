@@ -4314,6 +4314,186 @@ fn notification_non_idle_does_not_unstick() {
     kill_slopd(slopd);
 }
 
+/// Regression: after a turn's Stop, Claude runs helper agents of its own (the
+/// next-prompt suggestion at once, the recap a few minutes later). Each fires
+/// a SubagentStop with no SubagentStart and an empty agent_type, and nothing
+/// follows it. slopd used to read that as the parent resuming, so idle panes
+/// reported busy_processing until their next prompt.
+#[test]
+fn helper_subagent_stop_after_turn_keeps_pane_ready() {
+    build_bin("slopd");
+    build_bin("slopctl");
+
+    let Some(env) = TestEnv::new(Some(&["sleep", "infinity"])) else {
+        eprintln!("skipping: tmux not found");
+        return;
+    };
+
+    let slopd = env.spawn_slopd();
+
+    let run_output = env.slopctl(&["run"]);
+    assert!(
+        run_output.status.success(),
+        "slopctl run failed: {:?}",
+        run_output
+    );
+    let pane_id = String::from_utf8_lossy(&run_output.stdout)
+        .trim()
+        .to_string();
+
+    let base = |hook: &str| {
+        format!(
+            r#"{{"session_id":"s1","hook_event_name":"{}","transcript_path":"/dev/null","cwd":"/tmp"}}"#,
+            hook
+        )
+    };
+    let helper_stop = r#"{"session_id":"s1","hook_event_name":"SubagentStop","agent_id":"a83027a9a8ed62b0c","agent_type":"","stop_hook_active":false,"transcript_path":"/dev/null","cwd":"/tmp"}"#;
+
+    for (hook, payload, state, detailed) in [
+        (
+            "SessionStart",
+            base("SessionStart"),
+            libslop::PaneState::Ready,
+            libslop::PaneDetailedState::Ready,
+        ),
+        (
+            "UserPromptSubmit",
+            base("UserPromptSubmit"),
+            libslop::PaneState::Busy,
+            libslop::PaneDetailedState::BusyProcessing,
+        ),
+        (
+            "Stop",
+            base("Stop"),
+            libslop::PaneState::Ready,
+            libslop::PaneDetailedState::Ready,
+        ),
+        (
+            "SubagentStop",
+            helper_stop.to_string(),
+            libslop::PaneState::Ready,
+            libslop::PaneDetailedState::Ready,
+        ),
+        // A real subagent still hands the turn back to its parent.
+        (
+            "UserPromptSubmit",
+            base("UserPromptSubmit"),
+            libslop::PaneState::Busy,
+            libslop::PaneDetailedState::BusyProcessing,
+        ),
+        (
+            "SubagentStart",
+            base("SubagentStart"),
+            libslop::PaneState::Busy,
+            libslop::PaneDetailedState::BusySubagent,
+        ),
+        (
+            "SubagentStop",
+            base("SubagentStop"),
+            libslop::PaneState::Busy,
+            libslop::PaneDetailedState::BusyProcessing,
+        ),
+    ] {
+        assert_state_after_hook(&env, &pane_id, hook, &payload, state, detailed);
+    }
+
+    kill_slopd(slopd);
+}
+
+/// Regression: Claude compacts an idle session on its own before the prompt
+/// cache expires ("Compacted while idle"), and /compact runs between turns.
+/// Claude 2.1.332 fires PreCompact, the summarizer's SubagentStop, SessionStart
+/// and PostCompact with no turn around them and no Stop after, so the pane must
+/// end ready. A compaction inside a turn still resumes the turn.
+#[test]
+fn idle_compaction_returns_pane_to_ready() {
+    build_bin("slopd");
+    build_bin("slopctl");
+
+    let Some(env) = TestEnv::new(Some(&["sleep", "infinity"])) else {
+        eprintln!("skipping: tmux not found");
+        return;
+    };
+
+    let slopd = env.spawn_slopd();
+
+    let run_output = env.slopctl(&["run"]);
+    assert!(
+        run_output.status.success(),
+        "slopctl run failed: {:?}",
+        run_output
+    );
+    let pane_id = String::from_utf8_lossy(&run_output.stdout)
+        .trim()
+        .to_string();
+
+    let base = |hook: &str| {
+        format!(
+            r#"{{"session_id":"s1","hook_event_name":"{}","transcript_path":"/dev/null","cwd":"/tmp"}}"#,
+            hook
+        )
+    };
+
+    for (hook, state, detailed) in [
+        (
+            "SessionStart",
+            libslop::PaneState::Ready,
+            libslop::PaneDetailedState::Ready,
+        ),
+        // Idle compaction.
+        (
+            "PreCompact",
+            libslop::PaneState::Busy,
+            libslop::PaneDetailedState::BusyCompacting,
+        ),
+        (
+            "SubagentStop",
+            libslop::PaneState::Busy,
+            libslop::PaneDetailedState::BusyCompacting,
+        ),
+        (
+            "SessionStart",
+            libslop::PaneState::Ready,
+            libslop::PaneDetailedState::Ready,
+        ),
+        (
+            "PostCompact",
+            libslop::PaneState::Ready,
+            libslop::PaneDetailedState::Ready,
+        ),
+        // Compaction inside a turn.
+        (
+            "UserPromptSubmit",
+            libslop::PaneState::Busy,
+            libslop::PaneDetailedState::BusyProcessing,
+        ),
+        (
+            "PreCompact",
+            libslop::PaneState::Busy,
+            libslop::PaneDetailedState::BusyCompacting,
+        ),
+        (
+            "SubagentStop",
+            libslop::PaneState::Busy,
+            libslop::PaneDetailedState::BusyCompacting,
+        ),
+        (
+            "PostCompact",
+            libslop::PaneState::Busy,
+            libslop::PaneDetailedState::BusyProcessing,
+        ),
+        (
+            "Stop",
+            libslop::PaneState::Ready,
+            libslop::PaneDetailedState::Ready,
+        ),
+    ] {
+        assert_state_after_hook(&env, &pane_id, hook, &base(hook), state, detailed);
+    }
+
+    kill_slopd(slopd);
+}
+
 #[test]
 fn pane_state_preserves_last_known_state_on_slopd_restart() {
     build_bin("slopd");

@@ -325,6 +325,8 @@ enum PaneStateEvent<'a> {
     Hook {
         event: &'a str,
         notification_type: Option<&'a str>,
+        /// Whether the compaction a PostCompact closes began on a ready pane.
+        compaction_began_ready: bool,
     },
     /// A transcript record was observed.
     TranscriptRecord {
@@ -348,7 +350,8 @@ fn reduce_pane_state(
         PaneStateEvent::Hook {
             event,
             notification_type,
-        } => reduce_hook_event(event, *notification_type),
+            compaction_began_ready,
+        } => reduce_hook_event(current, event, *notification_type, *compaction_began_ready),
 
         PaneStateEvent::TranscriptRecord {
             backend: libslop::Backend::Codex,
@@ -396,7 +399,7 @@ fn reduce_pane_state(
                             None
                         }
                     });
-                    hook_event.and_then(|e| reduce_hook_event(e, None))
+                    hook_event.and_then(|e| reduce_hook_event(current, e, None, false))
                 }
 
                 // `system` with `subtype: "turn_duration"` marks the end of a turn —
@@ -426,10 +429,14 @@ fn reduce_pane_state(
     }
 }
 
-/// Map a hook event name to the resulting detailed state.
+/// Map a hook event name to the resulting detailed state. `current` is the
+/// pane's state before the hook; `compaction_began_ready` says whether the
+/// compaction a PostCompact closes started on a ready pane.
 fn reduce_hook_event(
+    current: &libslop::PaneDetailedState,
     event: &str,
     notification_type: Option<&str>,
+    compaction_began_ready: bool,
 ) -> Option<libslop::PaneDetailedState> {
     match event {
         "SessionStart" => Some(libslop::PaneDetailedState::Ready),
@@ -440,8 +447,24 @@ fn reduce_hook_event(
         "PermissionRequest" => Some(libslop::PaneDetailedState::AwaitingInputPermission),
         "PermissionDenied" => Some(libslop::PaneDetailedState::BusyProcessing),
         "SubagentStart" => Some(libslop::PaneDetailedState::BusySubagent),
-        "SubagentStop" | "ElicitationResult" => Some(libslop::PaneDetailedState::BusyProcessing),
+        // A SubagentStop on a ready pane has no turn to resume. Claude runs
+        // helper agents of its own after a turn is over (the next-prompt
+        // suggestion right after Stop, the recap a few minutes later); they
+        // fire SubagentStop with no SubagentStart and an empty agent_type, and
+        // nothing follows them, so resuming left idle panes busy until their
+        // next prompt. Compaction's summarizer is one too, and its PostCompact
+        // decides how the compaction ends.
+        "SubagentStop" => (!matches!(
+            current,
+            libslop::PaneDetailedState::Ready | libslop::PaneDetailedState::BusyCompacting
+        ))
+        .then_some(libslop::PaneDetailedState::BusyProcessing),
+        "ElicitationResult" => Some(libslop::PaneDetailedState::BusyProcessing),
         "PreCompact" => Some(libslop::PaneDetailedState::BusyCompacting),
+        // Compaction returns the pane to what it interrupted. Claude compacts
+        // idle sessions on its own before the prompt cache expires, and no Stop
+        // follows that, so a compaction that began on a ready pane ends ready.
+        "PostCompact" if compaction_began_ready => Some(libslop::PaneDetailedState::Ready),
         "PostCompact" => Some(libslop::PaneDetailedState::BusyProcessing),
         "Elicitation" => Some(libslop::PaneDetailedState::AwaitingInputElicitation),
         // Claude fires Notification with notification_type "idle_prompt"
@@ -1006,6 +1029,9 @@ struct PaneState {
     /// Grok client-local commands such as `/compact` have a turn but omit the
     /// normal UserPromptSubmit hook and its prompt id.
     grok_unbound_prompt_active: std::sync::atomic::AtomicBool,
+    /// Set by a Claude PreCompact that found the pane ready (an idle or
+    /// between-turn compaction), consumed by the matching PostCompact.
+    compaction_began_ready: std::sync::atomic::AtomicBool,
     /// One ACP prompt waiting for Grok's native queue or submit acknowledgement.
     grok_pending_prompt: std::sync::Mutex<Option<String>>,
     /// Set just before slopd injects its own "continue" prompt, so the
@@ -1045,6 +1071,7 @@ impl PaneState {
             codex_failure: std::sync::Mutex::new(None),
             grok_active_prompt_id: std::sync::Mutex::new(None),
             grok_unbound_prompt_active: std::sync::atomic::AtomicBool::new(false),
+            compaction_began_ready: std::sync::atomic::AtomicBool::new(false),
             grok_pending_prompt: std::sync::Mutex::new(None),
             expecting_auto_continue: std::sync::atomic::AtomicBool::new(false),
             runtime: std::sync::Mutex::new(PaneRuntime::default()),
@@ -6132,12 +6159,24 @@ async fn handle_request(
             // Unified state transition via reducer.
             {
                 if !stale_grok_terminal {
-                    let current = panes
-                        .get_or_insert(pane)
-                        .detailed_state
-                        .lock()
-                        .unwrap()
-                        .clone();
+                    let pane_state = panes.get_or_insert(pane);
+                    let current = pane_state.detailed_state.lock().unwrap().clone();
+                    // Grok's /compact is a turn of its own that ends in Stop,
+                    // so only Claude panes return to ready on PostCompact.
+                    let compaction_began_ready = match event.as_str() {
+                        "PreCompact" => {
+                            pane_state.compaction_began_ready.store(
+                                hook_backend == libslop::Backend::Claude
+                                    && current == libslop::PaneDetailedState::Ready,
+                                std::sync::atomic::Ordering::Release,
+                            );
+                            false
+                        }
+                        "PostCompact" => pane_state
+                            .compaction_began_ready
+                            .swap(false, std::sync::atomic::Ordering::AcqRel),
+                        _ => false,
+                    };
                     if let Some(new_state) = reduce_pane_state(
                         &current,
                         &PaneStateEvent::Hook {
@@ -6145,6 +6184,7 @@ async fn handle_request(
                             notification_type: payload
                                 .get("notification_type")
                                 .and_then(|v| v.as_str()),
+                            compaction_began_ready,
                         },
                     ) {
                         set_hook_detailed_state(
@@ -8542,17 +8582,52 @@ mod tests {
 
     #[test]
     fn grok_hook_states_cover_native_cancellation_and_permission_notification() {
+        let busy = libslop::PaneDetailedState::BusyProcessing;
         assert_eq!(
-            reduce_hook_event("StopCancelled", None),
+            reduce_hook_event(&busy, "StopCancelled", None, false),
             Some(libslop::PaneDetailedState::Ready)
         );
         assert_eq!(
-            reduce_hook_event("PermissionDenied", None),
+            reduce_hook_event(&busy, "PermissionDenied", None, false),
             Some(libslop::PaneDetailedState::BusyProcessing)
         );
         assert_eq!(
-            reduce_hook_event("Notification", Some("permission_prompt")),
+            reduce_hook_event(&busy, "Notification", Some("permission_prompt"), false),
             Some(libslop::PaneDetailedState::AwaitingInputPermission)
+        );
+    }
+
+    #[test]
+    fn subagent_stop_resumes_a_turn_but_never_wakes_a_ready_pane() {
+        use libslop::PaneDetailedState as S;
+        for current in [S::BusySubagent, S::BusyProcessing, S::BusyToolUse] {
+            assert_eq!(
+                reduce_hook_event(&current, "SubagentStop", None, false),
+                Some(S::BusyProcessing),
+                "SubagentStop from {current:?}"
+            );
+        }
+        // Claude's own helper agents: the prompt suggestion and the recap stop
+        // after the turn has ended, the summarizer during compaction.
+        for current in [S::Ready, S::BusyCompacting] {
+            assert_eq!(
+                reduce_hook_event(&current, "SubagentStop", None, false),
+                None,
+                "SubagentStop from {current:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn post_compact_returns_to_the_state_compaction_interrupted() {
+        use libslop::PaneDetailedState as S;
+        assert_eq!(
+            reduce_hook_event(&S::BusyCompacting, "PostCompact", None, true),
+            Some(S::Ready)
+        );
+        assert_eq!(
+            reduce_hook_event(&S::BusyCompacting, "PostCompact", None, false),
+            Some(S::BusyProcessing)
         );
     }
 
