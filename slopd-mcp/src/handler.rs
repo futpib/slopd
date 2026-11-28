@@ -43,6 +43,13 @@ const OVERVIEW_CONTEXT_LIMIT: u64 = 100;
 const OVERVIEW_PAGE_LIMIT: u64 = 500;
 const OVERVIEW_MAX_PAGES: usize = 8;
 const OVERVIEW_DEEP_MAX_PAGES: usize = 20;
+/// Graveyard records read per page when looking for closed agents.
+const CLOSED_AGENT_PAGE_LIMIT: usize = 500;
+/// Graveyard pages read at most per call, so a huge graveyard cannot stall it.
+const CLOSED_AGENT_MAX_PAGES: usize = 20;
+const CLOSED_AGENT_DEFAULT_LIMIT: u64 = 10;
+const CLOSED_AGENT_MAX_LIMIT: u64 = 50;
+const RECOVER_READY_TIMEOUT_SECS: u64 = 30;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ToolSurface {
@@ -604,6 +611,8 @@ impl SlopdMcp {
                     .await
             }
             "close_agent" => self.close_agent(request.arguments.as_ref()).await,
+            "list_closed_agents" => self.list_closed_agents(request.arguments.as_ref()).await,
+            "recover_agent" => self.recover_agent(request.arguments.as_ref()).await,
             "ask_or_tell_agent" => self.ask_agent(request.arguments.as_ref()).await,
             "get_agent_result" => self.get_agent_result(request.arguments.as_ref()).await,
             "read_agent_reply" => self.read_agent_reply(request.arguments.as_ref()).await,
@@ -979,6 +988,199 @@ impl SlopdMcp {
             "status": "closed",
             "answer": format!("Closed agent pane {pane_id}."),
         }))
+    }
+
+    /// One recoverable conversation per entry, newest closed first. A
+    /// conversation that is open again in a live pane, or that slopd cannot
+    /// resume, is left out.
+    async fn list_closed_agents(
+        &self,
+        arguments: Option<&Map<String, Value>>,
+    ) -> Result<CallToolResult, McpError> {
+        reject_unknown_arguments(arguments, "list_closed_agents", &["query", "limit"])?;
+        let query = optional_text(arguments, "query")?.unwrap_or_default();
+        let terms = query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>();
+        let limit = optional_u64(arguments, "limit")?.unwrap_or(CLOSED_AGENT_DEFAULT_LIMIT);
+        if !(1..=CLOSED_AGENT_MAX_LIMIT).contains(&limit) {
+            return Err(invalid_argument(format!(
+                "limit must be between 1 and {CLOSED_AGENT_MAX_LIMIT}"
+            )));
+        }
+        let limit = limit as usize;
+        let mut client = connect(&self.socket).await?;
+        let result = client.ps().await;
+        let live_sessions = self
+            .slopd_result(result)
+            .await?
+            .into_iter()
+            .filter_map(|pane| pane.session_id)
+            .collect::<std::collections::HashSet<_>>();
+        let filter = libslop::GraveyardFilter {
+            unrevived_only: true,
+            ..Default::default()
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut agents = Vec::new();
+        let mut more = false;
+        let mut cursor = None;
+        'pages: for page in 0..CLOSED_AGENT_MAX_PAGES {
+            let result = client
+                .graveyard_page(None, CLOSED_AGENT_PAGE_LIMIT, filter.clone(), cursor.take())
+                .await;
+            let (entries, next_cursor) = self.slopd_result(result).await?;
+            for entry in entries {
+                let Some(session_id) = entry.pane.session_id.clone() else {
+                    continue;
+                };
+                // The newest grave of a conversation stands for it, even when
+                // it does not match the query.
+                if live_sessions.contains(&session_id) || !seen.insert(session_id) {
+                    continue;
+                }
+                if !closed_agent_matches(&entry, &terms) {
+                    continue;
+                }
+                if agents.len() == limit {
+                    more = true;
+                    break 'pages;
+                }
+                agents.push(entry);
+            }
+            match next_cursor {
+                Some(next_cursor) if page + 1 < CLOSED_AGENT_MAX_PAGES => {
+                    cursor = Some(next_cursor);
+                }
+                Some(_) => more = true,
+                None => break,
+            }
+        }
+        let now = unix_ms() / 1000;
+        let answer = closed_agents_answer(&agents, &query, more, now);
+        ok_json(json!({
+            "count": agents.len(),
+            "agents": agents.iter().map(|entry| closed_agent(entry, now)).collect::<Vec<_>>(),
+            "more": more,
+            "answer": answer,
+        }))
+    }
+
+    /// Reopen a closed agent's conversation in a new pane through the daemon's
+    /// graveyard revive, and wait until it can take a prompt. A conversation
+    /// that is already open is returned as it is, so a repeated call never
+    /// opens a second agent on it.
+    async fn recover_agent(
+        &self,
+        arguments: Option<&Map<String, Value>>,
+    ) -> Result<CallToolResult, McpError> {
+        reject_unknown_arguments(arguments, "recover_agent", &["grave_id", "pane_id"])?;
+        let grave_id = optional_text(arguments, "grave_id")?;
+        let pane_id = optional_text(arguments, "pane_id")?;
+        if let Some(pane_id) = &pane_id
+            && !valid_pane_id(pane_id)
+        {
+            return Err(actionable_invalid_params(
+                "invalid_pane_id",
+                format!(
+                    "Invalid pane_id {pane_id:?}. Expected exactly \"%<digits>\", for example \"%170\". Copy grave_id or pane_id unchanged from list_closed_agents."
+                ),
+                Some("list_closed_agents"),
+                Vec::new(),
+            ));
+        }
+        if grave_id.is_none() && pane_id.is_none() {
+            return Err(actionable_invalid_params(
+                "missing_closed_agent",
+                "recover_agent needs the grave_id or pane_id of a closed agent; call list_closed_agents to find it".into(),
+                Some("list_closed_agents"),
+                Vec::new(),
+            ));
+        }
+        let _guard = self.spawn_lock.lock().await;
+        let mut client = connect(&self.socket).await?;
+        let graves = self.all_graves(&mut client).await?;
+        let target = select_closed_agent(&graves, grave_id.as_deref(), pane_id.as_deref())?;
+        let Some(session_id) = target.pane.session_id.as_deref() else {
+            return Err(internal_failure(format!(
+                "the agent closed in pane {} cannot be recovered: slopd recorded no conversation it can resume",
+                target.pane.pane_id
+            )));
+        };
+        let result = client.ps().await;
+        let panes = self.slopd_result(result).await?;
+        if let Some(live) = panes
+            .iter()
+            .find(|pane| pane.session_id.as_deref() == Some(session_id))
+        {
+            let ready = live.state != libslop::PaneState::BootingUp;
+            return ok_json(recovered_agent(target, live, true, ready));
+        }
+        // An older grave of this conversation may already be marked revived;
+        // its newest unrevived grave is the one the daemon can resume.
+        let grave = graves
+            .iter()
+            .find(|grave| {
+                grave.revived_at.is_none() && grave.pane.session_id.as_deref() == Some(session_id)
+            })
+            .ok_or_else(|| {
+                internal_failure(format!(
+                    "the agent closed in pane {} was already recovered once and that pane is gone without a newer record; it cannot be recovered again",
+                    target.pane.pane_id
+                ))
+            })?;
+        let result = client.subscribe(ready_event_filters()).await;
+        let mut subscription = self.slopd_result(result).await?;
+        let result = client
+            .revive(Some(grave.grave_id.clone()), None, Vec::new())
+            .await;
+        let (new_pane_id, _) = self.slopd_result(result).await?;
+        let result = client.tag(new_pane_id.clone(), MCP_PANE_TAG.into()).await;
+        self.slopd_result(result).await?;
+        let waited =
+            wait_pane_ready(&mut subscription, &new_pane_id, RECOVER_READY_TIMEOUT_SECS).await;
+        let result = client.ps().await;
+        let panes = self.slopd_result(result).await?;
+        let Some(live) = panes.iter().find(|pane| pane.pane_id == new_pane_id) else {
+            let reason = waited
+                .err()
+                .unwrap_or_else(|| "it is no longer running".into());
+            return Err(internal_failure(format!(
+                "reopened the agent closed in pane {} as pane {new_pane_id}, but it closed again: {reason}",
+                grave.pane.pane_id
+            )));
+        };
+        ok_json(recovered_agent(grave, live, false, waited.is_ok()))
+    }
+
+    /// Every retained graveyard record, newest first, read in bounded pages.
+    async fn all_graves(
+        &self,
+        client: &mut libslopctl::Client<
+            tokio::net::unix::OwnedReadHalf,
+            tokio::net::unix::OwnedWriteHalf,
+        >,
+    ) -> Result<Vec<libslop::GraveEntry>, McpError> {
+        let mut graves = Vec::new();
+        let mut cursor = None;
+        for _ in 0..CLOSED_AGENT_MAX_PAGES {
+            let result = client
+                .graveyard_page(
+                    None,
+                    CLOSED_AGENT_PAGE_LIMIT,
+                    libslop::GraveyardFilter::default(),
+                    cursor.take(),
+                )
+                .await;
+            let (entries, next_cursor) = self.slopd_result(result).await?;
+            graves.extend(entries);
+            match next_cursor {
+                Some(next_cursor) => cursor = Some(next_cursor),
+                None => break,
+            }
+        }
+        Ok(graves)
     }
 
     async fn transcript(
@@ -2135,10 +2337,10 @@ impl ServerHandler for SlopdMcp {
     fn get_info(&self) -> ServerInfo {
         let instructions = match self.surface {
             ToolSurface::Simple => {
-                "Natural-language supervisor for slopd agents. Call start_new_agent exactly once only when the user explicitly asks to start, create, or add a new, separate, or additional independent agent. Call fork_agent exactly once only when the user explicitly asks to fork, branch, or copy an existing agent so a new agent continues from its conversation; it never messages the source agent. Referring to the same, first, second, prior, or additional agent means an existing agent: call message_existing_agent before claiming work started. A correction, clarification, update, redirect, continuation, or retry also requires message_existing_agent exactly once. While work is pending, start_new_agent requires parallel=true and only an explicit request for another independent concurrent agent permits it. On every new status, progress, completion, or result turn, call get_agent_result and never answer from conversation memory or resend the prompt. If the intended existing agent is unclear, call get_work_overview first. Every new close, cleanup, or deletion turn requires a fresh close_agent call. When pane_id is given, call close_agent directly; otherwise identify exact pane IDs first. Call close_agent separately once per requested pane; there is no bulk close. Never reuse a prior close result or claim a pane was closed without a successful close_agent result for that same pane_id. After an agent tool returns pending or completed, follow its follow_up_instruction: never resend that prompt or start another agent for the same request, but other reads and follow-ups in the same turn are fine. To read a long or truncated reply in full, call read_agent_reply. If the user asks to stop or cancel, do not start or message an agent; explain that this natural endpoint cannot cancel work. Never claim an agent accepted, replied, or stopped unless the tool result says so. Omit backend unless the user explicitly names Claude, OpenCode, Codex, or Grok. Omit model and effort unless the user names them; only start_new_agent accepts them, because an existing agent keeps the model and effort it started with. Write prompts in English unless the user requests another language, and preserve agent replies in their original language."
+                "Natural-language supervisor for slopd agents. Call start_new_agent exactly once only when the user explicitly asks to start, create, or add a new, separate, or additional independent agent. Call fork_agent exactly once only when the user explicitly asks to fork, branch, or copy an existing agent so a new agent continues from its conversation; it never messages the source agent. Referring to the same, first, second, prior, or additional agent means an existing agent: call message_existing_agent before claiming work started. A correction, clarification, update, redirect, continuation, or retry also requires message_existing_agent exactly once. While work is pending, start_new_agent requires parallel=true and only an explicit request for another independent concurrent agent permits it. On every new status, progress, completion, or result turn, call get_agent_result and never answer from conversation memory or resend the prompt. If the intended existing agent is unclear, call get_work_overview first. Every new close, cleanup, or deletion turn requires a fresh close_agent call. When pane_id is given, call close_agent directly; otherwise identify exact pane IDs first. Call close_agent separately once per requested pane; there is no bulk close. Never reuse a prior close result or claim a pane was closed without a successful close_agent result for that same pane_id. To bring back a closed agent, call list_closed_agents to identify it, then call recover_agent once with its grave_id; it reopens the agent's full conversation in a new pane and sends no prompt, so give it work with message_existing_agent and the new pane_id. After an agent tool returns pending or completed, follow its follow_up_instruction: never resend that prompt or start another agent for the same request, but other reads and follow-ups in the same turn are fine. To read a long or truncated reply in full, call read_agent_reply. If the user asks to stop or cancel, do not start or message an agent; explain that this natural endpoint cannot cancel work. Never claim an agent accepted, replied, or stopped unless the tool result says so. Omit backend unless the user explicitly names Claude, OpenCode, Codex, or Grok. Omit model and effort unless the user names them; only start_new_agent accepts them, because an existing agent keeps the model and effort it started with. Write prompts in English unless the user requests another language, and preserve agent replies in their original language."
             }
             ToolSurface::Full => {
-                "Full slopctl-compatible supervisor for slopd-managed agent panes. Prefer start_new_agent only when the user explicitly asks for an additional independent agent, and fork_agent only when they ask to fork an existing agent's conversation into a new one. Use message_existing_agent for a correction, clarification, update, redirect, or continuation of existing work. Use get_agent_result with no arguments for status, progress, completion, or result unless a prior result supplied an exact request_id; never resend the prompt. Both mutating operations wait three seconds by default, then return a completed result or a pending background mailbox request with authoritative follow_up_instruction. ask_or_tell_agent remains available as a lower-level combined operation. Use get_work_overview to identify an existing pane from human context. create_pane, send_prompt, and wait_for_reply are low-level controls and must not substitute for the atomic operations. Omit backend unless the user explicitly names an agent type. Preserve the language of agent replies and transcript excerpts."
+                "Full slopctl-compatible supervisor for slopd-managed agent panes. Prefer start_new_agent only when the user explicitly asks for an additional independent agent, and fork_agent only when they ask to fork an existing agent's conversation into a new one. Use message_existing_agent for a correction, clarification, update, redirect, or continuation of existing work. Use get_agent_result with no arguments for status, progress, completion, or result unless a prior result supplied an exact request_id; never resend the prompt. Both mutating operations wait three seconds by default, then return a completed result or a pending background mailbox request with authoritative follow_up_instruction. ask_or_tell_agent remains available as a lower-level combined operation. Use get_work_overview to identify an existing pane from human context. Use list_closed_agents and recover_agent to reopen a closed agent's conversation in a new pane; list_dead_panes and revive_pane are the raw graveyard controls. create_pane, send_prompt, and wait_for_reply are low-level controls and must not substitute for the atomic operations. Omit backend unless the user explicitly names an agent type. Preserve the language of agent replies and transcript excerpts."
             }
         };
         ServerInfo::new(
@@ -3072,6 +3274,191 @@ fn compact_grave(entry: &libslop::GraveEntry) -> Value {
     })
 }
 
+fn closed_agent(entry: &libslop::GraveEntry, now_secs: u64) -> Value {
+    json!({
+        "grave_id": entry.grave_id,
+        "pane_id": entry.pane.pane_id,
+        "title": entry.pane.pane_title,
+        "backend": entry.pane.backend,
+        "account": entry.pane.account,
+        "working_dir": entry.pane.working_dir,
+        "closed_at_unix_ms": entry.destroyed_at.saturating_mul(1000),
+        "closed_ago": elapsed_phrase(now_secs.saturating_sub(entry.destroyed_at)),
+        "cause": entry.cause,
+    })
+}
+
+/// Every query term occurs in the title or working directory, ignoring case.
+fn closed_agent_matches(entry: &libslop::GraveEntry, terms: &[String]) -> bool {
+    let haystack = format!(
+        "{} {}",
+        entry.pane.pane_title.as_deref().unwrap_or_default(),
+        entry.pane.working_dir.as_deref().unwrap_or_default()
+    )
+    .to_lowercase();
+    terms.iter().all(|term| haystack.contains(term.as_str()))
+}
+
+fn closed_agents_answer(
+    agents: &[libslop::GraveEntry],
+    query: &str,
+    more: bool,
+    now_secs: u64,
+) -> String {
+    if agents.is_empty() {
+        return if query.trim().is_empty() {
+            "No closed agents can be recovered.".into()
+        } else {
+            format!("No closed agent matching {query:?} can be recovered.")
+        };
+    }
+    let listed = agents
+        .iter()
+        .map(|entry| {
+            format!(
+                "{} {}, closed {}",
+                entry.pane.pane_id,
+                agent_label(entry.pane.pane_title.as_deref()),
+                elapsed_phrase(now_secs.saturating_sub(entry.destroyed_at))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let noun = if agents.len() == 1 { "agent" } else { "agents" };
+    let more = if more {
+        " More are available; raise limit or narrow query."
+    } else {
+        ""
+    };
+    format!(
+        "{} closed {noun} can be recovered, newest first: {listed}. To reopen one, call recover_agent with its grave_id.{more}",
+        agents.len()
+    )
+}
+
+fn agent_label(title: Option<&str>) -> String {
+    match title {
+        Some(title) => format!("{title:?}"),
+        None => "(untitled)".into(),
+    }
+}
+
+fn elapsed_phrase(seconds: u64) -> String {
+    let (count, unit) = match seconds {
+        0..60 => return "just now".into(),
+        60..3_600 => (seconds / 60, "minute"),
+        3_600..86_400 => (seconds / 3_600, "hour"),
+        _ => (seconds / 86_400, "day"),
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {unit}{plural} ago")
+}
+
+/// The grave named by grave_id (full or unique prefix), else the newest grave
+/// of the pane_id the agent had. When both are given they must agree.
+fn select_closed_agent<'a>(
+    graves: &'a [libslop::GraveEntry],
+    grave_id: Option<&str>,
+    pane_id: Option<&str>,
+) -> Result<&'a libslop::GraveEntry, McpError> {
+    let unknown = |target: String| {
+        actionable_invalid_params(
+            "unknown_closed_agent",
+            format!(
+                "No closed agent matches {target}. Call list_closed_agents and copy the grave_id of the agent to recover."
+            ),
+            Some("list_closed_agents"),
+            Vec::new(),
+        )
+    };
+    let selected = match grave_id {
+        Some(grave_id) => {
+            if let Some(exact) = graves.iter().find(|grave| grave.grave_id == grave_id) {
+                exact
+            } else {
+                let matches = graves
+                    .iter()
+                    .filter(|grave| grave.grave_id.starts_with(grave_id))
+                    .collect::<Vec<_>>();
+                match matches.as_slice() {
+                    [] => return Err(unknown(format!("grave_id {grave_id:?}"))),
+                    [only] => *only,
+                    _ => {
+                        return Err(actionable_invalid_params(
+                            "ambiguous_grave_id",
+                            format!(
+                                "grave_id {grave_id:?} matches {} closed agents. Copy the full grave_id from list_closed_agents.",
+                                matches.len()
+                            ),
+                            Some("list_closed_agents"),
+                            Vec::new(),
+                        ));
+                    }
+                }
+            }
+        }
+        None => {
+            let pane_id = pane_id.unwrap_or_default();
+            graves
+                .iter()
+                .find(|grave| grave.pane.pane_id == pane_id)
+                .ok_or_else(|| unknown(format!("pane_id {pane_id}")))?
+        }
+    };
+    if let Some(pane_id) = pane_id
+        && selected.pane.pane_id != pane_id
+    {
+        return Err(invalid_argument(format!(
+            "grave_id {} belongs to the agent closed in pane {}, not {pane_id}; pass only grave_id",
+            selected.grave_id, selected.pane.pane_id
+        )));
+    }
+    Ok(selected)
+}
+
+fn recovered_agent(
+    grave: &libslop::GraveEntry,
+    live: &libslop::PaneInfo,
+    already_open: bool,
+    ready: bool,
+) -> Value {
+    let title = live
+        .pane_title
+        .clone()
+        .or_else(|| grave.pane.pane_title.clone());
+    let label = agent_label(title.as_deref());
+    let pane_id = &live.pane_id;
+    let answer = if already_open {
+        format!("Agent {label} is already open in pane {pane_id}; nothing new was opened.")
+    } else {
+        let readiness = if ready {
+            "It is ready and has not been sent a prompt."
+        } else {
+            "It is still starting and has not been sent a prompt."
+        };
+        format!(
+            "Reopened agent {label}, which had closed in pane {}, in new pane {pane_id} with its full conversation. {readiness}",
+            grave.pane.pane_id
+        )
+    };
+    json!({
+        "pane_id": pane_id,
+        "recovered_from_pane_id": grave.pane.pane_id,
+        "grave_id": grave.grave_id,
+        "title": title,
+        "backend": live.backend,
+        "account": live.account,
+        "working_dir": live.working_dir.clone().or_else(|| grave.pane.working_dir.clone()),
+        "already_open": already_open,
+        "ready": ready,
+        "state": live.state,
+        "answer": answer,
+        "follow_up_instruction": format!(
+            "Pane {pane_id} now holds this agent. To give it work, call message_existing_agent with pane_id {pane_id}. Do not call recover_agent again or start a new agent for it."
+        ),
+    })
+}
+
 struct ReplySnapshot {
     reply: Option<String>,
     explicit_complete: bool,
@@ -3486,6 +3873,36 @@ fn required_string(arguments: Option<&Map<String, Value>>, key: &str) -> Result<
     optional_string(arguments, key).ok_or_else(|| invalid_argument(format!("{key} is required")))
 }
 
+/// Like optional_string, but a value of another type is an error, not absent.
+fn optional_text(
+    arguments: Option<&Map<String, Value>>,
+    key: &str,
+) -> Result<Option<String>, McpError> {
+    match arguments.and_then(|args| args.get(key)) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone()).filter(|value| !value.is_empty())),
+        Some(_) => Err(invalid_argument(format!("{key} must be a string"))),
+    }
+}
+
+fn reject_unknown_arguments(
+    arguments: Option<&Map<String, Value>>,
+    tool: &str,
+    allowed: &[&str],
+) -> Result<(), McpError> {
+    let unknown = arguments
+        .into_iter()
+        .flat_map(Map::keys)
+        .find(|key| !allowed.contains(&key.as_str()));
+    match unknown {
+        Some(key) => Err(invalid_argument(format!(
+            "{tool} does not accept {key}; it accepts only {}",
+            allowed.join(" and ")
+        ))),
+        None => Ok(()),
+    }
+}
+
 fn valid_pane_id(pane_id: &str) -> bool {
     pane_id.strip_prefix('%').is_some_and(|digits| {
         !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
@@ -3709,10 +4126,11 @@ fn actionable_error(
 #[cfg(test)]
 mod tests {
     use super::{
-        SlopdMcp, TranscriptPages, TranscriptTail, brief, expand_wait_transcripts,
-        failure_retry_scheduled, latest_user_request, overview_pane, parse_backend,
-        preferred_mcp_pane_id, reply_failure_message, reply_snapshot, request_reply_snapshot,
-        same_prompt, simple_record, transcript_text, valid_pane_id,
+        SlopdMcp, TranscriptPages, TranscriptTail, brief, closed_agent, closed_agent_matches,
+        closed_agents_answer, elapsed_phrase, expand_wait_transcripts, failure_retry_scheduled,
+        latest_user_request, overview_pane, parse_backend, preferred_mcp_pane_id, recovered_agent,
+        reply_failure_message, reply_snapshot, request_reply_snapshot, same_prompt,
+        select_closed_agent, simple_record, transcript_text, valid_pane_id,
     };
     use serde_json::{Value, json};
     use std::collections::BTreeSet;
@@ -4311,6 +4729,196 @@ mod tests {
         assert_eq!(
             terminal.failure.as_ref().map(reply_failure_message),
             Some("underlying agent turn failed (usage_limit_exceeded): usage limit".to_string())
+        );
+    }
+
+    fn grave(
+        grave_id: &str,
+        pane_id: &str,
+        session: Option<&str>,
+        destroyed_at: u64,
+    ) -> libslop::GraveEntry {
+        libslop::GraveEntry {
+            grave_id: grave_id.into(),
+            tmux_boot_id: "boot".into(),
+            tmux_session_id: "$0".into(),
+            destroyed_at,
+            cause: "deliberate_kill".into(),
+            detected_by: "kill_rpc".into(),
+            pane: libslop::PaneInfo {
+                pane_id: pane_id.into(),
+                created_at: 1,
+                last_active: 1,
+                session_id: session.map(str::to_string),
+                parent_pane_id: None,
+                tags: Vec::new(),
+                state: libslop::PaneState::Ready,
+                detailed_state: libslop::PaneDetailedState::Ready,
+                working_dir: Some("/home/user/code/quest".into()),
+                transcript_path: None,
+                account: "default".into(),
+                backend: libslop::Backend::Claude,
+                pane_title: Some("Quest focal distance".into()),
+            },
+            revived_at: None,
+            revived_as: None,
+        }
+    }
+
+    fn keys(value: &Value) -> BTreeSet<String> {
+        value.as_object().unwrap().keys().cloned().collect()
+    }
+
+    /// Clients that validate structured content reject a whole result when an
+    /// item carries a field its schema does not list, so a closed agent emits
+    /// exactly the fields closed_agent_schema lists and requires.
+    #[test]
+    fn closed_agents_emit_exactly_the_schema_fields() {
+        let entry = closed_agent(&grave("g1", "%170", Some("s1"), 1_000), 1_090);
+        let schema = crate::tools::closed_agent_schema();
+        let required = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|key| key.as_str().unwrap().to_string())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(keys(&entry), keys(&schema["properties"]));
+        assert_eq!(keys(&entry), required);
+        assert_eq!(entry["pane_id"], "%170");
+        assert_eq!(entry["closed_at_unix_ms"], 1_000_000);
+        assert_eq!(entry["closed_ago"], "1 minute ago");
+    }
+
+    /// recover_agent's result lists every field it emits in its output schema.
+    #[test]
+    fn recovered_agents_emit_only_schema_fields() {
+        let grave = grave("g1", "%170", Some("s1"), 1_000);
+        let mut live = grave.pane.clone();
+        live.pane_id = "%175".into();
+        let recovered = recovered_agent(&grave, &live, false, true);
+        let tool = crate::tools::all()
+            .into_iter()
+            .find(|tool| tool.name == "recover_agent")
+            .unwrap();
+        let schema = Value::Object((*tool.output_schema.unwrap()).clone());
+        assert_eq!(keys(&recovered), keys(&schema["properties"]));
+        assert_eq!(recovered["pane_id"], "%175");
+        assert_eq!(recovered["recovered_from_pane_id"], "%170");
+        assert_eq!(recovered["already_open"], false);
+        assert!(
+            recovered["answer"]
+                .as_str()
+                .unwrap()
+                .contains("in new pane %175 with its full conversation"),
+            "{recovered}"
+        );
+        assert!(
+            recovered["follow_up_instruction"]
+                .as_str()
+                .unwrap()
+                .contains("message_existing_agent with pane_id %175"),
+            "{recovered}"
+        );
+        let open = recovered_agent(&grave, &live, true, true);
+        assert!(
+            open["answer"]
+                .as_str()
+                .unwrap()
+                .contains("already open in pane %175"),
+            "{open}"
+        );
+    }
+
+    #[test]
+    fn elapsed_phrases_read_naturally() {
+        assert_eq!(elapsed_phrase(0), "just now");
+        assert_eq!(elapsed_phrase(59), "just now");
+        assert_eq!(elapsed_phrase(60), "1 minute ago");
+        assert_eq!(elapsed_phrase(3_599), "59 minutes ago");
+        assert_eq!(elapsed_phrase(3_600), "1 hour ago");
+        assert_eq!(elapsed_phrase(7_200), "2 hours ago");
+        assert_eq!(elapsed_phrase(86_400), "1 day ago");
+        assert_eq!(elapsed_phrase(3 * 86_400 + 5), "3 days ago");
+    }
+
+    #[test]
+    fn closed_agent_queries_match_every_word_in_title_or_directory() {
+        let entry = grave("g1", "%170", Some("s1"), 1_000);
+        let terms = |query: &str| {
+            query
+                .split_whitespace()
+                .map(str::to_lowercase)
+                .collect::<Vec<_>>()
+        };
+        assert!(closed_agent_matches(&entry, &terms("")));
+        assert!(closed_agent_matches(&entry, &terms("FOCAL quest")));
+        assert!(closed_agent_matches(&entry, &terms("code focal")));
+        assert!(!closed_agent_matches(&entry, &terms("focal sunshine")));
+    }
+
+    #[test]
+    fn closed_agent_answers_name_each_agent_and_the_next_step() {
+        let agents = [grave("g1", "%170", Some("s1"), 1_000)];
+        let answer = closed_agents_answer(&agents, "", false, 1_000 + 7_200);
+        assert_eq!(
+            answer,
+            "1 closed agent can be recovered, newest first: %170 \"Quest focal distance\", closed 2 hours ago. To reopen one, call recover_agent with its grave_id."
+        );
+        assert!(
+            closed_agents_answer(&agents, "", true, 1_000)
+                .ends_with("raise limit or narrow query.")
+        );
+        assert_eq!(
+            closed_agents_answer(&[], "", false, 0),
+            "No closed agents can be recovered."
+        );
+        assert_eq!(
+            closed_agents_answer(&[], "sunshine", false, 0),
+            "No closed agent matching \"sunshine\" can be recovered."
+        );
+    }
+
+    /// grave_id matches exactly or by unique prefix; a bare old pane_id means
+    /// the newest agent closed in it, because tmux reuses pane IDs.
+    #[test]
+    fn closed_agent_selection_by_grave_id_or_old_pane_id() {
+        let graves = [
+            grave("01a2-bbbb", "%170", Some("new"), 300),
+            grave("01a2-aaaa", "%169", Some("other"), 200),
+            grave("0199-cccc", "%170", Some("old"), 100),
+        ];
+        let select = |grave_id: Option<&str>, pane_id: Option<&str>| {
+            select_closed_agent(&graves, grave_id, pane_id).map(|grave| grave.grave_id.clone())
+        };
+        assert_eq!(select(Some("01a2-aaaa"), None).unwrap(), "01a2-aaaa");
+        assert_eq!(select(Some("0199"), None).unwrap(), "0199-cccc");
+        assert_eq!(select(None, Some("%170")).unwrap(), "01a2-bbbb");
+        assert_eq!(
+            select(Some("0199-cccc"), Some("%170")).unwrap(),
+            "0199-cccc"
+        );
+
+        let ambiguous = select(Some("01a2"), None).unwrap_err();
+        assert_eq!(
+            ambiguous.data.as_ref().unwrap()["code"],
+            "ambiguous_grave_id"
+        );
+        let unknown = select(Some("ffff"), None).unwrap_err();
+        assert_eq!(
+            unknown.data.as_ref().unwrap()["code"],
+            "unknown_closed_agent"
+        );
+        assert_eq!(
+            unknown.data.as_ref().unwrap()["retry_with"]["tool"],
+            "list_closed_agents"
+        );
+        assert!(select(None, Some("%999")).is_err());
+        let mismatch = select(Some("01a2-aaaa"), Some("%170")).unwrap_err();
+        assert!(
+            mismatch
+                .message
+                .contains("belongs to the agent closed in pane %169")
         );
     }
 }

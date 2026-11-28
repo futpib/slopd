@@ -483,6 +483,8 @@ async fn lists_supervisor_tools_and_requires_bearer() {
             "fork_agent",
             "message_existing_agent",
             "close_agent",
+            "list_closed_agents",
+            "recover_agent",
             "list_panes",
             "create_pane",
             "fork_pane",
@@ -640,6 +642,8 @@ async fn lists_supervisor_tools_and_requires_bearer() {
         ("start_new_agent", false, false, false),
         ("fork_agent", false, false, false),
         ("message_existing_agent", false, false, false),
+        ("list_closed_agents", true, false, true),
+        ("recover_agent", false, false, true),
         ("list_panes", true, false, true),
         ("create_pane", false, false, false),
         ("fork_pane", false, false, false),
@@ -741,6 +745,8 @@ async fn natural_surface_separates_new_and_existing_agents() {
             "fork_agent",
             "message_existing_agent",
             "close_agent",
+            "list_closed_agents",
+            "recover_agent",
             "get_agent_result",
             "read_agent_reply",
             "discover_tools",
@@ -1605,6 +1611,263 @@ async fn natural_surface_forks_an_agent_with_its_conversation() {
     assert!(unknown["pane_id"].is_null(), "{unknown}");
     let overview = call(188, "get_work_overview", json!({})).await;
     assert_eq!(tool_payload(&overview)["count"], 2, "{overview}");
+}
+
+/// list_closed_agents shows a closed conversation once, and recover_agent
+/// reopens it in a new pane with its conversation, on both endpoints. A
+/// repeated recovery returns the open pane instead of a second agent.
+#[tokio::test]
+async fn natural_surface_lists_and_recovers_closed_agents() {
+    let Some((env, _daemon, _claude_config)) = spawn_env() else {
+        eprintln!("skipping: tmux is unavailable");
+        return;
+    };
+    let addr = start_mcp(env.socket_path(), None).await;
+    let client = http_client();
+    let (initialized, session) = initialize_at(&client, addr, None, "/mcp").await;
+    let instructions = initialized["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("list_closed_agents"), "{initialized}");
+    assert!(instructions.contains("recover_agent"), "{initialized}");
+    let (full_initialized, full_session) = initialize(&client, addr, None).await;
+    assert!(
+        full_initialized["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("recover_agent"),
+        "{full_initialized}"
+    );
+    let call = |id: u64, name: &'static str, arguments: Value| {
+        let client = client.clone();
+        let session = session.clone();
+        async move {
+            call_tool_at(
+                &client,
+                addr,
+                None,
+                session.as_deref(),
+                "/mcp",
+                id,
+                name,
+                arguments,
+            )
+            .await
+        }
+    };
+    // The closed agent once it reaches the graveyard, polled because the
+    // daemon records a death after the kill returns.
+    let closed_entry = |id: u64, pane_id: String| {
+        let call = call.clone();
+        async move {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let listed = tool_payload(&call(id, "list_closed_agents", json!({})).await);
+                if let Some(entry) = listed["agents"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|entry| entry["pane_id"] == pane_id)
+                {
+                    break (listed.clone(), entry.clone());
+                }
+                assert!(std::time::Instant::now() < deadline, "{listed}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    };
+
+    let empty = tool_payload(&call(210, "list_closed_agents", json!({})).await);
+    assert_eq!(empty["count"], 0, "{empty}");
+    assert_eq!(empty["answer"], "No closed agents can be recovered.");
+
+    let started = call(
+        211,
+        "start_new_agent",
+        json!({ "prompt": "RECOVER_SOURCE_CANARY", "wait_seconds": 10 }),
+    )
+    .await;
+    let started = tool_payload(&started);
+    assert_eq!(started["status"], "completed", "{started}");
+    let source = started["pane_id"].as_str().unwrap().to_string();
+    let closed = call(212, "close_agent", json!({ "pane_id": source })).await;
+    assert_eq!(tool_payload(&closed)["closed"], true, "{closed}");
+
+    let (listed, entry) = closed_entry(213, source.clone()).await;
+    assert_eq!(listed["count"], 1, "{listed}");
+    assert_eq!(listed["more"], false, "{listed}");
+    assert_eq!(entry["cause"], "deliberate_kill", "{entry}");
+    assert_eq!(entry["backend"], "claude", "{entry}");
+    assert_eq!(entry["closed_ago"], "just now", "{entry}");
+    assert!(entry["closed_at_unix_ms"].as_u64().unwrap() > 0, "{entry}");
+    assert!(
+        listed["answer"].as_str().unwrap().starts_with(&format!(
+            "1 closed agent can be recovered, newest first: {source} "
+        )),
+        "{listed}"
+    );
+    let grave_id = entry["grave_id"].as_str().unwrap().to_string();
+
+    let unmatched = call(
+        214,
+        "list_closed_agents",
+        json!({ "query": "no-such-closed-agent" }),
+    )
+    .await;
+    assert_eq!(tool_payload(&unmatched)["count"], 0, "{unmatched}");
+    let dispatched = call(
+        215,
+        "dispatch_tool",
+        json!({ "name": "list_closed_agents", "arguments": {} }),
+    )
+    .await;
+    assert_eq!(
+        tool_payload(&dispatched)["agents"],
+        listed["agents"],
+        "{dispatched}"
+    );
+    let full = call_tool(
+        &client,
+        addr,
+        None,
+        full_session.as_deref(),
+        216,
+        "list_closed_agents",
+        json!({}),
+    )
+    .await;
+    assert_eq!(tool_payload(&full)["agents"], listed["agents"], "{full}");
+
+    let recovered = call(217, "recover_agent", json!({ "grave_id": grave_id })).await;
+    let recovered = tool_payload(&recovered);
+    let revived = recovered["pane_id"].as_str().unwrap().to_string();
+    assert_ne!(revived, source, "{recovered}");
+    assert_eq!(recovered["recovered_from_pane_id"], source, "{recovered}");
+    assert_eq!(recovered["grave_id"], grave_id, "{recovered}");
+    assert_eq!(recovered["already_open"], false, "{recovered}");
+    assert_eq!(recovered["ready"], true, "{recovered}");
+    assert_eq!(recovered["state"], "ready", "{recovered}");
+    assert!(
+        recovered["answer"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("in new pane {revived} with its full conversation")),
+        "{recovered}"
+    );
+
+    let overview = call(218, "get_work_overview", json!({ "pane_id": revived })).await;
+    let overview = tool_payload(&overview);
+    let pane = &overview["panes"][0];
+    assert_eq!(
+        pane["last_request_excerpt"], "RECOVER_SOURCE_CANARY",
+        "{pane}"
+    );
+    assert_eq!(
+        pane["latest_reply_excerpt"], "mock response to: RECOVER_SOURCE_CANARY",
+        "{pane}"
+    );
+    let listed = tool_payload(&call(219, "list_closed_agents", json!({})).await);
+    assert_eq!(listed["count"], 0, "{listed}");
+
+    for (id, arguments) in [
+        (220, json!({ "grave_id": grave_id })),
+        (221, json!({ "pane_id": source })),
+    ] {
+        let repeated = tool_payload(&call(id, "recover_agent", arguments.clone()).await);
+        assert_eq!(repeated["pane_id"], revived, "{arguments} {repeated}");
+        assert_eq!(repeated["already_open"], true, "{arguments} {repeated}");
+    }
+    let tags = call_tool(
+        &client,
+        addr,
+        None,
+        full_session.as_deref(),
+        222,
+        "list_tags",
+        json!({ "pane_id": revived }),
+    )
+    .await;
+    assert_eq!(tool_payload(&tags)["tags"], json!(["slopd-mcp"]), "{tags}");
+
+    let followed = call(
+        223,
+        "message_existing_agent",
+        json!({ "pane_id": revived, "prompt": "RECOVER_FOLLOW_UP_CANARY", "wait_seconds": 10 }),
+    )
+    .await;
+    let followed = tool_payload(&followed);
+    assert_eq!(followed["status"], "completed", "{followed}");
+    assert_eq!(
+        followed["reply"].as_str().map(str::trim),
+        Some("mock response to: RECOVER_FOLLOW_UP_CANARY"),
+        "{followed}"
+    );
+
+    // Closing the recovered pane leaves two graves of one conversation; the
+    // list shows only the newest, and its old pane_id recovers it again
+    // with everything said so far.
+    let closed = call(224, "close_agent", json!({ "pane_id": revived })).await;
+    assert_eq!(tool_payload(&closed)["closed"], true, "{closed}");
+    let (listed, entry) = closed_entry(225, revived.clone()).await;
+    assert_eq!(listed["count"], 1, "{listed}");
+    assert_ne!(entry["grave_id"], grave_id, "{entry}");
+    let again = tool_payload(&call(226, "recover_agent", json!({ "pane_id": revived })).await);
+    assert_eq!(again["already_open"], false, "{again}");
+    assert_eq!(again["recovered_from_pane_id"], revived, "{again}");
+    let again_id = again["pane_id"].as_str().unwrap().to_string();
+    let overview = call(
+        227,
+        "get_work_overview",
+        json!({ "pane_id": again_id, "context_before": 2 }),
+    )
+    .await;
+    let overview = tool_payload(&overview);
+    let pane = &overview["panes"][0];
+    assert_eq!(
+        pane["last_request_excerpt"], "RECOVER_FOLLOW_UP_CANARY",
+        "{pane}"
+    );
+    assert_eq!(
+        pane["context_before"],
+        json!([
+            { "role": "user", "kind": "request", "text": "RECOVER_SOURCE_CANARY" },
+            { "role": "assistant", "kind": "reply", "text": "mock response to: RECOVER_SOURCE_CANARY" },
+        ]),
+        "{pane}"
+    );
+
+    for (id, arguments, code) in [
+        (228, json!({}), "missing_closed_agent"),
+        (
+            229,
+            json!({ "grave_id": "ffffffff" }),
+            "unknown_closed_agent",
+        ),
+        (230, json!({ "pane_id": "%999999" }), "unknown_closed_agent"),
+        (231, json!({ "pane_id": "170" }), "invalid_pane_id"),
+        (232, json!({ "grave_id": 7 }), "invalid_argument"),
+        (
+            233,
+            json!({ "grave_id": grave_id, "prompt": "x" }),
+            "invalid_argument",
+        ),
+    ] {
+        let rejected = call(id, "recover_agent", arguments.clone()).await;
+        assert_eq!(rejected["error"]["code"], -32602, "{arguments} {rejected}");
+        assert_eq!(
+            rejected["error"]["data"]["code"], code,
+            "{arguments} {rejected}"
+        );
+    }
+    for (id, arguments) in [
+        (234, json!({ "limit": 0 })),
+        (235, json!({ "limit": 51 })),
+        (236, json!({ "query": ["quest"] })),
+        (237, json!({ "pane_id": source })),
+    ] {
+        let rejected = call(id, "list_closed_agents", arguments.clone()).await;
+        assert_eq!(rejected["error"]["code"], -32602, "{arguments} {rejected}");
+    }
+    let overview = tool_payload(&call(238, "get_work_overview", json!({})).await);
+    assert_eq!(overview["count"], 1, "{overview}");
 }
 
 #[tokio::test]

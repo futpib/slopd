@@ -13,6 +13,8 @@ const SIMPLE_NAMES: &[&str] = &[
     "fork_agent",
     "message_existing_agent",
     "close_agent",
+    "list_closed_agents",
+    "recover_agent",
     "get_agent_result",
     "read_agent_reply",
     "configure_notifications",
@@ -148,6 +150,35 @@ pub fn all() -> Vec<Tool> {
             "close_agent",
             "Close exactly one live agent pane selected by its exact pane_id. Every new close, cleanup, or deletion request requires a fresh call to this tool; never answer from a prior close result. When the user provides pane_id, call this tool directly without get_work_overview. Call get_work_overview first only when the target is unclear. Call this tool separately once for each pane the user asked to close. Never infer or close additional panes, and never claim a pane was closed unless this call confirms that same pane_id.",
             pane_schema(),
+        ),
+        tool(
+            "list_closed_agents",
+            "List agents that were closed or exited and can be reopened, newest first, so the user can pick one to recover. Use it when the user asks which agents were closed, or wants to bring back, reopen, restore, or recover a closed agent, and call it before recover_agent whenever the user names the agent by topic or title rather than by ID. Each entry is one conversation with its grave_id, the pane_id it had, its title, and when it closed; agents whose conversation is open again in a live pane are left out. Optional query keeps entries whose title or working directory contains every word. Read-only: it never reopens an agent or sends a prompt.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "maxLength": 200, "description": "Words that must all appear in the agent's title or working directory, ignoring case, for example quest focal. Omit to list every recoverable agent." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10, "description": "Maximum number of agents to return." }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "recover_agent",
+            "Reopen exactly one closed agent in a new pane with its full conversation, and return the new pane_id. Use only when the user asks to bring back, reopen, restore, recover, or undo closing an agent. Pass grave_id from list_closed_agents, or the pane_id the agent had before it closed. The agent resumes on its own agent type, account, and working directory and keeps everything said and done before it closed. It receives no prompt: to give it work, call message_existing_agent with the returned pane_id. If the conversation is already open in a live pane, the result is that pane with already_open=true and nothing new is opened, so a repeated call is safe. Waits up to 30 seconds for the agent to finish starting. Never claim an agent was recovered unless this call returned its pane_id.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "grave_id": { "type": "string", "minLength": 1, "description": "grave_id of the closed agent, copied exactly from list_closed_agents." },
+                    "pane_id": {
+                        "type": "string",
+                        "pattern": "^%[0-9]+$",
+                        "description": "The pane_id the agent had before it closed, including the leading %, for example %170. tmux can reuse pane IDs, so this picks the agent most recently closed in that pane; prefer grave_id."
+                    }
+                },
+                "anyOf": [{ "required": ["grave_id"] }, { "required": ["pane_id"] }],
+                "additionalProperties": false
+            }),
         ),
         tool(
             "list_panes",
@@ -349,6 +380,8 @@ fn metadata(name: &str) -> (&'static str, bool, bool, bool) {
         "fork_agent" => ("Fork agent", false, false, false),
         "message_existing_agent" => ("Message existing agent", false, false, false),
         "close_agent" => ("Close agent", false, true, true),
+        "list_closed_agents" => ("List closed agents", true, false, true),
+        "recover_agent" => ("Recover closed agent", false, false, true),
         "list_panes" => ("List live panes", true, false, true),
         "create_pane" => ("Create pane", false, false, false),
         "fork_pane" => ("Fork pane", false, false, false),
@@ -457,6 +490,26 @@ fn output_schema(name: &str) -> Value {
             "closed": { "type": "boolean" },
             "status": { "type": "string", "enum": ["closed"] },
             "answer": { "type": "string" }
+        }),
+        "list_closed_agents" => json!({
+            "count": { "type": "integer" },
+            "agents": { "type": "array", "items": closed_agent_schema(), "description": "Recoverable agents, newest closed first, one per conversation." },
+            "more": { "type": "boolean", "description": "More recoverable agents exist beyond limit; raise limit or narrow query to see them." },
+            "answer": { "type": "string", "description": "Authoritative English summary with titles preserved in their original language." }
+        }),
+        "recover_agent" => json!({
+            "pane_id": { "type": "string", "pattern": "^%[0-9]+$", "description": "The live pane that now holds the recovered agent. Use it for message_existing_agent." },
+            "recovered_from_pane_id": { "type": "string", "pattern": "^%[0-9]+$", "description": "The pane_id the agent had before it closed." },
+            "grave_id": { "type": "string" },
+            "title": { "type": ["string", "null"], "description": "User-facing label, not the agent type." },
+            "backend": backend_schema(),
+            "account": { "type": "string" },
+            "working_dir": { "type": ["string", "null"] },
+            "already_open": { "type": "boolean", "description": "True when the conversation was already open in pane_id and nothing new was opened." },
+            "ready": { "type": "boolean", "description": "True when the agent finished starting and can take a prompt." },
+            "state": { "type": "string", "enum": ["busy", "ready", "awaiting_input", "booting_up"] },
+            "answer": { "type": "string", "description": "Authoritative answer to give the user." },
+            "follow_up_instruction": { "type": "string", "description": "Required routing rule for a later user turn about this agent." }
         }),
         "start_new_agent" | "fork_agent" | "message_existing_agent" | "ask_or_tell_agent" => {
             let mut properties = mailbox_entry_schema()["properties"].clone();
@@ -623,6 +676,25 @@ fn compact_pane_schema() -> Value {
         },
         "required": ["pane_id", "backend", "account", "state", "detailed_state", "tags", "title", "working_dir", "parent_pane_id"],
         "additionalProperties": true
+    })
+}
+
+pub(crate) fn closed_agent_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "grave_id": { "type": "string", "description": "Pass this to recover_agent to reopen the agent." },
+            "pane_id": { "type": "string", "pattern": "^%[0-9]+$", "description": "The pane_id the agent had before it closed. It is not live; never pass it to message_existing_agent or close_agent." },
+            "title": { "type": ["string", "null"], "description": "User-facing label, not the agent type." },
+            "backend": backend_schema(),
+            "account": { "type": "string" },
+            "working_dir": { "type": ["string", "null"] },
+            "closed_at_unix_ms": { "type": "integer" },
+            "closed_ago": { "type": "string", "description": "How long ago the agent closed, in English, for example 5 minutes ago." },
+            "cause": { "type": "string", "description": "deliberate_kill: closed through slopd, for example by close_agent; self_exit: the agent exited by itself; vanished: its pane disappeared; server_gone: the tmux server stopped." }
+        },
+        "required": ["grave_id", "pane_id", "title", "backend", "account", "working_dir", "closed_at_unix_ms", "closed_ago", "cause"],
+        "additionalProperties": false
     })
 }
 

@@ -1901,15 +1901,30 @@ whether to refresh context, start a model turn, or show an alert. Creating a
 watch alone does not guarantee a Grok or ChatGPT alert.
 
 The default `/mcp` endpoint exposes `get_work_overview`, `start_new_agent`,
-`fork_agent`, `message_existing_agent`, `close_agent`, `get_agent_result`,
-`read_agent_reply`, `configure_notifications`, `switch_tmux_focus`,
-`save_memory`, `get_memory`, `search_memories`, and `delete_memory`.
+`fork_agent`, `message_existing_agent`, `close_agent`, `list_closed_agents`,
+`recover_agent`, `get_agent_result`, `read_agent_reply`,
+`configure_notifications`, `switch_tmux_focus`, `save_memory`, `get_memory`,
+`search_memories`, and `delete_memory`.
 
 `fork_agent` takes the source agent's `pane_id` and a `prompt`. It forks the
 source's session as `slopctl fork` does, so the new agent runs the same backend
 and account in the source's working directory with a copy of its conversation,
 then sends the fork the prompt through the same mailbox as `start_new_agent`.
 The source pane receives nothing.
+
+`list_closed_agents` and `recover_agent`, on both endpoints, are the natural
+form of `slopctl graveyard` and `slopctl revive`. `list_closed_agents` returns
+one entry per closed conversation, newest first, with its `grave_id`, the
+`pane_id` it had, its title, and when it closed (`closed_at_unix_ms` and an
+English `closed_ago`). Conversations that are open again in a live pane, or
+that have no resumable backend session, are left out; an optional `query`
+keeps entries whose title or working directory contains every word.
+`recover_agent` takes that `grave_id`, or the old `pane_id` (the newest agent
+closed in it), resumes the conversation in a new pane on its own backend,
+account, and working directory, waits up to 30 seconds for it to become ready,
+and returns the new `pane_id`. It sends no prompt. When the conversation is
+already open, it returns that pane with `already_open: true` and opens nothing,
+so repeating the call is safe.
 
 Both endpoints also expose `discover_tools` and `dispatch_tool`. Clients such
 as Claude.ai keep the tool list a conversation started with, so a tool deployed
