@@ -54,6 +54,8 @@ enum AgentTarget {
     Automatic,
     New,
     Existing,
+    /// A new agent forked from the explicit pane_id, which names the source.
+    Fork,
 }
 
 impl AgentTarget {
@@ -62,6 +64,7 @@ impl AgentTarget {
             Self::Automatic => "automatic",
             Self::New => "new",
             Self::Existing => "existing",
+            Self::Fork => "fork",
         }
     }
 }
@@ -540,6 +543,7 @@ impl SlopdMcp {
             "kill_pane" => self.kill(request.arguments.as_ref()).await,
             "read_transcript" => self.transcript(request.arguments.as_ref()).await,
             "start_new_agent" => self.start_new_agent(request.arguments.as_ref()).await,
+            "fork_agent" => self.fork_agent(request.arguments.as_ref()).await,
             "message_existing_agent" => {
                 self.message_existing_agent(request.arguments.as_ref())
                     .await
@@ -996,6 +1000,15 @@ impl SlopdMcp {
             .await
     }
 
+    async fn fork_agent(
+        &self,
+        arguments: Option<&Map<String, Value>>,
+    ) -> Result<CallToolResult, McpError> {
+        self.required_pane_id(arguments, "pane_id").await?;
+        self.agent_request(arguments, AgentTarget::Fork, false)
+            .await
+    }
+
     async fn message_existing_agent(
         &self,
         arguments: Option<&Map<String, Value>>,
@@ -1178,6 +1191,12 @@ impl SlopdMcp {
         selector_key: &str,
         entry: &MailboxEntry,
     ) -> Result<String, McpError> {
+        if matches!(target, AgentTarget::Fork) {
+            let source = explicit_pane_id
+                .ok_or_else(|| invalid_argument("fork_agent requires the source pane_id"))?;
+            let _guard = self.spawn_lock.lock().await;
+            return self.fork_agent_pane(source, entry).await;
+        }
         if let Some(pane_id) = explicit_pane_id {
             return Ok(pane_id);
         }
@@ -1354,6 +1373,33 @@ impl SlopdMcp {
             let _ = client.kill(pane_id.clone()).await;
             return Err(internal_failure(format!(
                 "created pane {pane_id} but it did not become ready: {message}"
+            )));
+        }
+        Ok(pane_id)
+    }
+
+    /// Fork `source` into a new MCP-owned pane that resumes a copy of its
+    /// conversation, and wait until the fork can take a prompt. The source
+    /// pane is left as it was.
+    async fn fork_agent_pane(
+        &self,
+        source: String,
+        entry: &MailboxEntry,
+    ) -> Result<String, McpError> {
+        let mut client = connect(&self.socket).await?;
+        let result = client.subscribe(ready_event_filters()).await;
+        let mut subscription = self.slopd_result(result).await?;
+        let result = client
+            .fork(source.clone(), None, Vec::new(), Vec::new())
+            .await;
+        let (pane_id, _session_id) = self.slopd_result(result).await?;
+        entry.set_pane_id(pane_id.clone());
+        let result = client.tag(pane_id.clone(), MCP_PANE_TAG.into()).await;
+        self.slopd_result(result).await?;
+        if let Err(message) = wait_pane_ready(&mut subscription, &pane_id, 30).await {
+            let _ = client.kill(pane_id.clone()).await;
+            return Err(internal_failure(format!(
+                "forked {source} into pane {pane_id} but it did not become ready: {message}"
             )));
         }
         Ok(pane_id)
@@ -2034,10 +2080,10 @@ impl ServerHandler for SlopdMcp {
     fn get_info(&self) -> ServerInfo {
         let instructions = match self.surface {
             ToolSurface::Simple => {
-                "Natural-language supervisor for slopd agents. Call start_new_agent exactly once only when the user explicitly asks to start, create, or add a new, separate, or additional independent agent. Referring to the same, first, second, prior, or additional agent means an existing agent: call message_existing_agent before claiming work started. A correction, clarification, update, redirect, continuation, or retry also requires message_existing_agent exactly once. While work is pending, start_new_agent requires parallel=true and only an explicit request for another independent concurrent agent permits it. On every new status, progress, completion, or result turn, call get_agent_result and never answer from conversation memory or resend the prompt. If the intended existing agent is unclear, call get_work_overview first. Every new close, cleanup, or deletion turn requires a fresh close_agent call. When pane_id is given, call close_agent directly; otherwise identify exact pane IDs first. Call close_agent separately once per requested pane; there is no bulk close. Never reuse a prior close result or claim a pane was closed without a successful close_agent result for that same pane_id. After an agent tool returns pending or completed, follow its follow_up_instruction: never resend that prompt or start another agent for the same request, but other reads and follow-ups in the same turn are fine. To read a long or truncated reply in full, call read_agent_reply. If the user asks to stop or cancel, do not start or message an agent; explain that this natural endpoint cannot cancel work. Never claim an agent accepted, replied, or stopped unless the tool result says so. Omit backend unless the user explicitly names Claude, OpenCode, Codex, or Grok. Omit model and effort unless the user names them; only start_new_agent accepts them, because an existing agent keeps the model and effort it started with. Write prompts in English unless the user requests another language, and preserve agent replies in their original language."
+                "Natural-language supervisor for slopd agents. Call start_new_agent exactly once only when the user explicitly asks to start, create, or add a new, separate, or additional independent agent. Call fork_agent exactly once only when the user explicitly asks to fork, branch, or copy an existing agent so a new agent continues from its conversation; it never messages the source agent. Referring to the same, first, second, prior, or additional agent means an existing agent: call message_existing_agent before claiming work started. A correction, clarification, update, redirect, continuation, or retry also requires message_existing_agent exactly once. While work is pending, start_new_agent requires parallel=true and only an explicit request for another independent concurrent agent permits it. On every new status, progress, completion, or result turn, call get_agent_result and never answer from conversation memory or resend the prompt. If the intended existing agent is unclear, call get_work_overview first. Every new close, cleanup, or deletion turn requires a fresh close_agent call. When pane_id is given, call close_agent directly; otherwise identify exact pane IDs first. Call close_agent separately once per requested pane; there is no bulk close. Never reuse a prior close result or claim a pane was closed without a successful close_agent result for that same pane_id. After an agent tool returns pending or completed, follow its follow_up_instruction: never resend that prompt or start another agent for the same request, but other reads and follow-ups in the same turn are fine. To read a long or truncated reply in full, call read_agent_reply. If the user asks to stop or cancel, do not start or message an agent; explain that this natural endpoint cannot cancel work. Never claim an agent accepted, replied, or stopped unless the tool result says so. Omit backend unless the user explicitly names Claude, OpenCode, Codex, or Grok. Omit model and effort unless the user names them; only start_new_agent accepts them, because an existing agent keeps the model and effort it started with. Write prompts in English unless the user requests another language, and preserve agent replies in their original language."
             }
             ToolSurface::Full => {
-                "Full slopctl-compatible supervisor for slopd-managed agent panes. Prefer start_new_agent only when the user explicitly asks for an additional independent agent. Use message_existing_agent for a correction, clarification, update, redirect, or continuation of existing work. Use get_agent_result with no arguments for status, progress, completion, or result unless a prior result supplied an exact request_id; never resend the prompt. Both mutating operations wait three seconds by default, then return a completed result or a pending background mailbox request with authoritative follow_up_instruction. ask_or_tell_agent remains available as a lower-level combined operation. Use get_work_overview to identify an existing pane from human context. create_pane, send_prompt, and wait_for_reply are low-level controls and must not substitute for the atomic operations. Omit backend unless the user explicitly names an agent type. Preserve the language of agent replies and transcript excerpts."
+                "Full slopctl-compatible supervisor for slopd-managed agent panes. Prefer start_new_agent only when the user explicitly asks for an additional independent agent, and fork_agent only when they ask to fork an existing agent's conversation into a new one. Use message_existing_agent for a correction, clarification, update, redirect, or continuation of existing work. Use get_agent_result with no arguments for status, progress, completion, or result unless a prior result supplied an exact request_id; never resend the prompt. Both mutating operations wait three seconds by default, then return a completed result or a pending background mailbox request with authoritative follow_up_instruction. ask_or_tell_agent remains available as a lower-level combined operation. Use get_work_overview to identify an existing pane from human context. create_pane, send_prompt, and wait_for_reply are low-level controls and must not substitute for the atomic operations. Omit backend unless the user explicitly names an agent type. Preserve the language of agent replies and transcript excerpts."
             }
         };
         ServerInfo::new(

@@ -10,6 +10,7 @@ const SIMPLE_NAMES: &[&str] = &[
     "delete_memory",
     "get_work_overview",
     "start_new_agent",
+    "fork_agent",
     "message_existing_agent",
     "close_agent",
     "get_agent_result",
@@ -93,7 +94,7 @@ pub fn all() -> Vec<Tool> {
         ),
         tool(
             "start_new_agent",
-            "Start exactly one new independent agent. Use only when the user explicitly asks to start, create, or add a new, separate, or additional independent agent. Never use for a correction, clarification, update, redirect, continuation, retry, progress question, or result question about prior work: use message_existing_agent or get_agent_result. Referring to the same, first, second, prior, or additional agent means an existing agent, not a new one. A changed or repeated wording does not mean the user wants another agent. While another agent request is pending, this tool rejects the call unless parallel=true; set parallel=true only when the user explicitly asks for another independent concurrent agent. Call this tool before saying work started. This tool waits three seconds by default; after it returns pending or completed, follow follow_up_instruction and never resend the prompt or start another agent for the same request. Other reads and follow-ups are fine. This tool never accepts or reuses a pane_id. Omit backend for the usual or default agent. Omit model and effort unless the user names them. Translate the user's task to English unless the user explicitly requests another language; preserve the agent reply's language.",
+            "Start exactly one new independent agent. Use only when the user explicitly asks to start, create, or add a new, separate, or additional independent agent. Never use for a correction, clarification, update, redirect, continuation, retry, progress question, or result question about prior work: use message_existing_agent or get_agent_result. Referring to the same, first, second, prior, or additional agent means an existing agent, not a new one. A changed or repeated wording does not mean the user wants another agent. While another agent request is pending, this tool rejects the call unless parallel=true; set parallel=true only when the user explicitly asks for another independent concurrent agent. Call this tool before saying work started. This tool waits three seconds by default; after it returns pending or completed, follow follow_up_instruction and never resend the prompt or start another agent for the same request. Other reads and follow-ups are fine. This tool never accepts or reuses a pane_id; to start from a copy of an existing agent's conversation, use fork_agent. Omit backend for the usual or default agent. Omit model and effort unless the user names them. Translate the user's task to English unless the user explicitly requests another language; preserve the agent reply's language.",
             json!({
                 "type": "object",
                 "properties": {
@@ -106,6 +107,20 @@ pub fn all() -> Vec<Tool> {
                     "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 300, "default": 3, "description": "Seconds to wait before returning a pending background mailbox request." }
                 },
                 "required": ["prompt"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "fork_agent",
+            "Fork an existing agent: start exactly one new agent that continues from a copy of that agent's conversation, then send the new agent one task. Use only when the user explicitly asks to fork, branch, or copy an existing agent, or to start a new agent that keeps an existing agent's context. pane_id names the source agent; copy it from get_work_overview or a prior result. The source agent receives nothing and keeps its own conversation. The fork runs the source's agent type and account in the source's working directory. Never use for a follow-up to the source agent (use message_existing_agent) or for a new agent without prior context (use start_new_agent). Call this tool before saying work started. It waits three seconds by default; after it returns pending or completed, follow follow_up_instruction and never resend the prompt or fork again for the same request. The result's pane_id is the fork; send later follow-ups for it with message_existing_agent and that pane_id. Translate the user's task to English unless the user explicitly requests another language; preserve the agent reply's language.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "pane_id": pane_id_schema(),
+                    "prompt": { "type": "string", "description": "The fork's task. Translate the user's task to English for this prompt unless the user explicitly requests another language." },
+                    "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 300, "default": 3, "description": "Seconds to wait before returning a pending background mailbox request." }
+                },
+                "required": ["pane_id", "prompt"],
                 "additionalProperties": false
             }),
         ),
@@ -311,6 +326,7 @@ fn metadata(name: &str) -> (&'static str, bool, bool, bool) {
         "get_status" => ("Get daemon status", true, false, true),
         "get_work_overview" => ("Get work overview", true, false, true),
         "start_new_agent" => ("Start new agent", false, false, false),
+        "fork_agent" => ("Fork agent", false, false, false),
         "message_existing_agent" => ("Message existing agent", false, false, false),
         "close_agent" => ("Close agent", false, true, true),
         "list_panes" => ("List live panes", true, false, true),
@@ -420,7 +436,7 @@ fn output_schema(name: &str) -> Value {
             "status": { "type": "string", "enum": ["closed"] },
             "answer": { "type": "string" }
         }),
-        "start_new_agent" | "message_existing_agent" | "ask_or_tell_agent" => {
+        "start_new_agent" | "fork_agent" | "message_existing_agent" | "ask_or_tell_agent" => {
             let mut properties = mailbox_entry_schema()["properties"].clone();
             properties["request_reused"] = json!({ "type": "boolean", "description": "True when an identical recent call returned the original request instead of submitting duplicate work." });
             properties

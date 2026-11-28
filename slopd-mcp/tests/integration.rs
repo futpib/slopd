@@ -480,6 +480,7 @@ async fn lists_supervisor_tools_and_requires_bearer() {
             "get_status",
             "get_work_overview",
             "start_new_agent",
+            "fork_agent",
             "message_existing_agent",
             "close_agent",
             "list_panes",
@@ -635,6 +636,7 @@ async fn lists_supervisor_tools_and_requires_bearer() {
         ("get_status", true, false, true),
         ("get_work_overview", true, false, true),
         ("start_new_agent", false, false, false),
+        ("fork_agent", false, false, false),
         ("message_existing_agent", false, false, false),
         ("list_panes", true, false, true),
         ("create_pane", false, false, false),
@@ -732,6 +734,7 @@ async fn natural_surface_separates_new_and_existing_agents() {
             "switch_tmux_focus",
             "get_work_overview",
             "start_new_agent",
+            "fork_agent",
             "message_existing_agent",
             "close_agent",
             "get_agent_result",
@@ -1354,6 +1357,129 @@ async fn natural_surface_closes_only_the_named_agent() {
     )
     .await;
     assert_eq!(tool_payload(&closed)["closed"], true, "{closed}");
+}
+
+/// fork_agent starts a new agent on a copy of an existing agent's
+/// conversation and gives only the fork the new task.
+#[tokio::test]
+async fn natural_surface_forks_an_agent_with_its_conversation() {
+    let Some((env, _daemon, _claude_config)) = spawn_env() else {
+        eprintln!("skipping: tmux is unavailable");
+        return;
+    };
+    let addr = start_mcp(env.socket_path(), None).await;
+    let client = http_client();
+    let (initialized, session) = initialize_at(&client, addr, None, "/mcp").await;
+    assert!(
+        initialized["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("fork_agent"),
+        "{initialized}"
+    );
+    let call = |id: u64, name: &'static str, arguments: Value| {
+        let client = client.clone();
+        let session = session.clone();
+        async move {
+            call_tool_at(
+                &client,
+                addr,
+                None,
+                session.as_deref(),
+                "/mcp",
+                id,
+                name,
+                arguments,
+            )
+            .await
+        }
+    };
+
+    let missing = call(180, "fork_agent", json!({ "prompt": "FORK_CHILD_CANARY" })).await;
+    assert_eq!(missing["error"]["code"], -32602, "{missing}");
+
+    let started = call(
+        181,
+        "start_new_agent",
+        json!({ "prompt": "FORK_SOURCE_CANARY", "wait_seconds": 10 }),
+    )
+    .await;
+    let started = tool_payload(&started);
+    assert_eq!(started["status"], "completed", "{started}");
+    let source = started["pane_id"].as_str().unwrap().to_string();
+
+    let forked = call(
+        182,
+        "fork_agent",
+        json!({ "pane_id": source, "prompt": "FORK_CHILD_CANARY", "wait_seconds": 10 }),
+    )
+    .await;
+    let forked = tool_payload(&forked);
+    assert_eq!(forked["status"], "completed", "{forked}");
+    assert_eq!(
+        forked["reply"].as_str().map(str::trim),
+        Some("mock response to: FORK_CHILD_CANARY"),
+        "{forked}"
+    );
+    assert_eq!(forked["request_reused"], false, "{forked}");
+    let fork = forked["pane_id"].as_str().unwrap().to_string();
+    assert_ne!(fork, source, "{forked}");
+
+    let repeated = call(
+        183,
+        "fork_agent",
+        json!({ "pane_id": source, "prompt": "FORK_CHILD_CANARY", "wait_seconds": 10 }),
+    )
+    .await;
+    let repeated = tool_payload(&repeated);
+    assert_eq!(repeated["request_reused"], true, "{repeated}");
+    assert_eq!(repeated["request_id"], forked["request_id"], "{repeated}");
+
+    let overview = call(
+        184,
+        "get_work_overview",
+        json!({ "pane_id": fork, "context_before": 2 }),
+    )
+    .await;
+    let overview = tool_payload(&overview);
+    let pane = &overview["panes"][0];
+    assert_eq!(pane["last_request_excerpt"], "FORK_CHILD_CANARY", "{pane}");
+    assert_eq!(
+        pane["context_before"],
+        json!([
+            { "role": "user", "kind": "request", "text": "FORK_SOURCE_CANARY" },
+            { "role": "assistant", "kind": "reply", "text": "mock response to: FORK_SOURCE_CANARY" },
+        ]),
+        "{pane}"
+    );
+
+    let overview = call(185, "get_work_overview", json!({ "pane_id": source })).await;
+    let overview = tool_payload(&overview);
+    assert_eq!(
+        overview["panes"][0]["last_request_excerpt"], "FORK_SOURCE_CANARY",
+        "{overview}"
+    );
+
+    let followed = call(
+        186,
+        "message_existing_agent",
+        json!({ "prompt": "FORK_FOLLOW_UP_CANARY", "wait_seconds": 10 }),
+    )
+    .await;
+    let followed = tool_payload(&followed);
+    assert_eq!(followed["pane_id"], fork, "{followed}");
+
+    let unknown = call(
+        187,
+        "fork_agent",
+        json!({ "pane_id": "%999999", "prompt": "FORK_UNKNOWN_CANARY", "wait_seconds": 10 }),
+    )
+    .await;
+    let unknown = tool_payload(&unknown);
+    assert_eq!(unknown["status"], "failed", "{unknown}");
+    assert!(unknown["pane_id"].is_null(), "{unknown}");
+    let overview = call(188, "get_work_overview", json!({})).await;
+    assert_eq!(tool_payload(&overview)["count"], 2, "{overview}");
 }
 
 #[tokio::test]
