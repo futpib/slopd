@@ -3614,6 +3614,7 @@ mod tests {
         transcript_text, valid_pane_id,
     };
     use serde_json::{Value, json};
+    use std::collections::BTreeSet;
 
     fn transcript(cursor: u64, event_type: &str, payload: Value) -> libslop::Record {
         libslop::Record {
@@ -3896,6 +3897,71 @@ mod tests {
         );
         assert_eq!(overview["more_before"], true);
         assert_eq!(overview["more_after"], true);
+    }
+
+    /// The overview pane schema forbids unlisted fields, and clients that
+    /// validate structured content reject the whole get_work_overview result
+    /// when a pane carries one. turn_failure once shipped without a schema
+    /// entry and Claude.ai failed every overview call.
+    #[test]
+    fn overview_panes_emit_exactly_the_schema_fields() {
+        let record = |event_type: &str, payload: Value| libslop::Record {
+            source: "transcript".into(),
+            event_type: event_type.into(),
+            pane_id: Some("%1".into()),
+            payload,
+            cursor: Some(1),
+        };
+        let records = [
+            record("userMessage", json!({ "text": "question" })),
+            record(
+                "turn_failed",
+                json!({
+                    "error": { "message": "at capacity" },
+                    "error_code": "server_overloaded",
+                    "retryable": false,
+                    "retry_scheduled": false,
+                }),
+            ),
+        ];
+        let pane = libslop::PaneInfo {
+            pane_id: "%1".into(),
+            created_at: 1,
+            last_active: 1,
+            session_id: None,
+            parent_pane_id: None,
+            tags: Vec::new(),
+            state: libslop::PaneState::Ready,
+            detailed_state: libslop::PaneDetailedState::Ready,
+            working_dir: None,
+            transcript_path: None,
+            account: "codex".into(),
+            backend: libslop::Backend::Codex,
+            pane_title: None,
+        };
+
+        let overview = overview_pane(&pane, &records, 0, 0, None);
+        let schema = crate::tools::overview_pane_schema();
+        let emitted = overview
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<BTreeSet<_>>();
+        let listed = schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<BTreeSet<_>>();
+        let required = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|key| key.as_str().unwrap().to_string())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(emitted, listed);
+        assert_eq!(emitted, required.iter().collect::<BTreeSet<_>>());
+        assert_eq!(overview["turn_failure"]["error_code"], "server_overloaded");
     }
 
     #[test]

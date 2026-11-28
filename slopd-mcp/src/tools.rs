@@ -582,7 +582,7 @@ fn compact_pane_schema() -> Value {
     })
 }
 
-fn overview_pane_schema() -> Value {
+pub(crate) fn overview_pane_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
@@ -601,13 +601,14 @@ fn overview_pane_schema() -> Value {
             "latest_reply_excerpt": { "type": ["string", "null"], "description": "Verbatim agent excerpt in its original language; do not translate unless asked." },
             "latest_reply_truncated": { "type": "boolean", "description": "The excerpt is shortened; call read_agent_reply with this pane_id for the complete reply." },
             "reply_complete": { "type": "boolean" },
+            "turn_failure": { "type": ["object", "null"], "description": "The backend failure that ended the latest turn (error_code, error.message, retryable, retry_scheduled), or null when it did not fail." },
             "context_before": { "type": "array", "items": overview_context_schema(), "description": "Requested messages immediately before the latest user prompt, oldest first." },
             "context_after": { "type": "array", "items": overview_context_schema(), "description": "Requested agent messages after the latest user prompt, oldest first. The newest requested messages are returned." },
             "more_before": { "type": "boolean", "description": "More meaningful messages exist before context_before. Increase context_before to retrieve them." },
             "more_after": { "type": "boolean", "description": "More meaningful messages exist after context_after. Increase context_after to retrieve them." },
             "transcript_error": { "type": ["string", "null"] }
         },
-        "required": ["pane_id", "backend", "account", "state", "detailed_state", "tags", "title", "working_dir", "last_request_excerpt", "task_context_excerpt", "current_activity_excerpt", "latest_tool_name", "latest_reply_excerpt", "latest_reply_truncated", "reply_complete", "context_before", "context_after", "more_before", "more_after", "transcript_error"],
+        "required": ["pane_id", "backend", "account", "state", "detailed_state", "tags", "title", "working_dir", "last_request_excerpt", "task_context_excerpt", "current_activity_excerpt", "latest_tool_name", "latest_reply_excerpt", "latest_reply_truncated", "reply_complete", "turn_failure", "context_before", "context_after", "more_before", "more_after", "transcript_error"],
         "additionalProperties": false
     })
 }
