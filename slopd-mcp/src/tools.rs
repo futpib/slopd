@@ -17,6 +17,8 @@ const SIMPLE_NAMES: &[&str] = &[
     "read_agent_reply",
     "configure_notifications",
     "switch_tmux_focus",
+    "discover_tools",
+    "dispatch_tool",
 ];
 
 pub fn simple_names() -> &'static [&'static str] {
@@ -298,6 +300,24 @@ pub fn all() -> Vec<Tool> {
                 "additionalProperties": false
             }),
         ),
+        tool(
+            "discover_tools",
+            "Return the current definitions of every tool on this endpoint: name, description, input schema, output schema, and annotations. Call it when a tool that the user, these instructions, or a tool result names is missing from your tool list: tools added after this conversation started are reachable only through discovery. Then call the tool directly if your client lists it, or through dispatch_tool. Discovery does not invoke any tool.",
+            empty_schema(),
+        ),
+        tool(
+            "dispatch_tool",
+            "Call exactly one tool returned by discover_tools, by its exact name, with a JSON arguments object that matches its inputSchema. Use it for a tool missing from your own tool list. The selected tool's description, rules, and follow_up_instruction apply exactly as for a direct call, and its result or error is returned unchanged. Cannot call discover_tools or dispatch_tool.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Exact tool name from discover_tools, other than discover_tools and dispatch_tool." },
+                    "arguments": { "type": "object", "additionalProperties": true, "description": "Arguments matching the selected tool's inputSchema, as a JSON object, not a string. Use {} for a tool without arguments." }
+                },
+                "required": ["name", "arguments"],
+                "additionalProperties": false
+            }),
+        ),
     ];
     tools
 }
@@ -350,6 +370,8 @@ fn metadata(name: &str) -> (&'static str, bool, bool, bool) {
         "restore_backup" => ("Restore backup", false, false, true),
         "list_dead_panes" => ("List dead panes", true, false, true),
         "revive_pane" => ("Revive pane", false, false, false),
+        "discover_tools" => ("Discover current tools", true, false, true),
+        "dispatch_tool" => ("Call a tool by name", false, true, false),
         _ => unreachable!("missing MCP tool metadata for {name}"),
     }
 }
@@ -504,6 +526,12 @@ fn output_schema(name: &str) -> Value {
             "pane_id": pane_id_schema(),
             "grave_id": { "type": "string" }
         }),
+        "discover_tools" => json!({
+            "tools": { "type": "array", "items": { "type": "object" }, "description": "The current tools/list definitions for this endpoint." },
+            "dispatch_excluded": { "type": "array", "items": { "type": "string" }, "description": "Tools callable directly but not through dispatch_tool." }
+        }),
+        // The selected tool's own result, whatever its shape.
+        "dispatch_tool" => json!({}),
         _ => unreachable!("missing MCP output schema for {name}"),
     };
     json!({ "type": "object", "properties": properties, "additionalProperties": true })

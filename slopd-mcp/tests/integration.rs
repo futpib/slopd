@@ -501,6 +501,8 @@ async fn lists_supervisor_tools_and_requires_bearer() {
             "restore_backup",
             "list_dead_panes",
             "revive_pane",
+            "discover_tools",
+            "dispatch_tool",
         ]
     );
     let send = listed["result"]["tools"]
@@ -655,6 +657,8 @@ async fn lists_supervisor_tools_and_requires_bearer() {
         ("restore_backup", false, false, true),
         ("list_dead_panes", true, false, true),
         ("revive_pane", false, false, false),
+        ("discover_tools", true, false, true),
+        ("dispatch_tool", false, true, false),
     ];
     for (name, read_only, destructive, idempotent) in expected_annotations {
         let tool = listed["result"]["tools"]
@@ -739,6 +743,8 @@ async fn natural_surface_separates_new_and_existing_agents() {
             "close_agent",
             "get_agent_result",
             "read_agent_reply",
+            "discover_tools",
+            "dispatch_tool",
         ]
     );
     for name in ["start_new_agent", "message_existing_agent"] {
@@ -1357,6 +1363,125 @@ async fn natural_surface_closes_only_the_named_agent() {
     )
     .await;
     assert_eq!(tool_payload(&closed)["closed"], true, "{closed}");
+}
+
+/// A client whose tool list predates a deploy reaches new tools through
+/// discover_tools and dispatch_tool, which go through the same checks and
+/// handlers as direct calls on that endpoint.
+#[tokio::test]
+async fn natural_surface_discovers_and_dispatches_tools_by_name() {
+    let Some((env, _daemon, _claude_config)) = spawn_env() else {
+        eprintln!("skipping: tmux is unavailable");
+        return;
+    };
+    let addr = start_mcp(env.socket_path(), None).await;
+    let client = http_client();
+    let (initialized, session) = initialize_at(&client, addr, None, "/mcp").await;
+    let instructions = initialized["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("discover_tools"), "{initialized}");
+    assert!(instructions.contains("dispatch_tool"), "{initialized}");
+    let call = |id: u64, name: &'static str, arguments: Value| {
+        let client = client.clone();
+        let session = session.clone();
+        async move {
+            call_tool_at(
+                &client,
+                addr,
+                None,
+                session.as_deref(),
+                "/mcp",
+                id,
+                name,
+                arguments,
+            )
+            .await
+        }
+    };
+
+    let listed = read_rpc_message(
+        rpc_at(
+            &client,
+            addr,
+            None,
+            session.as_deref(),
+            "/mcp",
+            json!({ "jsonrpc": "2.0", "id": 190, "method": "tools/list" }),
+        )
+        .await,
+    )
+    .await;
+    let discovered = tool_payload(&call(191, "discover_tools", json!({})).await);
+    assert_eq!(
+        discovered["tools"], listed["result"]["tools"],
+        "{discovered}"
+    );
+    assert_eq!(
+        discovered["dispatch_excluded"],
+        json!(["discover_tools", "dispatch_tool"])
+    );
+    let rejected = call(192, "discover_tools", json!({ "name": "fork_agent" })).await;
+    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+
+    let direct = tool_payload(&call(193, "get_work_overview", json!({})).await);
+    let dispatched = call(
+        194,
+        "dispatch_tool",
+        json!({ "name": "get_work_overview", "arguments": {} }),
+    )
+    .await;
+    assert_eq!(tool_payload(&dispatched), direct, "{dispatched}");
+
+    let started = call(
+        195,
+        "dispatch_tool",
+        json!({
+            "name": "start_new_agent",
+            "arguments": { "prompt": "DISPATCH_SOURCE_CANARY", "wait_seconds": 10 }
+        }),
+    )
+    .await;
+    let started = tool_payload(&started);
+    assert_eq!(started["status"], "completed", "{started}");
+    let source = started["pane_id"].as_str().unwrap().to_string();
+    let forked = call(
+        196,
+        "dispatch_tool",
+        json!({
+            "name": "fork_agent",
+            "arguments": { "pane_id": source, "prompt": "DISPATCH_FORK_CANARY", "wait_seconds": 10 }
+        }),
+    )
+    .await;
+    let forked = tool_payload(&forked);
+    assert_eq!(forked["status"], "completed", "{forked}");
+    assert_ne!(forked["pane_id"], source, "{forked}");
+
+    let invalid = call(
+        197,
+        "dispatch_tool",
+        json!({ "name": "fork_agent", "arguments": { "prompt": "DISPATCH_NO_SOURCE" } }),
+    )
+    .await;
+    assert_eq!(invalid["error"]["code"], -32602, "{invalid}");
+
+    for (id, arguments) in [
+        (198, json!({ "name": "list_panes", "arguments": {} })),
+        (199, json!({ "name": "no_such_tool", "arguments": {} })),
+        (200, json!({ "name": "dispatch_tool", "arguments": {} })),
+        (201, json!({ "name": "discover_tools", "arguments": {} })),
+        (
+            202,
+            json!({ "name": "get_work_overview", "arguments": "{}" }),
+        ),
+        (203, json!({ "name": "get_work_overview" })),
+        (
+            204,
+            json!({ "name": "get_work_overview", "arguments": {}, "extra": true }),
+        ),
+    ] {
+        let rejected = call(id, "dispatch_tool", arguments.clone()).await;
+        assert_eq!(rejected["error"]["code"], -32602, "{arguments} {rejected}");
+    }
 }
 
 /// fork_agent starts a new agent on a copy of an existing agent's

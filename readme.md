@@ -1911,6 +1911,14 @@ and account in the source's working directory with a copy of its conversation,
 then sends the fork the prompt through the same mailbox as `start_new_agent`.
 The source pane receives nothing.
 
+Both endpoints also expose `discover_tools` and `dispatch_tool`. Clients such
+as Claude.ai keep the tool list a conversation started with, so a tool deployed
+later is invisible to that conversation even though `tools/list` already
+returns it. `discover_tools` returns the endpoint's current `tools/list`
+definitions, and `dispatch_tool` calls one of them by exact `name` with a JSON
+`arguments` object, through the same checks and handler as a direct call.
+Neither can be called through `dispatch_tool`.
+
 `get_work_overview` shortens replies to excerpts and sets
 `latest_reply_truncated` when it did. `read_agent_reply` returns the complete
 final reply, either for a mailbox `request_id` or for a `pane_id`'s latest
