@@ -444,15 +444,8 @@ async fn lists_supervisor_tools_and_requires_bearer() {
         instructions.contains("message_existing_agent"),
         "{initialized}"
     );
-    assert!(instructions.contains("progress"), "{initialized}");
-    assert!(
-        instructions.contains("additional independent"),
-        "{initialized}"
-    );
-    assert!(
-        instructions.contains("Preserve the language"),
-        "{initialized}"
-    );
+    assert!(instructions.contains("get_agent_result"), "{initialized}");
+    assert!(instructions.contains("ask_or_tell_agent"), "{initialized}");
 
     let listed = rpc_json(
         &client,
@@ -521,7 +514,7 @@ async fn lists_supervisor_tools_and_requires_bearer() {
         send["description"]
             .as_str()
             .unwrap()
-            .contains("Use ask_or_tell_agent for ordinary agent work")
+            .contains("ask_or_tell_agent")
     );
     assert_eq!(send["annotations"]["readOnlyHint"], false);
     assert_eq!(send["annotations"]["destructiveHint"], false);
@@ -538,13 +531,7 @@ async fn lists_supervisor_tools_and_requires_bearer() {
         get_agent_result["description"]
             .as_str()
             .unwrap()
-            .contains("including creation or startup failures")
-    );
-    assert!(
-        get_agent_result["description"]
-            .as_str()
-            .unwrap()
-            .contains("old unrelated result is never substituted")
+            .contains("wait_seconds")
     );
     assert!(
         get_agent_result["inputSchema"]["properties"]
@@ -576,13 +563,7 @@ async fn lists_supervisor_tools_and_requires_bearer() {
         overview["description"]
             .as_str()
             .unwrap()
-            .contains("where work left off")
-    );
-    assert!(
-        overview["description"]
-            .as_str()
-            .unwrap()
-            .contains("call this same tool again")
+            .contains("context_before")
     );
     assert_eq!(
         overview["inputSchema"]["properties"]["context_before"]["maximum"],
@@ -618,10 +599,11 @@ async fn lists_supervisor_tools_and_requires_bearer() {
         .find(|tool| tool["name"] == "list_panes")
         .unwrap();
     assert!(
-        list_panes["description"]
+        list_panes["outputSchema"]["properties"]["panes"]["items"]["properties"]["state"]
+            ["description"]
             .as_str()
             .unwrap()
-            .contains("busy means actively working")
+            .contains("awaiting_input: blocked on the user")
     );
     assert_eq!(
         list_panes["outputSchema"]["properties"]["panes"]["items"]["properties"]["state"]["enum"],
@@ -758,20 +740,6 @@ async fn natural_surface_separates_new_and_existing_agents() {
             .iter()
             .find(|tool| tool["name"] == name)
             .unwrap();
-        assert!(
-            tool["description"]
-                .as_str()
-                .unwrap()
-                .contains("Translate the user's task to English"),
-            "{tool}"
-        );
-        assert!(
-            tool["inputSchema"]["properties"]["prompt"]["description"]
-                .as_str()
-                .unwrap()
-                .contains("Translate the user's task to English"),
-            "{tool}"
-        );
         assert_eq!(
             tool["inputSchema"]["properties"]["wait_seconds"]["default"], 3,
             "{tool}"
@@ -787,7 +755,7 @@ async fn natural_surface_separates_new_and_existing_agents() {
         start["description"]
             .as_str()
             .unwrap()
-            .contains("changed or repeated wording"),
+            .contains("parallel=true"),
         "{start}"
     );
     let message = listed["result"]["tools"]
@@ -800,7 +768,7 @@ async fn natural_surface_separates_new_and_existing_agents() {
         message["description"]
             .as_str()
             .unwrap()
-            .contains("corrections, clarifications"),
+            .contains("contacted most recently"),
         "{message}"
     );
     let result = listed["result"]["tools"]
@@ -810,10 +778,7 @@ async fn natural_surface_separates_new_and_existing_agents() {
         .find(|tool| tool["name"] == "get_agent_result")
         .unwrap();
     assert!(
-        result["description"]
-            .as_str()
-            .unwrap()
-            .contains("status, progress, completion, or result"),
+        result["description"].as_str().unwrap().contains("progress"),
         "{result}"
     );
     let close = listed["result"]["tools"]
@@ -825,10 +790,14 @@ async fn natural_surface_separates_new_and_existing_agents() {
     assert!(
         close["description"]
             .as_str()
-            .is_some_and(|description| description.contains("Every new close")
-                && description.contains("without get_work_overview")),
+            .is_some_and(|description| description.contains("one pane per call")),
         "{close}"
     );
+    // Each rule is stated once, so no definition needs a long description.
+    for tool in listed["result"]["tools"].as_array().unwrap() {
+        let description = tool["description"].as_str().unwrap();
+        assert!(description.len() <= 400, "{}: {description}", tool["name"]);
+    }
     assert_eq!(close["inputSchema"]["required"], json!(["pane_id"]));
     assert_eq!(close["inputSchema"]["additionalProperties"], false);
     assert_eq!(
@@ -2683,8 +2652,7 @@ async fn wait_assistant_alias_catches_a_codex_reply() {
         assert!(
             invalid["error"]["message"]
                 .as_str()
-                .is_some_and(|message| message.contains("Expected exactly \"%<digits>\"")
-                    && message.contains("Do not spell \"%\" as \"percent\"")),
+                .is_some_and(|message| message.contains("followed by digits")),
             "{tool}: {invalid}"
         );
         assert_eq!(
@@ -3141,7 +3109,7 @@ async fn simple_mode_hides_events_and_waits_for_the_final_reply() {
     assert!(
         initialized["result"]["instructions"]
             .as_str()
-            .is_some_and(|text| text.contains("get_agent_result with no arguments")),
+            .is_some_and(|text| text.contains("get_agent_result")),
         "{initialized}"
     );
     let listed = rpc_json(
