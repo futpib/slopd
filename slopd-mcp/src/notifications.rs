@@ -57,10 +57,9 @@ impl Notifications {
                 "configuration": configuration,
                 "expires_at_unix_ms": now_ms() + duration_seconds * 1000,
                 "sequence": 0,
-                "events": [],
-                "subscription_required": true,
-                "delivery_instruction": "The MCP host must subscribe to resource_uri and read it after notifications/resources/updated. A notification does not automatically start a model turn. Keep the last sequence to deduplicate events."
-            })).0,
+                "events": []
+            }))
+            .0,
             id,
             task: Mutex::new(None),
         });

@@ -276,7 +276,10 @@ async fn request_resources_and_filtered_watches_handle_completion_before_subscri
     let result = call_tool(&client, addr, None, session.as_deref(), 320, "start_new_agent", json!({"backend":"codex","account":"codex","prompt":"NOTIFICATION_RESULT","wait_seconds":10})).await;
     let result = tool_payload(&result);
     assert_eq!(result["status"], "completed");
-    let uri = result["resource_uri"].as_str().unwrap();
+    let uri = &format!(
+        "slopd://requests/{}",
+        result["request_id"].as_str().unwrap()
+    );
     let mut events = subscribe_modern(&client, addr, uri).await;
     events.updated(uri).await;
     assert_eq!(
@@ -339,7 +342,10 @@ async fn pending_request_notifies_only_after_its_final_reply() {
     .await;
     let result = tool_payload(&result);
     assert_eq!(result["status"], "pending");
-    let uri = result["resource_uri"].as_str().unwrap();
+    let uri = &format!(
+        "slopd://requests/{}",
+        result["request_id"].as_str().unwrap()
+    );
     let mut events = subscribe_modern(&client, addr, uri).await;
     events.quiet().await;
     call_tool(

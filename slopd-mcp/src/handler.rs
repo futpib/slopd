@@ -354,58 +354,28 @@ impl MailboxEntry {
         .with_mime_type("application/json")
     }
 
+    /// The request's facts: what it is, where it runs, and how it ended.
+    /// Fields that do not apply (a reply before completion, an error without
+    /// a failure, a pane before one was allocated) are left out.
     fn json(&self) -> Value {
-        let pane_id = self.pane_id();
-        let result_instruction = format!(
-            "On a later user turn asking for status, progress, completion, or the result, call get_agent_result with request_id {:?}; do not call start_new_agent or resend the prompt.",
-            self.request_id
-        );
-        let update_instruction = pane_id.as_ref().map_or_else(
-            || "On a later correction, clarification, update, redirect, or continuation, call message_existing_agent exactly once; do not call start_new_agent.".to_string(),
-            |pane_id| format!("On a later correction, clarification, update, redirect, or continuation, call message_existing_agent exactly once with pane_id {pane_id:?}; do not call start_new_agent."),
-        );
-        let (status, finished, reply, error, answer, follow_up_instruction) = match self.state() {
-            MailboxState::Pending => (
-                "pending",
-                false,
-                Value::Null,
-                Value::Null,
-                json!("The agent accepted the task and is still working in the background."),
-                format!("Tell the user the agent is working in the background. Do not resend this prompt or start another agent for this request. For status, progress, completion, or the result, re-check with get_agent_result instead of answering from conversation memory. {result_instruction} {update_instruction} Other reads and follow-ups, in this turn or later, are fine. Only call start_new_agent if the user explicitly asks to start an additional independent agent."),
-            ),
-            MailboxState::Completed(reply) => (
-                "completed",
-                true,
-                json!(reply.clone()),
-                Value::Null,
-                json!(reply),
-                format!("Give the completed answer to the user. Do not resend this prompt or start another agent for this request. If reply is long, read_agent_reply with request_id {:?} returns it in pages. For later status or result questions, re-check with get_agent_result instead of answering from conversation memory. {result_instruction} {update_instruction} Other reads and follow-ups, in this turn or later, are fine. Only call start_new_agent if the user explicitly asks to start an additional independent agent.", self.request_id),
-            ),
-            MailboxState::Failed(error) => (
-                "failed",
-                true,
-                Value::Null,
-                json!(error),
-                json!(format!(
-                    "The request failed and no agent reply was received: {error}. Do not claim that the agent accepted or completed it."
-                )),
-                "Tell the user this request failed. Do not retry, resend it, or start another agent unless the user explicitly asks you to.".to_string(),
-            ),
+        let mut result = json!({ "request_id": self.request_id });
+        if let Some(pane_id) = self.pane_id() {
+            result["pane_id"] = json!(pane_id);
+        }
+        let (status, finished) = match self.state() {
+            MailboxState::Pending => ("pending", false),
+            MailboxState::Completed(reply) => {
+                result["reply"] = json!(reply);
+                ("completed", true)
+            }
+            MailboxState::Failed(error) => {
+                result["error"] = json!(error);
+                ("failed", true)
+            }
         };
-        json!({
-            "request_id": self.request_id,
-            "resource_uri": self.resource().uri,
-            "pane_id": pane_id,
-            "prompt": self.prompt,
-            "created_at_unix_ms": self.created_at_unix_ms,
-            "status": status,
-            "finished": finished,
-            "reply": reply,
-            "error": error,
-            "answer": answer,
-            "agent_reply_received": status == "completed",
-            "follow_up_instruction": follow_up_instruction,
-        })
+        result["status"] = json!(status);
+        result["finished"] = json!(finished);
+        result
     }
 }
 
@@ -896,12 +866,10 @@ impl SlopdMcp {
             );
             overview.push(record);
         }
-        let answer = overview_answer(&state_counts, &overview);
         ok_json(json!({
             "count": overview.len(),
             "state_counts": state_counts,
             "panes": overview,
-            "answer": answer,
         }))
     }
 
@@ -982,12 +950,7 @@ impl SlopdMcp {
         let mut client = connect(&self.socket).await?;
         let result = client.kill(pane_id).await;
         let pane_id = self.slopd_result(result).await?;
-        ok_json(json!({
-            "pane_id": pane_id,
-            "closed": true,
-            "status": "closed",
-            "answer": format!("Closed agent pane {pane_id}."),
-        }))
+        ok_json(json!({ "pane_id": pane_id, "closed": true }))
     }
 
     /// One recoverable conversation per entry, newest closed first. A
@@ -1058,12 +1021,10 @@ impl SlopdMcp {
             }
         }
         let now = unix_ms() / 1000;
-        let answer = closed_agents_answer(&agents, &query, more, now);
         ok_json(json!({
             "count": agents.len(),
             "agents": agents.iter().map(|entry| closed_agent(entry, now)).collect::<Vec<_>>(),
             "more": more,
-            "answer": answer,
         }))
     }
 
@@ -1331,15 +1292,13 @@ impl SlopdMcp {
                 let pane_id = entry.pane_id();
                 let target = pane_id.as_deref().unwrap_or("the current agent");
                 let message = format!(
-                    "Agent {target} already has pending work. For a correction, clarification, update, redirect, or continuation, call message_existing_agent with that pane_id. Retry start_new_agent with parallel=true only when the user explicitly asks for another independent concurrent agent."
+                    "Agent {target} already has pending work. Message it with message_existing_agent, or pass parallel=true to start another agent alongside it."
                 );
                 return tool_json_error(json!({
                     "message": message,
                     "status": "blocked_pending_agent",
                     "pane_id": pane_id,
                     "request_id": entry.request_id,
-                    "answer": message,
-                    "next_tool": "message_existing_agent",
                 }));
             }
         };
@@ -1368,7 +1327,9 @@ impl SlopdMcp {
 
         wait_for_mailbox_entry(&entry, wait_seconds).await;
         let mut result = entry.json();
-        result["request_reused"] = json!(request_reused);
+        if request_reused {
+            result["request_reused"] = json!(true);
+        }
         ok_json(result)
     }
 
@@ -1685,25 +1646,10 @@ impl SlopdMcp {
                 .next()
         };
         let Some(entry) = entry else {
-            return ok_json(json!({
-                "found": false,
-                "request_id": null,
-                "pane_id": null,
-                "prompt": null,
-                "created_at_unix_ms": null,
-                "status": "not_found",
-                "finished": null,
-                "reply": null,
-                "error": null,
-                "answer": "No prior agent result exists.",
-                "agent_reply_received": false,
-                "follow_up_instruction": "No background request was found. Do not invent a result. Use message_existing_agent for a correction, clarification, update, redirect, or continuation of an existing agent. Use start_new_agent only when the user explicitly asks for an additional independent agent.",
-            }));
+            return ok_json(json!({ "status": "not_found" }));
         };
         wait_for_mailbox_entry(&entry, wait_seconds).await;
-        let mut result = entry.json();
-        result["found"] = json!(true);
-        ok_json(result)
+        ok_json(entry.json())
     }
 
     /// The complete final reply of a request or of a pane's latest turn,
@@ -1747,21 +1693,6 @@ impl SlopdMcp {
         });
         let end = offset.saturating_add(page.as_deref().map_or(0, |page| page.chars().count()));
         let next_offset = (end < total_chars).then_some(end);
-        let answer = match (status, next_offset) {
-            ("completed", Some(next)) => format!(
-                "Characters {offset}-{end} of {total_chars}. Call read_agent_reply again with offset {next} for the rest."
-            ),
-            ("completed", None) => {
-                format!("The complete reply ends here ({total_chars} characters).")
-            }
-            ("in_progress", _) => {
-                "The agent is still working; this is its latest message so far, not a final reply."
-                    .into()
-            }
-            ("pending", _) => "The agent is still working; no final reply yet.".into(),
-            ("failed", _) => "The request failed without a reply.".into(),
-            _ => "The agent has not replied yet.".into(),
-        };
         ok_json(json!({
             "request_id": request_id,
             "pane_id": pane_id,
@@ -1771,7 +1702,6 @@ impl SlopdMcp {
             "next_offset": next_offset,
             "total_chars": total_chars,
             "error": error,
-            "answer": answer,
         }))
     }
 
@@ -3158,53 +3088,6 @@ fn latest_user_request(records: &[libslop::Record]) -> Option<String> {
         .map(|message| message.text)
 }
 
-fn overview_answer(state_counts: &Value, panes: &[Value]) -> String {
-    if panes.is_empty() {
-        return "No live panes match the request.".into();
-    }
-    let count = panes.len();
-    let busy = state_counts["busy"].as_u64().unwrap_or(0);
-    let ready = state_counts["ready"].as_u64().unwrap_or(0);
-    let awaiting = state_counts["awaiting_input"].as_u64().unwrap_or(0);
-    let booting = state_counts["booting_up"].as_u64().unwrap_or(0);
-    let noun = if count == 1 { "pane" } else { "panes" };
-    let mut answer = format!(
-        "{count} live {noun}: {busy} busy, {ready} ready, {awaiting} awaiting input, {booting} booting."
-    );
-    for pane in panes {
-        let pane_id = pane["pane_id"].as_str().unwrap_or("unknown pane");
-        let backend = pane["backend"].as_str().unwrap_or("unknown backend");
-        let state = pane["state"].as_str().unwrap_or("unknown state");
-        answer.push_str(&format!("\n{pane_id}: {backend}, {state}."));
-        if let Some(request) = pane["last_request_excerpt"].as_str() {
-            answer.push_str(&format!(" Last request excerpt: {}", brief(request)));
-        }
-        if state != "ready" {
-            if let Some(context) = pane["task_context_excerpt"].as_str() {
-                answer.push_str(&format!(" Task context: {}", brief(context)));
-            }
-            if let Some(activity) = pane["current_activity_excerpt"].as_str() {
-                answer.push_str(&format!(" Latest progress: {}", brief(activity)));
-            } else if let Some(tool) = pane["latest_tool_name"].as_str() {
-                answer.push_str(&format!(" Latest recorded tool: {}.", brief(tool)));
-            }
-        }
-        if let Some(reply) = pane["latest_reply_excerpt"].as_str() {
-            let status = if pane["reply_complete"].as_bool() == Some(true) {
-                "Completed reply excerpt"
-            } else {
-                "Current reply excerpt"
-            };
-            answer.push_str(&format!(" {status}: {}", brief(reply)));
-        } else if pane["transcript_error"].is_null() {
-            answer.push_str(" No reply to the latest request is available yet.");
-        } else {
-            answer.push_str(" Recent conversation could not be read.");
-        }
-    }
-    answer
-}
-
 fn brief(text: &str) -> String {
     const LIMIT: usize = 400;
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -3299,50 +3182,6 @@ fn closed_agent_matches(entry: &libslop::GraveEntry, terms: &[String]) -> bool {
     terms.iter().all(|term| haystack.contains(term.as_str()))
 }
 
-fn closed_agents_answer(
-    agents: &[libslop::GraveEntry],
-    query: &str,
-    more: bool,
-    now_secs: u64,
-) -> String {
-    if agents.is_empty() {
-        return if query.trim().is_empty() {
-            "No closed agents can be recovered.".into()
-        } else {
-            format!("No closed agent matching {query:?} can be recovered.")
-        };
-    }
-    let listed = agents
-        .iter()
-        .map(|entry| {
-            format!(
-                "{} {}, closed {}",
-                entry.pane.pane_id,
-                agent_label(entry.pane.pane_title.as_deref()),
-                elapsed_phrase(now_secs.saturating_sub(entry.destroyed_at))
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
-    let noun = if agents.len() == 1 { "agent" } else { "agents" };
-    let more = if more {
-        " More are available; raise limit or narrow query."
-    } else {
-        ""
-    };
-    format!(
-        "{} closed {noun} can be recovered, newest first: {listed}. To reopen one, call recover_agent with its grave_id.{more}",
-        agents.len()
-    )
-}
-
-fn agent_label(title: Option<&str>) -> String {
-    match title {
-        Some(title) => format!("{title:?}"),
-        None => "(untitled)".into(),
-    }
-}
-
 fn elapsed_phrase(seconds: u64) -> String {
     let (count, unit) = match seconds {
         0..60 => return "just now".into(),
@@ -3426,21 +3265,7 @@ fn recovered_agent(
         .pane_title
         .clone()
         .or_else(|| grave.pane.pane_title.clone());
-    let label = agent_label(title.as_deref());
     let pane_id = &live.pane_id;
-    let answer = if already_open {
-        format!("Agent {label} is already open in pane {pane_id}; nothing new was opened.")
-    } else {
-        let readiness = if ready {
-            "It is ready and has not been sent a prompt."
-        } else {
-            "It is still starting and has not been sent a prompt."
-        };
-        format!(
-            "Reopened agent {label}, which had closed in pane {}, in new pane {pane_id} with its full conversation. {readiness}",
-            grave.pane.pane_id
-        )
-    };
     json!({
         "pane_id": pane_id,
         "recovered_from_pane_id": grave.pane.pane_id,
@@ -3452,10 +3277,6 @@ fn recovered_agent(
         "already_open": already_open,
         "ready": ready,
         "state": live.state,
-        "answer": answer,
-        "follow_up_instruction": format!(
-            "Pane {pane_id} now holds this agent. To give it work, call message_existing_agent with pane_id {pane_id}. Do not call recover_agent again or start a new agent for it."
-        ),
     })
 }
 
@@ -4127,8 +3948,8 @@ fn actionable_error(
 mod tests {
     use super::{
         SlopdMcp, TranscriptPages, TranscriptTail, brief, closed_agent, closed_agent_matches,
-        closed_agents_answer, elapsed_phrase, expand_wait_transcripts, failure_retry_scheduled,
-        latest_user_request, overview_pane, parse_backend, preferred_mcp_pane_id, recovered_agent,
+        elapsed_phrase, expand_wait_transcripts, failure_retry_scheduled, latest_user_request,
+        overview_pane, parse_backend, preferred_mcp_pane_id, recovered_agent,
         reply_failure_message, reply_snapshot, request_reply_snapshot, same_prompt,
         select_closed_agent, simple_record, transcript_text, valid_pane_id,
     };
@@ -4806,28 +4627,10 @@ mod tests {
         assert_eq!(recovered["pane_id"], "%175");
         assert_eq!(recovered["recovered_from_pane_id"], "%170");
         assert_eq!(recovered["already_open"], false);
-        assert!(
-            recovered["answer"]
-                .as_str()
-                .unwrap()
-                .contains("in new pane %175 with its full conversation"),
-            "{recovered}"
-        );
-        assert!(
-            recovered["follow_up_instruction"]
-                .as_str()
-                .unwrap()
-                .contains("message_existing_agent with pane_id %175"),
-            "{recovered}"
-        );
+        assert_eq!(recovered["ready"], true);
         let open = recovered_agent(&grave, &live, true, true);
-        assert!(
-            open["answer"]
-                .as_str()
-                .unwrap()
-                .contains("already open in pane %175"),
-            "{open}"
-        );
+        assert_eq!(open["pane_id"], "%175");
+        assert_eq!(open["already_open"], true);
     }
 
     #[test]
@@ -4855,28 +4658,6 @@ mod tests {
         assert!(closed_agent_matches(&entry, &terms("FOCAL quest")));
         assert!(closed_agent_matches(&entry, &terms("code focal")));
         assert!(!closed_agent_matches(&entry, &terms("focal sunshine")));
-    }
-
-    #[test]
-    fn closed_agent_answers_name_each_agent_and_the_next_step() {
-        let agents = [grave("g1", "%170", Some("s1"), 1_000)];
-        let answer = closed_agents_answer(&agents, "", false, 1_000 + 7_200);
-        assert_eq!(
-            answer,
-            "1 closed agent can be recovered, newest first: %170 \"Quest focal distance\", closed 2 hours ago. To reopen one, call recover_agent with its grave_id."
-        );
-        assert!(
-            closed_agents_answer(&agents, "", true, 1_000)
-                .ends_with("raise limit or narrow query.")
-        );
-        assert_eq!(
-            closed_agents_answer(&[], "", false, 0),
-            "No closed agents can be recovered."
-        );
-        assert_eq!(
-            closed_agents_answer(&[], "sunshine", false, 0),
-            "No closed agent matching \"sunshine\" can be recovered."
-        );
     }
 
     /// grave_id matches exactly or by unique prefix; a bare old pane_id means

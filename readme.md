@@ -1882,8 +1882,8 @@ Closed or expired watches publish `active: false` and `closed_reason`, including
 `event_stream_closed` if the daemon connection fails. Reconfigure after that
 failure; the feed does not silently claim complete coverage across reconnects.
 
-Mailbox results also include `slopd://requests/<request-id>` resources, which
-can be subscribed to directly for a single terminal result. Scheduled retries
+Each mailbox request is also the resource `slopd://requests/<request_id>`,
+which can be subscribed to directly for a single terminal result. Scheduled retries
 do not generate terminal failure notifications. A `ready` state alone is not
 treated as success. Request watches close when the request finishes; pane
 watches continue across turns until disabled or expired.
@@ -1938,11 +1938,18 @@ Neither can be called through `dispatch_tool`.
 `latest_reply_truncated` when it did. `read_agent_reply` returns the complete
 final reply, either for a mailbox `request_id` or for a `pane_id`'s latest
 turn, in pages of `max_chars` (default 6,000). Call it again with `next_offset`
-until that is `null`; the pages concatenate to the exact text. After
-`start_new_agent`, `message_existing_agent`, or `get_agent_result` return,
-`follow_up_instruction` forbids only duplicate work (resending the prompt or
-starting another agent for the same request). Clients may make other reads and
-follow-up calls in the same turn. `switch_tmux_focus` accepts optional `window_id` (`@` followed
+until that is `null`; the pages concatenate to the exact text.
+
+`start_new_agent`, `fork_agent`, `message_existing_agent`, and
+`get_agent_result` return only the request's facts: `request_id`, `pane_id`,
+`status` (`pending`, `completed`, or `failed`), `finished`, and `reply` when it
+completed or `error` when it failed. `request_reused: true` marks a repeated
+identical call that returned the earlier request. `get_agent_result` answers
+`{"status":"not_found"}` when there is no request to report. Results carry no
+per-call guidance; the rules live once in the tool descriptions and the server
+instructions.
+
+`switch_tmux_focus` accepts optional `window_id` (`@` followed
 by digits) and `pane_id` (`%` followed by digits); at least one is required and
 additional properties are rejected. Its three modes are:
 

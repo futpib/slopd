@@ -551,24 +551,21 @@ async fn lists_supervisor_tools_and_requires_bearer() {
             .get("limit")
             .is_none()
     );
+    let result_properties = &get_agent_result["outputSchema"]["properties"];
+    assert_eq!(result_properties["reply"]["type"], "string");
+    assert_eq!(result_properties["finished"]["type"], "boolean");
     assert_eq!(
-        get_agent_result["outputSchema"]["properties"]["reply"]["type"],
-        json!(["string", "null"])
+        result_properties["status"]["enum"],
+        json!(["pending", "completed", "failed", "not_found"])
     );
-    assert_eq!(
-        get_agent_result["outputSchema"]["properties"]["finished"]["type"],
-        json!(["boolean", "null"])
-    );
-    assert_eq!(
-        get_agent_result["outputSchema"]["properties"]["answer"]["type"],
-        "string"
-    );
-    assert!(
-        get_agent_result["outputSchema"]["properties"]["reply"]["description"]
-            .as_str()
-            .unwrap()
-            .contains("original language")
-    );
+    for removed in [
+        "answer",
+        "follow_up_instruction",
+        "agent_reply_received",
+        "prompt",
+    ] {
+        assert!(result_properties.get(removed).is_none(), "{removed}");
+    }
     let overview = listed["result"]["tools"]
         .as_array()
         .unwrap()
@@ -609,9 +606,10 @@ async fn lists_supervisor_tools_and_requires_bearer() {
             ["type"],
         json!(["string", "null"])
     );
-    assert_eq!(
-        overview["outputSchema"]["properties"]["answer"]["type"],
-        "string"
+    assert!(
+        overview["outputSchema"]["properties"]
+            .get("answer")
+            .is_none()
     );
     let list_panes = listed["result"]["tools"]
         .as_array()
@@ -1228,7 +1226,6 @@ async fn natural_surface_blocks_unconfirmed_parallel_starts() {
     let blocked = tool_payload(&blocked);
     assert_eq!(blocked["status"], "blocked_pending_agent", "{blocked}");
     assert_eq!(blocked["pane_id"], first_pane, "{blocked}");
-    assert_eq!(blocked["next_tool"], "message_existing_agent", "{blocked}");
     assert!(
         blocked["message"]
             .as_str()
@@ -1327,7 +1324,6 @@ async fn natural_surface_closes_only_the_named_agent() {
     let closed = tool_payload(&closed);
     assert_eq!(closed["pane_id"], pane_ids[0], "{closed}");
     assert_eq!(closed["closed"], true, "{closed}");
-    assert_eq!(closed["status"], "closed", "{closed}");
 
     let overview = call_tool_at(
         &client,
@@ -1552,7 +1548,7 @@ async fn natural_surface_forks_an_agent_with_its_conversation() {
         Some("mock response to: FORK_CHILD_CANARY"),
         "{forked}"
     );
-    assert_eq!(forked["request_reused"], false, "{forked}");
+    assert!(forked.get("request_reused").is_none(), "{forked}");
     let fork = forked["pane_id"].as_str().unwrap().to_string();
     assert_ne!(fork, source, "{forked}");
 
@@ -1677,7 +1673,7 @@ async fn natural_surface_lists_and_recovers_closed_agents() {
 
     let empty = tool_payload(&call(210, "list_closed_agents", json!({})).await);
     assert_eq!(empty["count"], 0, "{empty}");
-    assert_eq!(empty["answer"], "No closed agents can be recovered.");
+    assert_eq!(empty["agents"], json!([]), "{empty}");
 
     let started = call(
         211,
@@ -1698,12 +1694,7 @@ async fn natural_surface_lists_and_recovers_closed_agents() {
     assert_eq!(entry["backend"], "claude", "{entry}");
     assert_eq!(entry["closed_ago"], "just now", "{entry}");
     assert!(entry["closed_at_unix_ms"].as_u64().unwrap() > 0, "{entry}");
-    assert!(
-        listed["answer"].as_str().unwrap().starts_with(&format!(
-            "1 closed agent can be recovered, newest first: {source} "
-        )),
-        "{listed}"
-    );
+    assert_eq!(entry["pane_id"], source, "{entry}");
     let grave_id = entry["grave_id"].as_str().unwrap().to_string();
 
     let unmatched = call(
@@ -1745,13 +1736,6 @@ async fn natural_surface_lists_and_recovers_closed_agents() {
     assert_eq!(recovered["already_open"], false, "{recovered}");
     assert_eq!(recovered["ready"], true, "{recovered}");
     assert_eq!(recovered["state"], "ready", "{recovered}");
-    assert!(
-        recovered["answer"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("in new pane {revived} with its full conversation")),
-        "{recovered}"
-    );
 
     let overview = call(218, "get_work_overview", json!({ "pane_id": revived })).await;
     let overview = tool_payload(&overview);
@@ -1897,15 +1881,17 @@ async fn natural_surface_mailboxes_slow_work_after_three_seconds() {
     assert_eq!(pending["status"], "pending", "{pending}");
     assert!(elapsed >= Duration::from_secs(2), "{elapsed:?}");
     assert!(elapsed < Duration::from_secs(8), "{elapsed:?}");
+    assert_eq!(pending["finished"], false, "{pending}");
+    // A pending result is only facts: no reply, error, or routing text yet.
+    let keys = pending
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
     assert_eq!(
-        pending["answer"],
-        "The agent accepted the task and is still working in the background."
-    );
-    let guidance = pending["follow_up_instruction"].as_str().unwrap();
-    assert!(guidance.contains("get_agent_result"), "{pending}");
-    assert!(guidance.contains("message_existing_agent"), "{pending}");
-    assert!(
-        guidance.contains("additional independent agent"),
+        keys,
+        ["finished", "pane_id", "request_id", "status"],
         "{pending}"
     );
 }
@@ -3063,7 +3049,7 @@ async fn failed_agent_start_is_current_deduplicated_and_not_silently_replaced() 
     let first = tool_payload(&first);
     assert_eq!(first["status"], "failed", "{first}");
     assert_eq!(first["finished"], true, "{first}");
-    assert_eq!(first["request_reused"], false, "{first}");
+    assert!(first.get("request_reused").is_none(), "{first}");
     assert!(
         first["error"]
             .as_str()
@@ -3126,7 +3112,6 @@ async fn failed_agent_start_is_current_deduplicated_and_not_silently_replaced() 
     .await;
     let latest = tool_payload(&latest);
     assert_eq!(latest["request_id"], follow_up["request_id"], "{latest}");
-    assert_eq!(latest["prompt"], "FOLLOW_UP_CANARY", "{latest}");
     assert_eq!(latest["pane_id"], first_pane, "{latest}");
 
     let dead = call_tool(
@@ -3357,12 +3342,7 @@ async fn simple_mode_hides_events_and_waits_for_the_final_reply() {
         overview["panes"][0]["latest_reply_excerpt"], "mock response: MAILBOX_SYNC_CANARY",
         "{overview}"
     );
-    assert!(
-        overview["answer"]
-            .as_str()
-            .is_some_and(|answer| answer.contains("codex, ready")),
-        "{overview}"
-    );
+    assert_eq!(overview["panes"][0]["state"], "ready", "{overview}");
 
     let advanced = call_tool(
         &client,
@@ -3419,18 +3399,7 @@ async fn simple_mode_hides_events_and_waits_for_the_final_reply() {
     let pending = tool_payload(&pending);
     assert_eq!(pending["status"], "pending");
     assert_eq!(pending["finished"], false);
-    assert_eq!(
-        pending["answer"],
-        "The agent accepted the task and is still working in the background."
-    );
-    assert!(
-        pending["follow_up_instruction"]
-            .as_str()
-            .is_some_and(|text| text.contains("get_agent_result")
-                && text.contains("message_existing_agent")
-                && text.contains("additional independent agent")),
-        "{pending}"
-    );
+    assert!(pending.get("reply").is_none(), "{pending}");
     let pending_id = pending["request_id"].as_str().unwrap().to_string();
 
     let (_, fresh_session) = initialize(&client, addr, None).await;
@@ -3445,9 +3414,7 @@ async fn simple_mode_hides_events_and_waits_for_the_final_reply() {
     )
     .await;
     let mailbox = tool_payload(&mailbox);
-    assert_eq!(mailbox["found"], true);
     assert_eq!(mailbox["request_id"], pending_id);
-    assert_eq!(mailbox["prompt"], "::mock active");
     assert_eq!(mailbox["status"], "pending");
     assert_eq!(mailbox["finished"], false);
 
@@ -3474,12 +3441,11 @@ async fn simple_mode_hides_events_and_waits_for_the_final_reply() {
     )
     .await;
     let completed = tool_payload(&completed);
-    assert_eq!(completed["found"], true);
     assert_eq!(completed["request_id"], pending_id);
     assert_eq!(completed["status"], "completed");
     assert_eq!(completed["finished"], true);
     assert_eq!(completed["reply"], "steered: MAILBOX_ASYNC_FINISH");
-    assert_eq!(completed["answer"], "steered: MAILBOX_ASYNC_FINISH");
+    assert!(completed.get("error").is_none(), "{completed}");
 
     let killed = call_tool(
         &client,

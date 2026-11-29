@@ -434,8 +434,6 @@ fn output_schema(name: &str) -> Value {
             "expires_at_unix_ms": { "type": "integer" },
             "sequence": { "type": "integer" },
             "events": { "type": "array", "items": { "type": "object" } },
-            "subscription_required": { "type": "boolean" },
-            "delivery_instruction": { "type": "string" },
             "closed_reason": { "type": "string" }
         }),
         "get_status" => json!({
@@ -457,8 +455,7 @@ fn output_schema(name: &str) -> Value {
                 "required": ["busy", "ready", "awaiting_input", "booting_up"],
                 "additionalProperties": false
             },
-            "panes": { "type": "array", "items": overview_pane_schema() },
-            "answer": { "type": "string", "description": "Authoritative English status summary with agent excerpts preserved in their original language." }
+            "panes": { "type": "array", "items": overview_pane_schema() }
         }),
         "list_panes" => json!({
             "count": { "type": "integer" },
@@ -487,15 +484,12 @@ fn output_schema(name: &str) -> Value {
         "kill_pane" | "interrupt_pane" => json!({ "pane_id": pane_id_schema() }),
         "close_agent" => json!({
             "pane_id": pane_id_schema(),
-            "closed": { "type": "boolean" },
-            "status": { "type": "string", "enum": ["closed"] },
-            "answer": { "type": "string" }
+            "closed": { "type": "boolean" }
         }),
         "list_closed_agents" => json!({
             "count": { "type": "integer" },
             "agents": { "type": "array", "items": closed_agent_schema(), "description": "Recoverable agents, newest closed first, one per conversation." },
-            "more": { "type": "boolean", "description": "More recoverable agents exist beyond limit; raise limit or narrow query to see them." },
-            "answer": { "type": "string", "description": "Authoritative English summary with titles preserved in their original language." }
+            "more": { "type": "boolean", "description": "More recoverable agents exist beyond limit." }
         }),
         "recover_agent" => json!({
             "pane_id": { "type": "string", "pattern": "^%[0-9]+$", "description": "The live pane that now holds the recovered agent. Use it for message_existing_agent." },
@@ -507,30 +501,18 @@ fn output_schema(name: &str) -> Value {
             "working_dir": { "type": ["string", "null"] },
             "already_open": { "type": "boolean", "description": "True when the conversation was already open in pane_id and nothing new was opened." },
             "ready": { "type": "boolean", "description": "True when the agent finished starting and can take a prompt." },
-            "state": { "type": "string", "enum": ["busy", "ready", "awaiting_input", "booting_up"] },
-            "answer": { "type": "string", "description": "Authoritative answer to give the user." },
-            "follow_up_instruction": { "type": "string", "description": "Required routing rule for a later user turn about this agent." }
+            "state": { "type": "string", "enum": ["busy", "ready", "awaiting_input", "booting_up"] }
         }),
         "start_new_agent" | "fork_agent" | "message_existing_agent" | "ask_or_tell_agent" => {
-            let mut properties = mailbox_entry_schema()["properties"].clone();
-            properties["request_reused"] = json!({ "type": "boolean", "description": "True when an identical recent call returned the original request instead of submitting duplicate work." });
+            let mut properties = mailbox_result_properties();
+            properties["request_reused"] = json!({ "type": "boolean", "description": "Present and true when an identical call within the last minute returned that earlier request instead of sending the prompt again." });
             properties
         }
-        "get_agent_result" => json!({
-            "found": { "type": "boolean" },
-            "resource_uri": { "type": ["string", "null"] },
-            "request_id": { "type": ["string", "null"] },
-            "pane_id": { "anyOf": [pane_id_schema(), { "type": "null" }] },
-            "prompt": { "type": ["string", "null"] },
-            "created_at_unix_ms": { "type": ["integer", "null"] },
-            "status": { "type": "string", "enum": ["not_found", "pending", "completed", "failed"] },
-            "finished": { "type": ["boolean", "null"], "description": "True means the request is no longer running. With status completed, answer yes when asked whether the agent finished." },
-            "reply": { "type": ["string", "null"], "description": "Verbatim agent reply in its original language." },
-            "error": { "type": ["string", "null"] },
-            "answer": { "type": "string", "description": "Authoritative answer to give the user without translating it." },
-            "agent_reply_received": { "type": "boolean", "description": "True only when reply contains a real completed agent reply." },
-            "follow_up_instruction": { "type": "string", "description": "Required routing rule for a later user turn about this agent." }
-        }),
+        "get_agent_result" => {
+            let mut properties = mailbox_result_properties();
+            properties["status"]["enum"] = json!(["pending", "completed", "failed", "not_found"]);
+            properties
+        }
         "read_agent_reply" => json!({
             "request_id": { "type": ["string", "null"] },
             "pane_id": { "anyOf": [pane_id_schema(), { "type": "null" }] },
@@ -539,8 +521,7 @@ fn output_schema(name: &str) -> Value {
             "offset": { "type": "integer" },
             "next_offset": { "type": ["integer", "null"], "description": "Offset of the next page, or null when this page ends the reply." },
             "total_chars": { "type": "integer" },
-            "error": { "type": ["string", "null"] },
-            "answer": { "type": "string" }
+            "error": { "type": ["string", "null"] }
         }),
         "send_prompt" => json!({
             "pane_ids": { "type": "array", "items": pane_id_schema() }
@@ -634,25 +615,16 @@ fn memory_entry_schema() -> Value {
     })
 }
 
-fn mailbox_entry_schema() -> Value {
+/// A mailbox request's result. reply is present only when completed, error
+/// only when failed, and pane_id once a pane was chosen.
+fn mailbox_result_properties() -> Value {
     json!({
-        "type": "object",
-        "properties": {
-            "request_id": { "type": "string" },
-            "resource_uri": { "type": "string", "description": "MCP result resource. Hosts may subscribe for terminal updates." },
-            "pane_id": { "anyOf": [pane_id_schema(), { "type": "null" }], "description": "The selected pane, or null if startup failed before one was allocated." },
-            "prompt": { "type": "string" },
-            "created_at_unix_ms": { "type": "integer" },
-            "status": { "type": "string", "enum": ["pending", "completed", "failed"] },
-            "finished": { "type": "boolean", "description": "True means the request is no longer running. With status completed, answer yes when asked whether the agent finished." },
-            "reply": { "type": ["string", "null"], "description": "Verbatim agent reply in its original language." },
-            "error": { "type": ["string", "null"] },
-            "answer": { "type": "string", "description": "Authoritative answer to give the user without translating it." },
-            "agent_reply_received": { "type": "boolean", "description": "True only when reply contains a real completed agent reply." },
-            "follow_up_instruction": { "type": "string", "description": "Required routing rule for a later user turn about this agent." }
-        },
-        "required": ["request_id", "pane_id", "prompt", "created_at_unix_ms", "status", "finished", "reply", "error", "answer", "agent_reply_received", "follow_up_instruction"],
-        "additionalProperties": false
+        "request_id": { "type": "string" },
+        "pane_id": pane_id_schema(),
+        "status": { "type": "string", "enum": ["pending", "completed", "failed"] },
+        "finished": { "type": "boolean" },
+        "reply": { "type": "string", "description": "The agent's final reply, verbatim." },
+        "error": { "type": "string" }
     })
 }
 
