@@ -41,8 +41,10 @@ const READ_REPLY_MAX_CHARS: u64 = 50_000;
 const READ_REPLY_MAX_PAGES: usize = 40;
 const OVERVIEW_CONTEXT_LIMIT: u64 = 100;
 const OVERVIEW_PAGE_LIMIT: u64 = 500;
-const OVERVIEW_MAX_PAGES: usize = 8;
-const OVERVIEW_DEEP_MAX_PAGES: usize = 20;
+const OVERVIEW_MAX_PAGES: usize = 3;
+const OVERVIEW_DEEP_MAX_PAGES: usize = 6;
+const OVERVIEW_MAX_PAGE_LIMIT: u64 = 8000;
+const OVERVIEW_PARALLEL_READS: usize = 8;
 /// Graveyard records read per page when looking for closed agents.
 const CLOSED_AGENT_PAGE_LIMIT: usize = 500;
 /// Graveyard pages read at most per call, so a huge graveyard cannot stall it.
@@ -436,6 +438,7 @@ pub struct SlopdMcp {
     surface: ToolSurface,
     resource_subscriptions: Arc<ResourceSubscriptions>,
     notifications: Notifications,
+    overview_seen: OverviewSeen,
 }
 
 impl SlopdMcp {
@@ -448,6 +451,7 @@ impl SlopdMcp {
             surface: ToolSurface::Full,
             resource_subscriptions: Arc::default(),
             notifications: Notifications::default(),
+            overview_seen: OverviewSeen::default(),
         }
     }
 
@@ -528,7 +532,11 @@ impl SlopdMcp {
         Ok(request)
     }
 
-    async fn dispatch(&self, request: CallToolRequestParams) -> Result<CallToolResult, McpError> {
+    async fn dispatch(
+        &self,
+        request: CallToolRequestParams,
+        client: u64,
+    ) -> Result<CallToolResult, McpError> {
         let request = if request.name == "dispatch_tool" {
             self.forwarded_tool_request(request)?
         } else {
@@ -569,7 +577,7 @@ impl SlopdMcp {
             }
             "get_status" => self.status().await,
             "switch_tmux_focus" => self.switch_tmux_focus(request.arguments.as_ref()).await,
-            "get_work_overview" => self.overview(request.arguments.as_ref()).await,
+            "get_work_overview" => self.overview(request.arguments.as_ref(), client).await,
             "list_panes" => self.ps(request.arguments.as_ref()).await,
             "fork_pane" => self.fork(request.arguments.as_ref()).await,
             "kill_pane" => self.kill(request.arguments.as_ref()).await,
@@ -798,14 +806,19 @@ impl SlopdMcp {
     async fn overview(
         &self,
         arguments: Option<&Map<String, Value>>,
+        client: u64,
     ) -> Result<CallToolResult, McpError> {
         let pane_id = self.optional_pane_id(arguments, "pane_id").await?;
         let context_before = overview_context_limit(arguments, "context_before")?;
         let context_after = overview_context_limit(arguments, "context_after")?;
+        let detail = optional_bool(arguments, "detail")?
+            .unwrap_or(pane_id.is_some() || context_before > 0 || context_after > 0);
         let filters = pane_filters(arguments)?;
-        let mut client = connect(&self.socket).await?;
-        let result = client.ps().await;
+        let every_pane = pane_id.is_none() && filters.is_empty();
+        let mut client_connection = connect(&self.socket).await?;
+        let result = client_connection.ps().await;
         let panes = self.slopd_result(result).await?;
+        drop(client_connection);
         let panes = libslopctl::apply_filters(panes, &filters)
             .into_iter()
             .filter(|pane| {
@@ -815,62 +828,80 @@ impl SlopdMcp {
             })
             .collect::<Vec<_>>();
         let state_counts = pane_state_counts(&panes);
-        let mut overview = Vec::with_capacity(panes.len());
         let max_pages = if pane_id.is_some() && (context_before > 0 || context_after > 0) {
             OVERVIEW_DEEP_MAX_PAGES
         } else {
             OVERVIEW_MAX_PAGES
         };
-        for pane in &panes {
-            let mut records = Vec::new();
-            let mut before = None;
-            let mut transcript_error = None;
-            for _ in 0..max_pages {
-                let result = client
-                    .read_transcript(pane.pane_id.clone(), before, OVERVIEW_PAGE_LIMIT)
-                    .await;
-                let mut older = match result {
-                    Ok(records) if records.is_empty() => break,
-                    Ok(records) => records,
-                    Err(error) => {
-                        transcript_error = Some(error.to_string());
-                        break;
-                    }
-                };
-                let next_before = older.first().and_then(|record| record.cursor);
-                older.append(&mut records);
-                records = older;
-                let messages = overview_messages(&records);
-                if let Some(last_user) = messages.iter().rposition(|message| message.role == "user")
-                {
-                    let before_messages = &messages[..last_user];
-                    let enough_history = before_messages.len() > context_before
-                        && before_messages
-                            .iter()
-                            .any(|message| message.role == "assistant");
-                    if enough_history {
-                        break;
-                    }
-                }
-                if next_before.is_none() || next_before == before {
-                    break;
-                }
-                before = next_before;
-            }
-            let record = overview_pane(
-                pane,
-                &records,
-                context_before,
-                context_after,
-                transcript_error,
-            );
-            overview.push(record);
+        // Each pane reads its transcript on its own connection, a few at a
+        // time, so one long transcript does not hold up the rest.
+        let permits = Arc::new(tokio::sync::Semaphore::new(OVERVIEW_PARALLEL_READS));
+        let mut reads = JoinSet::new();
+        for (index, pane) in panes.iter().enumerate() {
+            let (socket, pane_id, permits) =
+                (self.socket.clone(), pane.pane_id.clone(), permits.clone());
+            reads.spawn(async move {
+                let _permit = permits.acquire_owned().await;
+                let loaded =
+                    overview_records(&socket, &pane_id, max_pages, context_before, detail).await;
+                (index, loaded)
+            });
         }
-        ok_json(json!({
+        let mut loaded = panes
+            .iter()
+            .map(|_| OverviewLoaded::default())
+            .collect::<Vec<_>>();
+        while let Some(read) = reads.join_next().await {
+            match read {
+                Ok((index, read)) => loaded[index] = read,
+                Err(error) => tracing::warn!(%error, "overview transcript read failed"),
+            }
+        }
+        let mut briefs = Vec::with_capacity(panes.len());
+        let mut overview = Vec::with_capacity(panes.len());
+        for (pane, loaded) in panes.iter().zip(loaded) {
+            let brief = overview_brief(pane, &loaded.records, loaded.reached_start);
+            let record = if detail {
+                let mut record = overview_pane(
+                    pane,
+                    &loaded.records,
+                    context_before,
+                    context_after,
+                    loaded.error,
+                );
+                record["title"] = json!(brief.title);
+                record["pane_title"] = json!(pane.pane_title);
+                record["summary"] = json!(brief.summary);
+                record
+            } else {
+                json!({
+                    "pane_id": pane.pane_id,
+                    "title": brief.title,
+                    "state": pane.state,
+                    "summary": brief.summary,
+                })
+            };
+            overview.push(record);
+            briefs.push(brief);
+        }
+        let changes = self.overview_seen.compare(client, &briefs, every_pane);
+        for (record, changed) in overview.iter_mut().zip(changes.panes) {
+            if !changed.is_empty() {
+                record["changed"] = json!(changed);
+            }
+        }
+        let mut result = json!({
             "count": overview.len(),
             "state_counts": state_counts,
             "panes": overview,
-        }))
+        });
+        if changes.first {
+            result["first_overview"] = json!(true);
+        }
+        if !changes.closed.is_empty() {
+            result["closed_since_last"] = json!(changes.closed);
+        }
+        ok_json(result)
     }
 
     async fn ps(&self, arguments: Option<&Map<String, Value>>) -> Result<CallToolResult, McpError> {
@@ -2439,9 +2470,11 @@ impl ServerHandler for SlopdMcp {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        self.dispatch(request).await.map(CallToolResponse::Complete)
+        self.dispatch(request, client_key(&context))
+            .await
+            .map(CallToolResponse::Complete)
     }
 }
 
@@ -3021,11 +3054,11 @@ fn overview_messages(records: &[libslop::Record]) -> Vec<OverviewMessage> {
         let Some(text) = transcript_text(&record.payload) else {
             continue;
         };
-        if role == "user" && internal_text(&text) {
-            continue;
-        }
         let text = if role == "user" {
-            without_paste_markers(&text)
+            match overview_prompt_text(record, &text) {
+                Some(text) => without_paste_markers(&text),
+                None => continue,
+            }
         } else {
             text
         };
@@ -3111,6 +3144,573 @@ fn brief(text: &str) -> String {
         .find(|(_, character)| character.is_whitespace())
         .map_or(prefix.len(), |(index, _)| index);
     prefix[..end].trim_end().into()
+}
+
+/// The text of a prompt as the person or agent who sent it wrote it, or None
+/// for the user-role records Claude Code adds itself: background-task
+/// notifications, compaction summaries, interruptions, shell-command echoes,
+/// and local slash commands. A slash command with arguments is a real task.
+fn overview_prompt_text(record: &libslop::Record, text: &str) -> Option<String> {
+    let flagged = |key: &str| record.payload.get(key).and_then(Value::as_bool) == Some(true);
+    if flagged("isCompactSummary") || flagged("isVisibleInTranscriptOnly") || internal_text(text) {
+        return None;
+    }
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("<command-name>") || trimmed.starts_with("<command-message>") {
+        let name = tag_text(trimmed, "command-name")?;
+        let args = tag_text(trimmed, "command-args").filter(|args| !args.is_empty())?;
+        return Some(format!("{name} {args}"));
+    }
+    const GENERATED: &[&str] = &[
+        "<task-notification>",
+        "<bash-input>",
+        "<bash-stdout>",
+        "<bash-stderr>",
+        "<local-command-",
+        "<system-reminder>",
+        "<artifact-content-authored-by-others",
+        "<user-prompt-submit-hook>",
+        "Caveat: The messages below were generated",
+        "[Request interrupted by user",
+        "This session is being continued from a previous conversation",
+    ];
+    (!GENERATED.iter().any(|prefix| trimmed.starts_with(prefix))).then(|| text.to_string())
+}
+
+fn tag_text<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let start = text.find(&open)? + open.len();
+    let end = text[start..].find(&format!("</{tag}>"))? + start;
+    Some(text[start..end].trim())
+}
+
+#[derive(Default)]
+struct OverviewLoaded {
+    records: Vec<libslop::Record>,
+    reached_start: bool,
+    error: Option<String>,
+}
+
+/// Read a pane's transcript backwards until the latest real request is
+/// loaded: with `detail`, also `context_before` earlier messages and an agent
+/// message before it; without, also a request that names a task. slopd scans
+/// the file up to the cursor for every page, so pages grow fourfold.
+async fn overview_records(
+    socket: &Path,
+    pane_id: &str,
+    max_pages: usize,
+    context_before: usize,
+    detail: bool,
+) -> OverviewLoaded {
+    let mut loaded = OverviewLoaded {
+        records: Vec::new(),
+        reached_start: false,
+        error: None,
+    };
+    let mut client = match connect(socket).await {
+        Ok(client) => client,
+        Err(error) => {
+            loaded.error = Some(error.message.to_string());
+            return loaded;
+        }
+    };
+    let mut before = None;
+    for page in 0..max_pages {
+        let limit = (OVERVIEW_PAGE_LIMIT << (2 * page)).min(OVERVIEW_MAX_PAGE_LIMIT);
+        let result = client
+            .read_transcript(pane_id.to_string(), before, limit)
+            .await;
+        let mut older = match result {
+            Ok(records) if records.is_empty() => {
+                loaded.reached_start = true;
+                break;
+            }
+            Ok(records) => records,
+            Err(error) => {
+                loaded.error = Some(error.to_string());
+                break;
+            }
+        };
+        let next_before = older.first().and_then(|record| record.cursor);
+        older.append(&mut loaded.records);
+        loaded.records = older;
+        let messages = overview_messages(&loaded.records);
+        let enough = match messages.iter().rposition(|message| message.role == "user") {
+            Some(last_user) if detail => {
+                let before_messages = &messages[..last_user];
+                before_messages.len() > context_before
+                    && before_messages
+                        .iter()
+                        .any(|message| message.role == "assistant")
+            }
+            Some(_) => messages
+                .iter()
+                .any(|message| message.role == "user" && substantial_request(&message.text)),
+            None => false,
+        };
+        if enough {
+            break;
+        }
+        if next_before.is_none() || next_before == before {
+            loaded.reached_start = true;
+            break;
+        }
+        before = next_before;
+    }
+    loaded
+}
+
+/// What one overview line says about a pane, and what get compared between
+/// one client's overviews to tell it what changed.
+struct OverviewBrief {
+    pane_id: String,
+    title: Option<String>,
+    summary: Option<String>,
+    state: libslop::PaneState,
+    request: u64,
+    reply: u64,
+    complete: bool,
+    failed: bool,
+}
+
+fn overview_brief(
+    pane: &libslop::PaneInfo,
+    records: &[libslop::Record],
+    reached_start: bool,
+) -> OverviewBrief {
+    let messages = overview_messages(records);
+    let last_user = messages.iter().rposition(|message| message.role == "user");
+    let tasks = messages
+        .iter()
+        .filter(|message| message.role == "user" && substantial_request(&message.text))
+        .collect::<Vec<_>>();
+    // The agent's own title describes its first task. Once it has moved on
+    // to another, the latest substantial request names the work better.
+    let title = match (tasks.last(), pane.pane_title.as_deref()) {
+        (Some(task), Some(title))
+            if !(reached_start && tasks.len() == 1) && !title_fits_task(title, &task.text) =>
+        {
+            Some(task_label(&task.text))
+        }
+        (Some(task), None) => Some(task_label(&task.text)),
+        _ => pane.pane_title.clone(),
+    };
+    let latest_text = last_user.and_then(|index| {
+        messages[index + 1..]
+            .iter()
+            .rev()
+            .find(|message| message.role == "assistant")
+    });
+    let snapshot = reply_snapshot(records);
+    let complete = snapshot.failure.is_none()
+        && (snapshot.explicit_complete
+            || (latest_text.is_some() && pane.state == libslop::PaneState::Ready));
+    let summary = if let Some(failure) = &snapshot.failure {
+        let message = failure
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("the turn failed");
+        Some(format!("Failed: {}", summary_sentence(message)))
+    } else if let Some(message) = latest_text {
+        Some(summary_sentence(&message.text))
+    } else {
+        last_user.map(|index| summary_sentence(&messages[index].text))
+    };
+    OverviewBrief {
+        pane_id: pane.pane_id.clone(),
+        title,
+        summary: summary.filter(|summary| !summary.is_empty()),
+        state: pane.state.clone(),
+        request: last_user.map_or(0, |index| text_hash(&messages[index].text)),
+        reply: latest_text.map_or(0, |message| text_hash(&message.text)),
+        complete,
+        failed: snapshot.failure.is_some(),
+    }
+}
+
+fn text_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Whom an overview is for: the bearer credential the client presented, or
+/// the client name it gave on initialize when there is none.
+fn client_key(context: &RequestContext<RoleServer>) -> u64 {
+    let authorization = context
+        .extensions
+        .get::<http::request::Parts>()
+        .and_then(|parts| parts.headers.get(http::header::AUTHORIZATION))
+        .and_then(|value| value.to_str().ok());
+    match authorization {
+        Some(authorization) => text_hash(authorization),
+        None => context
+            .peer
+            .peer_info()
+            .map_or(0, |info| text_hash(&info.client_info.name)),
+    }
+}
+
+/// A request that names work, as opposed to a short go-ahead such as "yes",
+/// "go", or "Roman says: do it" that continues the task before it.
+fn substantial_request(text: &str) -> bool {
+    task_sentence(text).is_some()
+}
+
+/// The first sentence of a request that names a task, without a lead-in
+/// such as "Task from Roman:" or an aside such as "(From Claude, not Roman)".
+fn task_sentence(text: &str) -> Option<String> {
+    let paragraph = first_paragraph(text);
+    let mut rest = paragraph.as_str();
+    while !rest.is_empty() {
+        let end = sentence_end(rest).unwrap_or(rest.len());
+        let mut sentence = rest[..end].trim();
+        rest = rest[end..].trim_start();
+        if sentence.starts_with('(')
+            && let Some(close) = sentence.find(')')
+            && close < 40
+        {
+            sentence = sentence[close + 1..].trim_start();
+        }
+        if let Some((lead, task)) = sentence.split_once(": ")
+            && lead.chars().count() <= 40
+        {
+            sentence = task;
+        }
+        let sentence = sentence.trim_end_matches(['.', '!', '?', ':', ';', ',']);
+        if sentence.split_whitespace().count() >= 4 {
+            let mut characters = sentence.chars();
+            let first = characters.next()?;
+            return Some(first.to_uppercase().chain(characters).collect());
+        }
+    }
+    None
+}
+
+/// Whether most words of the agent's own title occur in `task`, so the
+/// title still names it.
+fn title_fits_task(title: &str, task: &str) -> bool {
+    let task = task.to_lowercase();
+    let words = title
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|word| word.chars().count() >= 4)
+        .map(str::to_lowercase)
+        .filter(|word| {
+            !["with", "from", "into", "that", "this", "when", "about"].contains(&word.as_str())
+        })
+        .collect::<Vec<_>>();
+    let found = words
+        .iter()
+        .filter(|word| task.contains(word.as_str()))
+        .count();
+    !words.is_empty() && found * 3 >= words.len() * 2
+}
+
+/// A short label for a task: its task sentence, at most 60 characters.
+fn task_label(text: &str) -> String {
+    bounded(
+        &task_sentence(text).unwrap_or_else(|| first_sentence(text)),
+        60,
+    )
+}
+
+/// One complete sentence about a message: its first sentence, or, when that
+/// runs long, its first clause, marked with an ellipsis.
+fn summary_sentence(text: &str) -> String {
+    let mut sentence = first_sentence(text);
+    // "Done:" followed by a list says nothing alone; add the first item.
+    if sentence.ends_with(':') && sentence.chars().count() < 40 {
+        let rest = text
+            .split_once(sentence.trim_end_matches(':'))
+            .map(|(_, rest)| rest.trim_start_matches(':'))
+            .unwrap_or_default();
+        let next = first_sentence(rest);
+        if !next.is_empty() {
+            sentence = format!("{sentence} {next}");
+        }
+    }
+    bounded(&sentence, 180)
+}
+
+/// `text` when it fits in `limit` characters; otherwise cut after its last
+/// clause or word that fits, and end with an ellipsis.
+fn bounded(text: &str, limit: usize) -> String {
+    let Some((cutoff, _)) = text.char_indices().nth(limit) else {
+        return text.to_string();
+    };
+    let prefix = &text[..cutoff];
+    let clause = ["; ", " — ", " - ", ": ", ", ", " ("]
+        .iter()
+        .filter_map(|separator| prefix.rfind(separator))
+        .max()
+        .filter(|end| prefix[..*end].chars().count() >= limit / 2);
+    let end = clause.unwrap_or_else(|| prefix.rfind(char::is_whitespace).unwrap_or(prefix.len()));
+    format!(
+        "{}…",
+        prefix[..end].trim_end_matches([',', ';', ':', ' ', '-', '—', '('])
+    )
+}
+
+/// The first sentence of the first prose paragraph.
+fn first_sentence(text: &str) -> String {
+    let paragraph = first_paragraph(text);
+    match sentence_end(&paragraph) {
+        Some(end) => paragraph[..end].to_string(),
+        None => paragraph,
+    }
+}
+
+/// The first prose paragraph, in plain text on one line: code, tables,
+/// headings, and markdown markup are skipped. A list item is a paragraph.
+fn first_paragraph(text: &str) -> String {
+    let text = without_paste_markers(text);
+    let mut paragraph = String::new();
+    let mut heading = None;
+    let mut in_code = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_code = !in_code;
+            if !paragraph.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if in_code {
+            continue;
+        }
+        let rule =
+            !trimmed.is_empty() && trimmed.chars().all(|character| "-*_= ".contains(character));
+        if trimmed.is_empty() || trimmed.starts_with('|') || rule {
+            if !paragraph.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if !paragraph.is_empty() {
+                break;
+            }
+            heading.get_or_insert_with(|| plain_inline(trimmed.trim_start_matches('#')));
+            continue;
+        }
+        let item = list_item(trimmed);
+        if item.is_some() && !paragraph.is_empty() {
+            break;
+        }
+        let content = plain_inline(item.unwrap_or(trimmed).trim_start_matches('>').trim());
+        if content.is_empty() {
+            continue;
+        }
+        if !paragraph.is_empty() {
+            paragraph.push(' ');
+        }
+        paragraph.push_str(&content);
+        if item.is_some() {
+            break;
+        }
+    }
+    if paragraph.is_empty() {
+        paragraph = heading.unwrap_or_default();
+    }
+    paragraph.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn list_item(line: &str) -> Option<&str> {
+    if let Some(rest) = line
+        .strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))
+        .or_else(|| line.strip_prefix("+ "))
+    {
+        return Some(rest);
+    }
+    let digits = line.chars().take_while(char::is_ascii_digit).count();
+    (digits > 0)
+        .then(|| &line[digits..])
+        .and_then(|rest| rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")))
+}
+
+/// Markdown emphasis, code spans, and links reduced to their text.
+fn plain_inline(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        let link = rest[open..].find("](").and_then(|middle| {
+            let close = rest[open + middle..].find(')')?;
+            Some((open + middle, open + middle + close))
+        });
+        let Some((middle, close)) = link else {
+            break;
+        };
+        plain.push_str(&rest[..open]);
+        plain.push_str(&rest[open + 1..middle]);
+        rest = &rest[close + 1..];
+    }
+    plain.push_str(rest);
+    plain
+        .replace("**", "")
+        .replace("__", "")
+        .replace('`', "")
+        .trim()
+        .to_string()
+}
+
+/// Where the first sentence of `text` ends: after a full stop, question
+/// mark, or exclamation mark followed by a space and a capital, digit, or
+/// opening mark, and not after a common abbreviation.
+fn sentence_end(text: &str) -> Option<usize> {
+    const ABBREVIATIONS: &[&str] = &["e.g", "i.e", "etc", "vs", "approx", "incl", "no"];
+    let characters = text.char_indices().collect::<Vec<_>>();
+    for (position, &(index, character)) in characters.iter().enumerate() {
+        if !matches!(character, '.' | '!' | '?') {
+            continue;
+        }
+        let end = index + character.len_utf8();
+        let Some(&(_, space)) = characters.get(position + 1) else {
+            return Some(end);
+        };
+        if !space.is_whitespace() {
+            continue;
+        }
+        let Some(&(_, next)) = characters.get(position + 2) else {
+            return Some(end);
+        };
+        if !(next.is_uppercase() || next.is_ascii_digit() || "\"'(`*[".contains(next)) {
+            continue;
+        }
+        let word = text[..index]
+            .rsplit(char::is_whitespace)
+            .next()
+            .unwrap_or_default()
+            .to_lowercase();
+        if character == '.' && ABBREVIATIONS.contains(&word.trim_start_matches('(')) {
+            continue;
+        }
+        return Some(end);
+    }
+    None
+}
+
+#[derive(Clone)]
+struct SeenPane {
+    title: Option<String>,
+    state: libslop::PaneState,
+    request: u64,
+    reply: u64,
+    complete: bool,
+    failed: bool,
+}
+
+#[derive(Default)]
+struct SeenClient {
+    panes: HashMap<String, SeenPane>,
+    used: u64,
+}
+
+/// What each client saw in its previous overview, so the next one can mark
+/// what changed. Kept in memory for the most recent clients only.
+#[derive(Clone, Default)]
+struct OverviewSeen(Arc<Mutex<(u64, HashMap<u64, SeenClient>)>>);
+
+struct OverviewChanges {
+    first: bool,
+    panes: Vec<Vec<&'static str>>,
+    closed: Vec<Value>,
+}
+
+impl OverviewSeen {
+    const CLIENTS: usize = 32;
+
+    /// Compare `briefs` with what `client` saw last and remember them. When
+    /// `every_pane` is false only the listed panes are updated and none are
+    /// reported closed.
+    fn compare(&self, client: u64, briefs: &[OverviewBrief], every_pane: bool) -> OverviewChanges {
+        let mut guard = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let (clock, clients) = &mut *guard;
+        *clock += 1;
+        if !clients.contains_key(&client) && clients.len() >= Self::CLIENTS {
+            let oldest = clients
+                .iter()
+                .min_by_key(|(_, seen)| seen.used)
+                .map(|(key, _)| *key);
+            if let Some(oldest) = oldest {
+                clients.remove(&oldest);
+            }
+        }
+        let first = !clients.contains_key(&client);
+        let seen = clients.entry(client).or_default();
+        seen.used = *clock;
+        let panes = briefs
+            .iter()
+            .map(|brief| {
+                if first {
+                    Vec::new()
+                } else {
+                    overview_changes(seen.panes.get(&brief.pane_id), brief)
+                }
+            })
+            .collect();
+        let mut closed = Vec::new();
+        if every_pane {
+            let live = briefs
+                .iter()
+                .map(|brief| brief.pane_id.as_str())
+                .collect::<std::collections::HashSet<_>>();
+            closed = seen
+                .panes
+                .iter()
+                .filter(|(pane_id, _)| !live.contains(pane_id.as_str()))
+                .map(|(pane_id, pane)| json!({ "pane_id": pane_id, "title": pane.title }))
+                .collect();
+            seen.panes.clear();
+        }
+        for brief in briefs {
+            seen.panes.insert(
+                brief.pane_id.clone(),
+                SeenPane {
+                    title: brief.title.clone(),
+                    state: brief.state.clone(),
+                    request: brief.request,
+                    reply: brief.reply,
+                    complete: brief.complete,
+                    failed: brief.failed,
+                },
+            );
+        }
+        OverviewChanges {
+            first,
+            panes,
+            closed,
+        }
+    }
+}
+
+fn overview_changes(previous: Option<&SeenPane>, brief: &OverviewBrief) -> Vec<&'static str> {
+    let Some(previous) = previous else {
+        return vec!["new_agent"];
+    };
+    let mut changed = Vec::new();
+    if brief.request != previous.request {
+        changed.push("new_task");
+    }
+    if brief.failed && !previous.failed {
+        changed.push("failed");
+    } else if brief.complete && (!previous.complete || brief.reply != previous.reply) {
+        changed.push("finished");
+    } else if brief.reply != previous.reply
+        && brief.reply != 0
+        && !matches!(
+            brief.state,
+            libslop::PaneState::Busy | libslop::PaneState::BootingUp
+        )
+    {
+        changed.push("new_reply");
+    }
+    if changed.is_empty() && brief.state != previous.state {
+        changed.push("state_changed");
+    }
+    changed
 }
 
 fn preferred_mcp_pane_id(panes: Vec<libslop::PaneInfo>, recent: &[String]) -> Option<String> {
@@ -3947,11 +4547,12 @@ fn actionable_error(
 #[cfg(test)]
 mod tests {
     use super::{
-        SlopdMcp, TranscriptPages, TranscriptTail, brief, closed_agent, closed_agent_matches,
-        elapsed_phrase, expand_wait_transcripts, failure_retry_scheduled, latest_user_request,
-        overview_pane, parse_backend, preferred_mcp_pane_id, recovered_agent,
-        reply_failure_message, reply_snapshot, request_reply_snapshot, same_prompt,
-        select_closed_agent, simple_record, transcript_text, valid_pane_id,
+        OverviewBrief, OverviewSeen, SlopdMcp, TranscriptPages, TranscriptTail, brief,
+        closed_agent, closed_agent_matches, elapsed_phrase, expand_wait_transcripts,
+        failure_retry_scheduled, latest_user_request, overview_brief, overview_pane, parse_backend,
+        preferred_mcp_pane_id, recovered_agent, reply_failure_message, reply_snapshot,
+        request_reply_snapshot, same_prompt, select_closed_agent, simple_record,
+        substantial_request, summary_sentence, task_label, transcript_text, valid_pane_id,
     };
     use serde_json::{Value, json};
     use std::collections::BTreeSet;
@@ -4299,9 +4900,232 @@ mod tests {
             .map(|key| key.as_str().unwrap().to_string())
             .collect::<BTreeSet<_>>();
         assert_eq!(schema["additionalProperties"], false);
-        assert_eq!(emitted, listed);
-        assert_eq!(emitted, required.iter().collect::<BTreeSet<_>>());
+        // A detailed pane gets pane_title and summary added by overview(),
+        // and changed only when something changed.
+        let mut detailed = emitted
+            .iter()
+            .map(|key| key.to_string())
+            .collect::<BTreeSet<_>>();
+        detailed.extend([
+            "pane_title".to_string(),
+            "summary".to_string(),
+            "changed".to_string(),
+        ]);
+        assert_eq!(detailed, listed.iter().map(|key| key.to_string()).collect());
+        assert!(required.iter().all(|key| detailed.contains(key)));
         assert_eq!(overview["turn_failure"]["error_code"], "server_overloaded");
+    }
+
+    fn transcript_record(event_type: &str, payload: Value) -> libslop::Record {
+        libslop::Record {
+            source: "transcript".into(),
+            event_type: event_type.into(),
+            pane_id: Some("%1".into()),
+            payload,
+            cursor: Some(1),
+        }
+    }
+
+    fn user(text: &str) -> libslop::Record {
+        transcript_record("user", json!({ "message": { "content": text } }))
+    }
+
+    fn assistant(text: &str) -> libslop::Record {
+        transcript_record(
+            "assistant",
+            json!({ "message": { "content": [{ "type": "text", "text": text }] } }),
+        )
+    }
+
+    fn ready_pane(title: Option<&str>) -> libslop::PaneInfo {
+        libslop::PaneInfo {
+            pane_id: "%1".into(),
+            created_at: 1,
+            last_active: 1,
+            session_id: None,
+            parent_pane_id: None,
+            tags: Vec::new(),
+            state: libslop::PaneState::Ready,
+            detailed_state: libslop::PaneDetailedState::Ready,
+            working_dir: None,
+            transcript_path: None,
+            account: "claude".into(),
+            backend: libslop::Backend::Claude,
+            pane_title: title.map(str::to_string),
+        }
+    }
+
+    /// Claude Code records background-task notifications, compaction
+    /// summaries, interruptions, and shell echoes as user prompts; the
+    /// overview's latest request is the task a person or agent actually sent.
+    #[test]
+    fn overview_request_skips_generated_prompts() {
+        let records = [
+            user("Fix the overview tool so it stays short."),
+            assistant("Working on it."),
+            user(
+                "<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n</task-notification>",
+            ),
+            assistant("The build finished."),
+            transcript_record(
+                "user",
+                json!({ "isCompactSummary": true, "message": { "content": "This session is being continued from a previous conversation that ran out of context." } }),
+            ),
+            user("[Request interrupted by user]"),
+            user("<bash-input>slopctl fork</bash-input>"),
+            user("<bash-stdout>%155</bash-stdout><bash-stderr></bash-stderr>"),
+            user(
+                "<command-name>/effort</command-name>\n<command-message>effort</command-message>\n<command-args></command-args>",
+            ),
+            user("<local-command-stdout>Set effort level to high</local-command-stdout>"),
+            assistant("Done: the overview is compact now."),
+        ];
+        assert_eq!(
+            latest_user_request(&records).as_deref(),
+            Some("Fix the overview tool so it stays short.")
+        );
+        let overview = overview_pane(&ready_pane(None), &records, 0, 0, None);
+        assert_eq!(
+            overview["last_request_excerpt"],
+            "Fix the overview tool so it stays short."
+        );
+        let with_args = user(
+            "<command-message>review</command-message>\n<command-name>/review</command-name>\n<command-args>PR 216</command-args>",
+        );
+        assert_eq!(
+            latest_user_request(&[with_args]).as_deref(),
+            Some("/review PR 216")
+        );
+    }
+
+    #[test]
+    fn summaries_are_one_complete_sentence() {
+        assert_eq!(
+            summary_sentence(
+                "Deployed slopd-mcp 4f2a1c0. The voice call kept its connector, e.g. no reconnect. Tests: 212 passed."
+            ),
+            "Deployed slopd-mcp 4f2a1c0."
+        );
+        assert_eq!(
+            summary_sentence(
+                "## Result\n\n**Fixed** the `overview` tool, e.g. by caching. More later."
+            ),
+            "Fixed the overview tool, e.g. by caching."
+        );
+        assert_eq!(
+            summary_sentence("Done:\n- compact default\n- per-client changes"),
+            "Done: compact default"
+        );
+        assert_eq!(
+            summary_sentence(
+                "```rust\nfn main() {}\n```\nSee [the PR](https://example.com/1) for details."
+            ),
+            "See the PR for details."
+        );
+        let long = "The overview now returns one line per agent with its current title, its state, and a sentence about its latest reply; detail mode keeps the request and reply excerpts and the surrounding messages for when the assistant needs them";
+        let summary = summary_sentence(long);
+        assert_eq!(
+            summary,
+            "The overview now returns one line per agent with its current title, its state, and a sentence about its latest reply…"
+        );
+        assert!(summary.chars().count() <= 181, "{summary}");
+    }
+
+    #[test]
+    fn titles_follow_the_latest_task() {
+        let first = [
+            user("Measure the Quest 3 optical focal distance."),
+            assistant("About 1.3 m."),
+        ];
+        let brief = overview_brief(&ready_pane(Some("Quest focal distance")), &first, true);
+        assert_eq!(brief.title.as_deref(), Some("Quest focal distance"));
+        assert_eq!(brief.summary.as_deref(), Some("About 1.3 m."));
+
+        let moved_on = [
+            first[0].clone(),
+            first[1].clone(),
+            user(
+                "(From Claude, not Roman) Now port the voice tab to the Flutter bridge app and test it on every screen size.",
+            ),
+            assistant("Ported."),
+            user("yes"),
+            assistant("Committed it as 1a2b3c4. Nothing left to do."),
+        ];
+        assert!(
+            overview_brief(&ready_pane(Some("Quest focal distance")), &first, false)
+                .title
+                .as_deref()
+                == Some("Quest focal distance")
+        );
+        let brief = overview_brief(&ready_pane(Some("Quest focal distance")), &moved_on, true);
+        assert_eq!(
+            brief.title.as_deref(),
+            Some("Now port the voice tab to the Flutter bridge app and test…")
+        );
+        assert_eq!(
+            task_label(
+                "Roman says: do it. Start the native stereo VR port of Beyond All Reason: build the engine."
+            ),
+            "Start the native stereo VR port of Beyond All Reason…"
+        );
+        assert_eq!(
+            task_label("Task from Roman: improve slopd-mcp's get_work_overview tool (slopd repo)."),
+            "Improve slopd-mcp's get_work_overview tool (slopd repo)"
+        );
+        assert!(!substantial_request("Roman says: do it"));
+        assert!(!substantial_request("do option 4"));
+        assert_eq!(brief.summary.as_deref(), Some("Committed it as 1a2b3c4."));
+        assert!(brief.complete);
+    }
+
+    #[test]
+    fn each_client_sees_what_changed_since_its_last_overview() {
+        let seen = OverviewSeen::default();
+        let brief =
+            |pane_id: &str, state: libslop::PaneState, request: u64, reply: u64| OverviewBrief {
+                pane_id: pane_id.into(),
+                title: Some(format!("task {pane_id}")),
+                summary: None,
+                complete: state == libslop::PaneState::Ready && reply != 0,
+                state,
+                request,
+                reply,
+                failed: false,
+            };
+        use libslop::PaneState::{Busy, Ready};
+        let first = seen.compare(
+            1,
+            &[brief("%1", Busy, 1, 0), brief("%2", Ready, 2, 2)],
+            true,
+        );
+        assert!(first.first);
+        assert!(first.panes.iter().all(Vec::is_empty));
+
+        let second = seen.compare(
+            1,
+            &[brief("%1", Ready, 1, 5), brief("%3", Busy, 3, 0)],
+            true,
+        );
+        assert!(!second.first);
+        assert_eq!(second.panes, vec![vec!["finished"], vec!["new_agent"]]);
+        assert_eq!(
+            second.closed,
+            vec![json!({ "pane_id": "%2", "title": "task %2" })]
+        );
+
+        // Another client keeps its own baseline.
+        assert!(seen.compare(2, &[brief("%1", Ready, 1, 5)], true).first);
+
+        // A one-pane overview updates that pane only and reports nothing closed.
+        let third = seen.compare(1, &[brief("%1", Busy, 7, 5)], false);
+        assert_eq!(third.panes, vec![vec!["new_task"]]);
+        assert!(third.closed.is_empty());
+        let fourth = seen.compare(
+            1,
+            &[brief("%1", Ready, 7, 8), brief("%3", Busy, 3, 0)],
+            true,
+        );
+        assert_eq!(fourth.panes, vec![vec!["finished"], Vec::<&str>::new()]);
     }
 
     #[test]

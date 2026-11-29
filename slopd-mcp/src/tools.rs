@@ -93,7 +93,7 @@ pub fn all() -> Vec<Tool> {
         ),
         tool(
             "get_work_overview",
-            "Show the live agents: state, the latest request, current activity, and an excerpt of the latest reply, with more surrounding messages on request (context_before, context_after). Use it to work out which existing agent the user means. backend is the agent type; title is only a label.",
+            "Show the live agents, one line each: title (current task), state, and a one-sentence summary. changed marks what is new since this client's last overview; closed_since_last lists agents gone. detail=true (the default for one pane_id) adds request and reply excerpts, with surrounding messages via context_before and context_after. Use it to find which agent the user means.",
             overview_schema(),
         ),
         tool(
@@ -455,7 +455,17 @@ fn output_schema(name: &str) -> Value {
                 "required": ["busy", "ready", "awaiting_input", "booting_up"],
                 "additionalProperties": false
             },
-            "panes": { "type": "array", "items": overview_pane_schema() }
+            "panes": { "type": "array", "items": overview_pane_schema() },
+            "first_overview": { "type": "boolean", "description": "This client had no earlier overview to compare with, so nothing is marked changed." },
+            "closed_since_last": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": { "pane_id": pane_id_schema(), "title": { "type": ["string", "null"] } },
+                    "required": ["pane_id", "title"],
+                    "additionalProperties": false
+                }
+            }
         }),
         "list_panes" => json!({
             "count": { "type": "integer" },
@@ -680,7 +690,10 @@ pub(crate) fn overview_pane_schema() -> Value {
             "state": { "type": "string", "enum": ["busy", "ready", "awaiting_input", "booting_up"] },
             "detailed_state": { "type": "string" },
             "tags": { "type": "array", "items": { "type": "string" } },
-            "title": { "type": ["string", "null"], "description": "A label; backend is the agent type." },
+            "title": { "type": ["string", "null"], "description": "The current task; backend is the agent type." },
+            "pane_title": { "type": ["string", "null"], "description": "The agent's own title, from its first task." },
+            "summary": { "type": ["string", "null"], "description": "One sentence: what the agent is doing, or what its latest reply says." },
+            "changed": { "type": "array", "items": { "type": "string", "enum": ["new_agent", "new_task", "new_reply", "finished", "failed", "state_changed"] }, "description": "What changed since this client's previous overview; absent when nothing did." },
             "working_dir": { "type": ["string", "null"] },
             "last_request_excerpt": { "type": ["string", "null"], "description": "The latest user prompt." },
             "task_context_excerpt": { "type": ["string", "null"], "description": "The agent message just before the latest prompt, which short references in it may point to." },
@@ -696,7 +709,7 @@ pub(crate) fn overview_pane_schema() -> Value {
             "more_after": { "type": "boolean", "description": "More messages exist beyond context_after." },
             "transcript_error": { "type": ["string", "null"] }
         },
-        "required": ["pane_id", "backend", "account", "state", "detailed_state", "tags", "title", "working_dir", "last_request_excerpt", "task_context_excerpt", "current_activity_excerpt", "latest_tool_name", "latest_reply_excerpt", "latest_reply_truncated", "reply_complete", "turn_failure", "context_before", "context_after", "more_before", "more_after", "transcript_error"],
+        "required": ["pane_id", "title", "state", "summary"],
         "additionalProperties": false
     })
 }
@@ -805,7 +818,8 @@ fn overview_schema() -> Value {
             "backend": backend_schema(),
             "account": { "type": "string" },
             "context_before": { "type": "integer", "minimum": 0, "maximum": 100, "default": 0, "description": "Messages to include from just before the latest prompt." },
-            "context_after": { "type": "integer", "minimum": 0, "maximum": 100, "default": 0, "description": "Newest agent messages to include from after the latest prompt." }
+            "context_after": { "type": "integer", "minimum": 0, "maximum": 100, "default": 0, "description": "Newest agent messages to include from after the latest prompt." },
+            "detail": { "type": "boolean", "description": "Include request and reply excerpts. Defaults to true with pane_id, context_before, or context_after, otherwise false." }
         },
         "additionalProperties": false
     })

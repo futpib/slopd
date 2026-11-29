@@ -1393,7 +1393,13 @@ async fn natural_surface_discovers_and_dispatches_tools_by_name() {
     let rejected = call(192, "discover_tools", json!({ "name": "fork_agent" })).await;
     assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
 
-    let direct = tool_payload(&call(193, "get_work_overview", json!({})).await);
+    let mut direct = tool_payload(&call(193, "get_work_overview", json!({})).await);
+    // The first overview of a client has nothing to compare with; the
+    // dispatched one is that client's second.
+    assert_eq!(
+        direct.as_object_mut().unwrap().remove("first_overview"),
+        Some(json!(true))
+    );
     let dispatched = call(
         194,
         "dispatch_tool",
