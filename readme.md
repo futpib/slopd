@@ -1149,10 +1149,10 @@ slopctl tags %1
 ## Multi-backend support
 
 slopd can drive [Claude Code](https://claude.com/claude-code),
-[OpenCode](https://opencode.ai), OpenAI Codex, or xAI Grok Build panes. Each
-pane's backend is selected by its account (default `claude`) or a one-off
-`slopctl run --backend` override. `slopctl ps` records both `BACKEND` and
-`ACCOUNT`, and either can be used as a filter.
+[OpenCode](https://opencode.ai), OpenAI Codex, xAI Grok Build, or Google's
+Antigravity CLI (agy) panes. Each pane's backend is selected by its account
+(default `claude`) or a one-off `slopctl run --backend` override. `slopctl ps`
+records both `BACKEND` and `ACCOUNT`, and either can be used as a filter.
 
 slopd detects **OpenCode v1 and v2** from the configured executable's version.
 V1 uses the TUI's embedded HTTP server on a pinned loopback port. V2 runs a
@@ -1403,6 +1403,39 @@ Compatibility notes:
 - slopd does not answer reverse ACP permission or elicitation requests. Grok
   broadcasts them to the visible TUI, where a person can inspect and answer
   them without automatic approval.
+
+### Configuring an Antigravity CLI (agy) account
+
+agy support is minimal. slopd runs the `agy` TUI in the pane's working
+directory and passes `--model` and `--effort` through.
+
+```toml
+[accounts.agy]
+backend = "agy"
+```
+
+Google's terms allow agy accounts in slopd only with an API key or a Google
+Cloud project. A consumer Google sign-in may not be driven by another agent.
+
+slopd writes one named hook, `slopd`, into `~/.gemini/config/hooks.json`. The
+Antigravity IDE reads the same file. Each hook runs `slopctl hook --backend agy
+<event>`, which prints `{}` and always exits 0. slopd takes `conversationId` as
+the pane's session id, and maps the hooks to pane state as follows:
+
+- `SessionStart`: the pane is ready.
+- `PreInvocation` and `PostInvocation`: the pane is busy. The first
+  `PreInvocation` after a send confirms the prompt.
+- `PreToolUse`: the pane is using a tool.
+- `Stop`: `terminationReason` gives `Stop`, `StopFailure` (`ERROR` and the
+  `MAX_*` limits) or `StopCancelled` (`USER_CANCELED`).
+
+Prompts are pasted into the composer and submitted with Enter, and Esc
+interrupts. `slopctl run --backend agy -- -r <conversationId>` resumes a
+conversation, and backup restore uses the same flag.
+
+Not supported yet: fork, `mcp = false`, a second agy login (an agy account
+with `config_dir`), transcripts and replies, and permission prompts. agy has no
+hook that reports a permission prompt.
 
 ---
 
