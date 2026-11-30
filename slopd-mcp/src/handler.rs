@@ -3160,6 +3160,13 @@ fn overview_context(message: &OverviewMessage) -> Value {
 }
 
 fn tool_name(record: &libslop::Record) -> Option<String> {
+    if let Some(calls) = agy_tool_calls(&record.payload) {
+        return calls
+            .iter()
+            .rev()
+            .find_map(|call| call.get("name").and_then(Value::as_str))
+            .map(str::to_string);
+    }
     if conversation_role(record).is_some() {
         return None;
     }
@@ -4078,7 +4085,9 @@ fn reply_failure_message(payload: &Value) -> String {
         .unwrap_or("turn_failed");
     let message = payload
         .pointer("/error/message")
+        .or_else(|| payload.get("error"))
         .and_then(Value::as_str)
+        .filter(|message| !message.is_empty())
         .unwrap_or("the underlying agent turn failed");
     format!("underlying agent turn failed ({code}): {message}")
 }
@@ -4118,6 +4127,7 @@ fn conversation_role(record: &libslop::Record) -> Option<&'static str> {
     match record.event_type.as_str() {
         "user" | "userMessage" | "user_message_chunk" => Some("user"),
         "assistant" | "agentMessage" | "agent_message_chunk" => Some("assistant"),
+        "PLANNER_RESPONSE" if agy_tool_calls(&record.payload).is_some() => Some("assistant"),
         _ => match record.payload.get("role").and_then(Value::as_str) {
             Some("user") => Some("user"),
             Some("assistant") => Some("assistant"),
@@ -4190,6 +4200,67 @@ fn unix_ms() -> u64 {
 
 fn progress_record(record: &libslop::Record) -> bool {
     record.payload.get("phase").and_then(Value::as_str) == Some("commentary")
+        || agy_tool_calls(&record.payload).is_some()
+}
+
+/// The tool calls of an agy model step. slopd passes agy's transcript steps
+/// through with their own fields; a `PLANNER_RESPONSE` that calls tools is
+/// work in progress, and any text on it is commentary, not the reply.
+fn agy_tool_calls(payload: &Value) -> Option<&[Value]> {
+    if payload.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
+        return None;
+    }
+    payload
+        .get("tool_calls")?
+        .as_array()
+        .map(Vec::as_slice)
+        .filter(|calls| !calls.is_empty())
+}
+
+/// What an agy model step is doing, in a few words per tool call: agy's own
+/// `toolSummary`, the current step of an `update_steps` plan, else the tool
+/// name and its file, command, query or prompt.
+fn agy_activity(payload: &Value) -> Option<String> {
+    let activities: Vec<String> = agy_tool_calls(payload)?
+        .iter()
+        .filter_map(agy_tool_activity)
+        .collect();
+    (!activities.is_empty()).then(|| activities.join("; "))
+}
+
+fn agy_tool_activity(call: &Value) -> Option<String> {
+    let name = call.get("name")?.as_str()?;
+    let args = call.get("args");
+    let arg = |key: &str| {
+        args.and_then(|args| args.get(key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    if let Some(summary) = arg("toolSummary") {
+        return Some(summary.to_string());
+    }
+    if name == "update_steps"
+        && let Some(steps) = args
+            .and_then(|args| args.get("steps"))
+            .and_then(Value::as_array)
+        && let Some((index, title)) = steps.iter().enumerate().find_map(|(index, step)| {
+            (step.get("status").and_then(Value::as_str) == Some("in_progress"))
+                .then(|| step.get("title").and_then(Value::as_str))
+                .flatten()
+                .map(|title| (index, title))
+        })
+    {
+        return Some(format!("Step {}/{}: {title}", index + 1, steps.len()));
+    }
+    let detail = ["CommandLine", "Path", "query", "Prompt", "Action"]
+        .into_iter()
+        .find_map(arg)
+        .and_then(|detail| detail.lines().next());
+    Some(match detail {
+        Some(detail) => format!("{name} {detail}"),
+        None => name.to_string(),
+    })
 }
 
 fn internal_text(text: &str) -> bool {
@@ -4219,6 +4290,7 @@ fn transcript_text(payload: &Value) -> Option<String> {
     ]
     .into_iter()
     .find_map(|path| payload.pointer(path).and_then(text_value))
+    .or_else(|| agy_activity(payload))
 }
 
 fn text_value(value: &Value) -> Option<String> {
@@ -5172,6 +5244,97 @@ mod tests {
         );
         assert_eq!(overview["more_before"], true);
         assert_eq!(overview["more_after"], true);
+    }
+
+    /// agy steps reach slopd-mcp as slopd decodes them: prompts as `user`,
+    /// model steps with text as `assistant`, other steps under agy's own type
+    /// with agy's fields. Shapes as written by agy 1.5.20.
+    #[test]
+    fn agy_model_steps_show_activity_tools_and_replies() {
+        let record = |event_type: &str, payload: Value| libslop::Record {
+            source: "transcript".into(),
+            event_type: event_type.into(),
+            pane_id: Some("%1".into()),
+            payload,
+            cursor: Some(1),
+        };
+        let mut records = vec![
+            record(
+                "user",
+                json!({ "type": "USER_INPUT", "text": "Fix the call",
+                        "content": "<USER_REQUEST>\nFix the call\n</USER_REQUEST>" }),
+            ),
+            record(
+                "PLANNER_RESPONSE",
+                json!({ "type": "PLANNER_RESPONSE", "thinking": "Plan the fix.",
+                        "tool_calls": [{ "name": "update_steps", "args": { "steps": [
+                            { "status": "done", "title": "Find the cause" },
+                            { "status": "in_progress", "title": "Add health checks" },
+                            { "status": "pending", "title": "Verify" }
+                        ] } }] }),
+            ),
+            record(
+                "GENERIC",
+                json!({ "type": "GENERIC", "status": "DONE", "content": "Updated steps" }),
+            ),
+            record(
+                "assistant",
+                json!({ "type": "PLANNER_RESPONSE", "content": "Found it: the app crashed.",
+                        "text": "Found it: the app crashed.",
+                        "tool_calls": [{ "name": "read_file", "args": { "Path": "/a.kt" } }] }),
+            ),
+            record(
+                "PLANNER_RESPONSE",
+                json!({ "type": "PLANNER_RESPONSE", "tool_calls": [
+                    { "name": "read_file", "args": { "Path": "/b.kt" } },
+                    { "name": "run_command", "args": { "CommandLine": "node t.mjs",
+                                                       "toolSummary": "Run the stall test" } }
+                ] }),
+            ),
+        ];
+        let mut pane = ready_pane(None);
+        pane.state = libslop::PaneState::Busy;
+        pane.detailed_state = libslop::PaneDetailedState::BusyProcessing;
+        pane.backend = libslop::Backend::Agy;
+        pane.account = "agy".into();
+
+        let overview = overview_pane(&pane, &records, 0, 5, None);
+        assert_eq!(overview["last_request_excerpt"], "Fix the call");
+        assert_eq!(
+            overview["current_activity_excerpt"],
+            "read_file /b.kt; Run the stall test"
+        );
+        assert_eq!(overview["latest_tool_name"], "run_command");
+        assert_eq!(overview["latest_reply_excerpt"], Value::Null);
+        let after: Vec<(&str, &str)> = overview["context_after"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| (m["kind"].as_str().unwrap(), m["text"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            after,
+            [
+                ("progress", "Step 2/3: Add health checks"),
+                ("progress", "Found it: the app crashed."),
+                ("progress", "read_file /b.kt; Run the stall test"),
+            ]
+        );
+
+        records.push(record(
+            "assistant",
+            json!({ "type": "PLANNER_RESPONSE", "content": "Fixed.", "text": "Fixed." }),
+        ));
+        let overview = overview_pane(&ready_pane(None), &records, 0, 0, None);
+        assert_eq!(overview["latest_reply_excerpt"], "Fixed.");
+        assert_eq!(overview["reply_complete"], true);
+        assert_eq!(overview["latest_tool_name"], "run_command");
+
+        // agy's Stop error arrives as a plain string on StopFailure.
+        assert_eq!(
+            reply_failure_message(&json!({ "error_code": "error", "error": "quota exhausted" })),
+            "underlying agent turn failed (error): quota exhausted"
+        );
     }
 
     /// The overview pane schema forbids unlisted fields, and clients that
