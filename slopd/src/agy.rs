@@ -96,6 +96,12 @@ fn user_request(content: &str) -> String {
         .to_string()
 }
 
+/// Whether a screen shows the question agy 1.5.20 asks before it works in a
+/// folder it does not trust yet.
+pub fn shows_trust_question(screen: &str) -> bool {
+    screen.contains("Do you trust the contents of this project?")
+}
+
 /// The conversation an agy launch resumes: `-r <id>`, `--resume <id>` or
 /// `--conversation <id>`, also in their `=` forms.
 pub fn resume_target(args: &[String]) -> Option<String> {

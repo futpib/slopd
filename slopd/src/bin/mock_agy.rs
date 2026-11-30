@@ -153,9 +153,10 @@ fn real_home() -> Option<PathBuf> {
     }
 }
 
-fn launch_args() -> (Vec<String>, Option<String>) {
+fn launch_args() -> (Vec<String>, Option<String>, bool) {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut resume = None;
+    let mut untrusted = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -164,6 +165,8 @@ fn launch_args() -> (Vec<String>, Option<String>) {
                 index += 1;
             }
             "--model" | "--effort" => index += 1,
+            // Ask agy's folder-trust question before the composer opens.
+            "--mock-untrusted" => untrusted = true,
             option if option.starts_with("--mock-") => {
                 reject_unknown_mock_option("mock_agy", option)
             }
@@ -171,7 +174,7 @@ fn launch_args() -> (Vec<String>, Option<String>) {
         }
         index += 1;
     }
-    (args, resume)
+    (args, resume, untrusted)
 }
 
 /// Wait up to `millis` for another byte on stdin, so a lone Escape can be told
@@ -199,7 +202,7 @@ fn main() {
         eprintln!("mock_agy: refusing to run with the real home directory as HOME");
         std::process::exit(2);
     }
-    let (args, resume) = launch_args();
+    let (args, resume, mut untrusted) = launch_args();
     // Like agy, start a conversation (and fire SessionStart) only at the first
     // prompt; a resumed conversation fires none.
     let mut session_started = resume.is_some();
@@ -238,6 +241,11 @@ fn main() {
     };
     let mut stdout = std::io::stdout();
     stdout.write_all(b"\x1b[?2004h").unwrap();
+    if untrusted {
+        print!(
+            "Accessing workspace:\r\nDo you trust the contents of this project?\r\n> Yes, I trust this folder\r\n  No, exit\r\n"
+        );
+    }
     println!("mock agy conversation: {}\r", agy.conversation);
     stdout.flush().unwrap();
 
@@ -272,6 +280,16 @@ fn main() {
                 }
             }
             b'\r' | b'\n' if pasting => line.push(b'\n'),
+            b'\r' | b'\n' if untrusted => {
+                // Enter answers "Yes, I trust this folder"; typed text is lost.
+                untrusted = false;
+                line.clear();
+                std::fs::write(
+                    agy.home.join("mock-agy-trusted"),
+                    agy.cwd.to_string_lossy().as_bytes(),
+                )
+                .unwrap();
+            }
             b'\r' | b'\n' => {
                 let prompt = String::from_utf8_lossy(&line).trim().to_string();
                 line.clear();
