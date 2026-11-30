@@ -1426,8 +1426,10 @@ gains the folder.
 
 slopd writes one named hook, `slopd`, into `~/.gemini/config/hooks.json`. The
 Antigravity IDE reads the same file. Each hook runs `slopctl hook --backend agy
-<event>`, which prints `{}` and always exits 0. slopd takes `conversationId` as
-the pane's session id, and maps the hooks to pane state as follows:
+<event>`, which prints `{"decision":"allow"}` for `PreToolUse` (agy fails closed
+on `{}` for `PreToolUse`) and `{}` for the other events, and always exits 0.
+slopd takes `conversationId` as the pane's session id, and maps the hooks to
+pane state as follows:
 
 - `SessionStart`: the pane is ready. agy 1.5.20 fires it only when the first
   prompt starts a conversation, not at launch or on resume, so slopd marks

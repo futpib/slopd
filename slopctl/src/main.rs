@@ -35,7 +35,8 @@ enum Command {
     /// Forward an agent lifecycle hook event to slopd (called by agent hooks).
     Hook {
         /// The agent whose hook this is. agy needs a JSON object on stdout, so
-        /// `--backend agy` prints `{}`.
+        /// `--backend agy` prints `{"decision":"allow"}` for `PreToolUse` and
+        /// `{}` for other events.
         #[arg(long, value_parser = ["claude", "opencode", "codex", "grok", "agy"])]
         backend: Option<String>,
         /// Hook event name (e.g. UserPromptSubmit).
@@ -153,12 +154,13 @@ async fn main() {
     // Hook must never exit 2 — that would block the Claude action.
     // Exit 1 on errors (so failures are visible), but never 2.
     if let Command::Hook { event, backend } = cli.command {
-        // agy reads a JSON object from every hook. Its hooks.json is shared with
-        // the Antigravity IDE and agy sessions outside slopd, so a hook that
-        // cannot reach slopd still answers `{}` and exits 0 rather than failing
-        // their turns.
+        // agy reads a JSON object from every hook, and PreToolUse fails closed
+        // (denies the tool call) unless the response has an explicit decision.
+        // Its hooks.json is shared with the Antigravity IDE and agy sessions
+        // outside slopd, so a hook that cannot reach slopd still answers with a
+        // non-blocking JSON object and exits 0 rather than breaking their turns.
         if backend.as_deref() == Some("agy") {
-            println!("{{}}");
+            println!("{}", agy_hook_response(&event));
             if let Err(e) = forward_hook(&socket_path, event).await {
                 eprintln!("slopctl hook: {}", e);
             }
@@ -250,6 +252,16 @@ async fn main() {
     }
 }
 
+/// Non-blocking JSON stdout response required by agy for each hook event.
+/// `PreToolUse` requires an explicit `"decision"` (an empty `{}` denies the
+/// tool call); `"allow"` delegates to the session's normal permission policy.
+fn agy_hook_response(event: &str) -> &'static str {
+    match event {
+        "PreToolUse" => r#"{"decision":"allow"}"#,
+        _ => "{}",
+    }
+}
+
 /// Read a hook payload from stdin and forward it to slopd.
 async fn forward_hook(socket_path: &std::path::Path, event: String) -> Result<(), String> {
     let mut stdin = String::new();
@@ -271,4 +283,26 @@ async fn forward_hook(socket_path: &std::path::Path, event: String) -> Result<()
         )
         .await
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::agy_hook_response;
+
+    #[test]
+    fn agy_pre_tool_use_allows_and_other_events_return_empty_object() {
+        let pre: serde_json::Value = serde_json::from_str(agy_hook_response("PreToolUse")).unwrap();
+        assert_eq!(pre, serde_json::json!({ "decision": "allow" }));
+        for event in [
+            "SessionStart",
+            "PostToolUse",
+            "PreInvocation",
+            "PostInvocation",
+            "Stop",
+        ] {
+            let value: serde_json::Value =
+                serde_json::from_str(agy_hook_response(event)).unwrap();
+            assert_eq!(value, serde_json::json!({}), "{event}");
+        }
+    }
 }

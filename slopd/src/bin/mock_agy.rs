@@ -114,11 +114,30 @@ impl Agy {
             return;
         };
         let stdout = String::from_utf8_lossy(&output.stdout);
-        if !serde_json::from_str::<Value>(&stdout).is_ok_and(|value| value.is_object()) {
+        let parsed = serde_json::from_str::<Value>(&stdout);
+        let Ok(value) = parsed else {
             self.hook_error(
                 name,
                 event,
                 &format!("stdout is not a JSON object: {stdout:?}"),
+            );
+            return;
+        };
+        if !value.is_object() {
+            self.hook_error(
+                name,
+                event,
+                &format!("stdout is not a JSON object: {stdout:?}"),
+            );
+            return;
+        }
+        if event == "PreToolUse"
+            && value.get("decision").and_then(Value::as_str) != Some("allow")
+        {
+            self.hook_error(
+                name,
+                event,
+                &format!("PreToolUse stdout missing decision=allow: {stdout:?}"),
             );
         }
     }
