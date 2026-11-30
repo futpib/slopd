@@ -6,6 +6,7 @@ use tokio::net::UnixListener;
 use tokio::sync::{Mutex, Notify};
 use tracing::{debug, error, info, trace, warn};
 
+mod agy;
 mod backend;
 mod codex;
 mod grok;
@@ -288,7 +289,7 @@ async fn submit_auto_continue(
 
     let settle_before_enter = matches!(
         state.runtime().backend(),
-        libslop::Backend::Codex | libslop::Backend::Grok
+        libslop::Backend::Codex | libslop::Backend::Grok | libslop::Backend::Agy
     );
     let typed = if settle_before_enter {
         matches!(tmux_send_keys(config, pane_id, "C-u").await, Ok(status) if status.success())
@@ -441,6 +442,8 @@ fn reduce_hook_event(
     match event {
         "SessionStart" => Some(libslop::PaneDetailedState::Ready),
         "UserPromptSubmit" => Some(libslop::PaneDetailedState::BusyProcessing),
+        // agy: a model call starts or its tool calls finished.
+        "PreInvocation" | "PostInvocation" => Some(libslop::PaneDetailedState::BusyProcessing),
         "Stop" | "StopFailure" | "StopCancelled" => Some(libslop::PaneDetailedState::Ready),
         "PreToolUse" => Some(libslop::PaneDetailedState::BusyToolUse),
         "PostToolUse" | "PostToolUseFailure" => Some(libslop::PaneDetailedState::BusyProcessing),
@@ -2184,6 +2187,7 @@ fn decode_transcript_record(
         )),
         libslop::Backend::Opencode => None,
         libslop::Backend::Grok => grok::decode_record(record),
+        libslop::Backend::Agy => None,
     }
 }
 
@@ -4398,6 +4402,7 @@ fn parse_pane_options(stdout: &str) -> ParsedPaneOptions {
                 "claude" => Some(libslop::Backend::Claude),
                 "codex" => Some(libslop::Backend::Codex),
                 "grok" => Some(libslop::Backend::Grok),
+                "agy" => Some(libslop::Backend::Agy),
                 _ => None,
             };
         } else if key == libslop::TmuxOption::SlopdOpencodePort.as_str() {
@@ -5061,6 +5066,9 @@ fn resolve_restore_account(
                 Some(_) => libslop::Executable::String(backend.canonical_executable().to_string()),
                 None => resolved.executable.clone(),
             };
+        if backend == libslop::Backend::Agy {
+            resolved.config_dir = None;
+        }
     }
     resolved
 }
@@ -5895,6 +5903,11 @@ async fn handle_request(
             }
 
             let pane_state = panes.get_or_insert(pane);
+            let (event, payload) = if pane_state.runtime().backend() == libslop::Backend::Agy {
+                agy::normalize_hook(event, payload)
+            } else {
+                (event, payload)
+            };
             // Serialize an actual session switch with retry delivery. Matching
             // startup hooks must remain free to acknowledge an in-flight send.
             let previous_session = pane_state.identity.lock().unwrap().session_id.clone();
@@ -6013,6 +6026,7 @@ async fn handle_request(
                     libslop::Backend::Codex => {
                         pane_state.set_runtime(PaneRuntime::Codex(CodexState))
                     }
+                    libslop::Backend::Agy => pane_state.set_runtime(PaneRuntime::Agy(AgyState)),
                     libslop::Backend::Grok => {
                         // The runtime may already own a reconnecting ACP driver;
                         // SessionStart only marks the visible TUI as the leader's
@@ -6101,6 +6115,11 @@ async fn handle_request(
                 } else {
                     pane_state.cancel_retry();
                 }
+            }
+            if hook_backend == libslop::Backend::Agy && event == "PreInvocation" {
+                // agy has no prompt-submit hook; its first model call after a
+                // paste confirms that the composer took the prompt.
+                panes.get_or_insert(pane).prompt_submitted.notify_waiters();
             }
             if hook_backend == libslop::Backend::Grok && event == "PreCompact" {
                 // Grok client-local slash commands do not emit UserPromptSubmit.
@@ -6472,6 +6491,7 @@ async fn handle_request(
             // else, so an unknown account fails fast without spawning.
             let resolved = match config.resolve_account(requested_account.as_deref()) {
                 Ok(mut resolved) => {
+                    let account_backend = resolved.backend;
                     // `--backend` override is authoritative: flip the backend and
                     // recompute the executable — keep it if it already matches or is
                     // a custom path, else swap a conflicting recognized name to the
@@ -6488,7 +6508,14 @@ async fn handle_request(
                         };
                         resolved.backend = backend;
                     }
-                    resolved
+                    if resolved.backend == libslop::Backend::Agy {
+                        match agy_account(resolved, account_backend) {
+                            Ok(resolved) => resolved,
+                            Err(message) => return libslop::ResponseBody::Error { message },
+                        }
+                    } else {
+                        resolved
+                    }
                 }
                 Err(message) => return libslop::ResponseBody::Error { message },
             };
@@ -6550,6 +6577,7 @@ async fn handle_request(
             };
             let codex_session_id = match &prepared {
                 PreparedBackendRun::Codex(runtime) => runtime.resume_session.clone(),
+                PreparedBackendRun::Agy(runtime) => runtime.resume_session.clone(),
                 _ => None,
             };
             let spawn_env = merged_env;
@@ -6953,6 +6981,20 @@ async fn handle_request(
                             panes
                                 .get_or_insert(&pane_id)
                                 .set_runtime(PaneRuntime::Claude(ClaudeState));
+                        }
+                        PreparedBackendRun::Agy(_) => {
+                            let _ = tmux_set_pane_option(
+                                config,
+                                &pane_id,
+                                libslop::TmuxOption::SlopdBackend.as_str(),
+                                "agy",
+                            )
+                            .await;
+                            // The pane stays booting until agy's SessionStart.
+                            let pane_state = panes.get_or_insert(&pane_id);
+                            if matches!(pane_state.runtime(), PaneRuntime::Unbound(_)) {
+                                pane_state.set_runtime(PaneRuntime::Agy(AgyState));
+                            }
                         }
                     }
 
@@ -7530,7 +7572,7 @@ async fn handle_request(
 
             if matches!(
                 state.runtime().backend(),
-                libslop::Backend::Codex | libslop::Backend::Grok
+                libslop::Backend::Codex | libslop::Backend::Grok | libslop::Backend::Agy
             ) {
                 // Ctrl-D exits the standalone Codex CLI, so the generic
                 // Claude sequence (Ctrl-C, Ctrl-D, Escape) destroys the pane.

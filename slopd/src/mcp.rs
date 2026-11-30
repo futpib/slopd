@@ -249,6 +249,7 @@ pub(super) async fn disabled_launch(
         }
         Backend::Opencode => return Err("mcp=false is not supported for OpenCode 2 yet".into()),
         Backend::Grok => return Err("mcp=false is not supported for this Grok backend yet".into()),
+        Backend::Agy => return Err("mcp=false is not supported for the agy backend yet".into()),
     }
     Ok(launch)
 }

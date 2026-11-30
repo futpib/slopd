@@ -350,6 +350,41 @@ pub const GROK_HOOK_EVENTS: &[&str] = &[
     "SessionEnd",
 ];
 
+/// Hook events slopd registers for the Antigravity CLI (`agy`). agy has no
+/// prompt-submit or permission-wait hook; slopd reads turn state from model
+/// invocations and from `Stop`'s `terminationReason`.
+pub const AGY_HOOK_EVENTS: &[&str] = &[
+    "SessionStart",
+    "PreToolUse",
+    "PreInvocation",
+    "PostInvocation",
+    "Stop",
+];
+
+/// The named hook slopd owns in agy's `hooks.json`. agy's file maps hook names
+/// to event lists, so slopd replaces or removes this one entry as a whole.
+pub const AGY_HOOK_NAME: &str = "slopd";
+
+/// agy's `hooks.json` entry for slopd. Tool events take a `matcher` group;
+/// the others take a flat list of handlers. agy needs a JSON object on stdout,
+/// which `slopctl hook --backend agy` prints.
+fn agy_named_hook(slopctl: &str) -> serde_json::Value {
+    let mut named = serde_json::Map::new();
+    for &event in AGY_HOOK_EVENTS {
+        let handler = serde_json::json!({
+            "type": "command",
+            "command": format!("{} hook --backend agy {}", slopctl, event),
+        });
+        let entries = if matches!(event, "PreToolUse" | "PostToolUse") {
+            serde_json::json!([{ "matcher": "", "hooks": [handler] }])
+        } else {
+            serde_json::json!([handler])
+        };
+        named.insert(event.to_string(), entries);
+    }
+    serde_json::Value::Object(named)
+}
+
 /// Idempotently inject slopctl hook entries into a hook configuration value.
 /// Adds our hook command for each event only if not already present.
 pub fn inject_hooks(settings: &mut serde_json::Value, slopctl: &str) {
@@ -358,6 +393,13 @@ pub fn inject_hooks(settings: &mut serde_json::Value, slopctl: &str) {
 
 /// Idempotently inject the hook set supported by `backend`.
 pub fn inject_backend_hooks(settings: &mut serde_json::Value, slopctl: &str, backend: Backend) {
+    if backend == Backend::Agy {
+        settings
+            .as_object_mut()
+            .expect("hook configuration must be an object")
+            .insert(AGY_HOOK_NAME.to_string(), agy_named_hook(slopctl));
+        return;
+    }
     inject_hook_events(settings, slopctl, backend.hook_events());
 }
 
@@ -444,6 +486,12 @@ pub fn remove_hooks(settings: &mut serde_json::Value) {
 
 /// Remove slopctl hooks supported by `backend`, preserving foreign hooks.
 pub fn remove_backend_hooks(settings: &mut serde_json::Value, backend: Backend) {
+    if backend == Backend::Agy {
+        if let Some(settings) = settings.as_object_mut() {
+            settings.remove(AGY_HOOK_NAME);
+        }
+        return;
+    }
     remove_hook_events(settings, backend.hook_events());
 }
 
@@ -484,7 +532,9 @@ fn remove_hook_events(settings: &mut serde_json::Value, hook_events: &[&str]) {
 
 /// Read, remove slopctl hooks, and write a Claude settings.json file.
 pub fn remove_hooks_from_file(settings_path: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
-    remove_hook_events_from_file(settings_path, HOOK_EVENTS)
+    remove_hook_events_from_file(settings_path, |settings| {
+        remove_hook_events(settings, HOOK_EVENTS)
+    })
 }
 
 /// Read, remove slopctl hooks for `backend`, and atomically write the file.
@@ -492,12 +542,14 @@ pub fn remove_backend_hooks_from_file(
     settings_path: &PathBuf,
     backend: Backend,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    remove_hook_events_from_file(settings_path, backend.hook_events())
+    remove_hook_events_from_file(settings_path, |settings| {
+        remove_backend_hooks(settings, backend)
+    })
 }
 
 fn remove_hook_events_from_file(
     settings_path: &PathBuf,
-    hook_events: &[&str],
+    remove: impl FnOnce(&mut serde_json::Value),
 ) -> Result<(), Box<dyn std::error::Error>> {
     // If the settings file doesn't exist, there's nothing to remove.
     if !settings_path.exists() {
@@ -520,7 +572,7 @@ fn remove_hook_events_from_file(
         Err(e) => return Err(e.into()),
     };
 
-    remove_hook_events(&mut settings, hook_events);
+    remove(&mut settings);
 
     let mut file = atomic_write_file::AtomicWriteFile::options().open(settings_path)?;
     use std::io::Write;
@@ -1841,6 +1893,59 @@ mod tests {
         );
     }
 
+    #[test]
+    fn agy_hooks_use_one_named_hook_and_keep_foreign_hooks() {
+        let mut hooks = serde_json::json!({
+            "lint": { "PostToolUse": [{ "matcher": "", "hooks": [{ "command": "lint" }] }] }
+        });
+        inject_backend_hooks(&mut hooks, "/old/slopctl", Backend::Agy);
+        inject_backend_hooks(&mut hooks, "slopctl", Backend::Agy);
+        let ours = &hooks[AGY_HOOK_NAME];
+        assert_eq!(ours.as_object().unwrap().len(), AGY_HOOK_EVENTS.len());
+        assert_eq!(
+            ours["SessionStart"],
+            serde_json::json!([{ "type": "command", "command": "slopctl hook --backend agy SessionStart" }])
+        );
+        assert_eq!(
+            ours["PreToolUse"],
+            serde_json::json!([{ "matcher": "", "hooks": [
+                { "type": "command", "command": "slopctl hook --backend agy PreToolUse" }
+            ] }])
+        );
+        assert!(
+            hooks.get("hooks").is_none(),
+            "agy has no top-level hooks key"
+        );
+
+        remove_backend_hooks(&mut hooks, Backend::Agy);
+        assert!(hooks.get(AGY_HOOK_NAME).is_none());
+        assert_eq!(
+            hooks["lint"]["PostToolUse"][0]["hooks"][0]["command"],
+            "lint"
+        );
+    }
+
+    #[test]
+    fn agy_backend_is_named_and_uses_the_gemini_hook_file() {
+        let cfg: SlopdConfig = toml::from_str(
+            r#"
+            [accounts.agy]
+            backend = "agy"
+        "#,
+        )
+        .unwrap();
+        let resolved = cfg.resolve_account(Some("agy")).unwrap();
+        assert_eq!(resolved.executable.program(), "agy");
+        assert_eq!(
+            Backend::infer_from_program("/opt/bin/agy"),
+            Some(Backend::Agy)
+        );
+        assert_eq!(
+            cfg.resolved_hook_path(&resolved),
+            home_dir().join(".gemini/config/hooks.json")
+        );
+    }
+
     // --- slopctl interactive-run config ---
 
     #[test]
@@ -2056,7 +2161,9 @@ pub fn inject_hooks_into_file(
     settings_path: &PathBuf,
     slopctl: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    inject_hook_events_into_file(settings_path, slopctl, HOOK_EVENTS)
+    inject_hook_events_into_file(settings_path, |settings| {
+        inject_hook_events(settings, slopctl, HOOK_EVENTS)
+    })
 }
 
 /// Read, inject, and atomically write the hook configuration for `backend`.
@@ -2065,13 +2172,14 @@ pub fn inject_backend_hooks_into_file(
     slopctl: &str,
     backend: Backend,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    inject_hook_events_into_file(settings_path, slopctl, backend.hook_events())
+    inject_hook_events_into_file(settings_path, |settings| {
+        inject_backend_hooks(settings, slopctl, backend)
+    })
 }
 
 fn inject_hook_events_into_file(
     settings_path: &PathBuf,
-    slopctl: &str,
-    hook_events: &[&str],
+    inject: impl FnOnce(&mut serde_json::Value),
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(parent) = settings_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -2093,7 +2201,7 @@ fn inject_hook_events_into_file(
         Err(e) => return Err(e.into()),
     };
 
-    inject_hook_events(&mut settings, slopctl, hook_events);
+    inject(&mut settings);
 
     let mut file = atomic_write_file::AtomicWriteFile::options().open(settings_path)?;
     use std::io::Write;
@@ -2325,7 +2433,7 @@ impl SlopdTmuxConfig {
 ///
 /// Resolution against `executable` is bidirectional ("each implies the other"):
 /// see [`Backend::resolve`]. Inference recognizes only the canonical binary
-/// names (`claude`, `opencode`, `codex`, `grok`); a custom path/wrapper needs an explicit
+/// names (`claude`, `opencode`, `codex`, `grok`, `agy`); a custom path/wrapper needs an explicit
 /// `backend` and is treated as an executable override.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -2345,6 +2453,9 @@ pub enum Backend {
     /// slopd attaches as an ACP subscriber; hooks and updates.jsonl remain the
     /// durable lifecycle and recovery authority.
     Grok,
+    /// Google's Antigravity CLI (`agy`). Runs as a TUI in the pane; slopd
+    /// reads turn state from agy's named hooks in `~/.gemini/config/hooks.json`.
+    Agy,
 }
 
 impl Backend {
@@ -2355,6 +2466,7 @@ impl Backend {
             Backend::Opencode => "opencode",
             Backend::Codex => "codex",
             Backend::Grok => "grok",
+            Backend::Agy => "agy",
         }
     }
 
@@ -2373,6 +2485,7 @@ impl Backend {
             "opencode" => Some(Backend::Opencode),
             "codex" => Some(Backend::Codex),
             "grok" => Some(Backend::Grok),
+            "agy" => Some(Backend::Agy),
             _ => None,
         }
     }
@@ -2384,12 +2497,18 @@ impl Backend {
             Backend::Opencode => "OPENCODE_CONFIG_DIR",
             Backend::Codex => "CODEX_HOME",
             Backend::Grok => "GROK_HOME",
+            // agy can only be relocated through HOME. slopd does not launch
+            // agy with a config dir yet (one agy account only).
+            Backend::Agy => "HOME",
         }
     }
 
     /// Whether slopd injects `slopctl hook` entries for this backend.
     pub fn uses_injected_hooks(self) -> bool {
-        matches!(self, Backend::Claude | Backend::Codex | Backend::Grok)
+        matches!(
+            self,
+            Backend::Claude | Backend::Codex | Backend::Grok | Backend::Agy
+        )
     }
 
     /// Hook event names accepted by this backend's configuration file.
@@ -2398,6 +2517,7 @@ impl Backend {
             Backend::Claude => HOOK_EVENTS,
             Backend::Codex => CODEX_HOOK_EVENTS,
             Backend::Grok => GROK_HOOK_EVENTS,
+            Backend::Agy => AGY_HOOK_EVENTS,
             Backend::Opencode => &[],
         }
     }
@@ -2842,6 +2962,8 @@ impl SlopdConfig {
                 .unwrap_or_else(|| home_dir().join(".grok"))
                 .join("hooks")
                 .join("slopd.json"),
+            // agy reads hooks from one fixed file under HOME.
+            Backend::Agy => home_dir().join(".gemini").join("config").join("hooks.json"),
             Backend::Opencode => unreachable!("opencode does not use injected hooks"),
         }
     }

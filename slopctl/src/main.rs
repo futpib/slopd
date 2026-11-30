@@ -32,8 +32,12 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Forward an agent lifecycle hook event to slopd (called by Claude/Codex hooks).
+    /// Forward an agent lifecycle hook event to slopd (called by agent hooks).
     Hook {
+        /// The agent whose hook this is. agy needs a JSON object on stdout, so
+        /// `--backend agy` prints `{}`.
+        #[arg(long, value_parser = ["claude", "opencode", "codex", "grok", "agy"])]
+        backend: Option<String>,
         /// Hook event name (e.g. UserPromptSubmit).
         event: String,
     },
@@ -148,35 +152,19 @@ async fn main() {
 
     // Hook must never exit 2 — that would block the Claude action.
     // Exit 1 on errors (so failures are visible), but never 2.
-    if let Command::Hook { event } = cli.command {
-        let mut stdin = String::new();
-        if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut stdin) {
-            eprintln!("slopctl hook: failed to read stdin: {}", e);
-            std::process::exit(1);
+    if let Command::Hook { event, backend } = cli.command {
+        // agy reads a JSON object from every hook. Its hooks.json is shared with
+        // the Antigravity IDE and agy sessions outside slopd, so a hook that
+        // cannot reach slopd still answers `{}` and exits 0 rather than failing
+        // their turns.
+        if backend.as_deref() == Some("agy") {
+            println!("{{}}");
+            if let Err(e) = forward_hook(&socket_path, event).await {
+                eprintln!("slopctl hook: {}", e);
+            }
+            std::process::exit(0);
         }
-        let payload: serde_json::Value = match serde_json::from_str(&stdin) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("slopctl hook: failed to parse payload: {}", e);
-                std::process::exit(1);
-            }
-        };
-        let pane_id = std::env::var("TMUX_PANE").ok();
-        let tmux = std::env::var("TMUX").ok();
-        let stream = match UnixStream::connect(&socket_path).await {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!(
-                    "slopctl hook: failed to connect to {}: {}",
-                    socket_path.display(),
-                    e
-                );
-                std::process::exit(1);
-            }
-        };
-        let (reader, writer) = stream.into_split();
-        let mut client = libslopctl::Client::new(reader, writer);
-        match client.hook(event, payload, pane_id, tmux).await {
+        match forward_hook(&socket_path, event).await {
             Ok(()) => std::process::exit(0),
             Err(e) => {
                 eprintln!("slopctl hook: {}", e);
@@ -260,4 +248,27 @@ async fn main() {
             .await
             .unwrap_or_else(|e| libslopctl::die_err(e));
     }
+}
+
+/// Read a hook payload from stdin and forward it to slopd.
+async fn forward_hook(socket_path: &std::path::Path, event: String) -> Result<(), String> {
+    let mut stdin = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut stdin)
+        .map_err(|e| format!("failed to read stdin: {}", e))?;
+    let payload: serde_json::Value =
+        serde_json::from_str(&stdin).map_err(|e| format!("failed to parse payload: {}", e))?;
+    let stream = UnixStream::connect(socket_path)
+        .await
+        .map_err(|e| format!("failed to connect to {}: {}", socket_path.display(), e))?;
+    let (reader, writer) = stream.into_split();
+    let mut client = libslopctl::Client::new(reader, writer);
+    client
+        .hook(
+            event,
+            payload,
+            std::env::var("TMUX_PANE").ok(),
+            std::env::var("TMUX").ok(),
+        )
+        .await
+        .map_err(|e| e.to_string())
 }

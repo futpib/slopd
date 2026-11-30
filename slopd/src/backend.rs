@@ -38,6 +38,9 @@ pub(super) struct CodexState;
 #[derive(Clone, Default)]
 pub(super) struct ClaudeState;
 
+#[derive(Clone, Default)]
+pub(super) struct AgyState;
+
 #[derive(Clone)]
 pub(super) struct GrokState {
     pub(super) client: Arc<std::sync::Mutex<Option<grok::GrokClient>>>,
@@ -93,6 +96,7 @@ pub(super) enum PaneRuntime {
     Opencode(OpencodeState),
     Codex(CodexState),
     Grok(GrokState),
+    Agy(AgyState),
 }
 
 impl Default for PaneRuntime {
@@ -226,6 +230,32 @@ impl BackendRuntime for CodexState {
     }
 }
 
+impl BackendRuntime for AgyState {
+    fn backend(&self) -> libslop::Backend {
+        libslop::Backend::Agy
+    }
+
+    fn cancel(&self) {}
+
+    // Prompts are pasted into agy's composer and submitted with Enter, as for
+    // Codex; the first PreInvocation hook confirms the submission.
+    fn send_transport(&self) -> SendTransport {
+        SendTransport::Tui {
+            settle_before_enter: true,
+        }
+    }
+
+    // None: the daemon interrupts with Escape, agy's in-turn cancel key.
+    async fn interrupt(&self) -> Option<Result<(), String>> {
+        None
+    }
+
+    // agy's transcript is not read yet, so pages are empty.
+    async fn transcript(&self, _pane_id: &str) -> Option<Result<Vec<libslop::Record>, String>> {
+        None
+    }
+}
+
 impl BackendRuntime for GrokState {
     fn backend(&self) -> libslop::Backend {
         libslop::Backend::Grok
@@ -268,6 +298,7 @@ impl BackendRuntime for PaneRuntime {
             Self::Opencode(runtime) => runtime.backend(),
             Self::Codex(runtime) => runtime.backend(),
             Self::Grok(runtime) => runtime.backend(),
+            Self::Agy(runtime) => runtime.backend(),
         }
     }
 
@@ -278,6 +309,7 @@ impl BackendRuntime for PaneRuntime {
             Self::Opencode(runtime) => runtime.cancel(),
             Self::Codex(runtime) => runtime.cancel(),
             Self::Grok(runtime) => runtime.cancel(),
+            Self::Agy(runtime) => runtime.cancel(),
         }
     }
 
@@ -288,6 +320,7 @@ impl BackendRuntime for PaneRuntime {
             Self::Opencode(runtime) => runtime.send_transport(),
             Self::Codex(runtime) => runtime.send_transport(),
             Self::Grok(runtime) => runtime.send_transport(),
+            Self::Agy(runtime) => runtime.send_transport(),
         }
     }
 
@@ -298,6 +331,7 @@ impl BackendRuntime for PaneRuntime {
             Self::Opencode(runtime) => runtime.interrupt().await,
             Self::Codex(runtime) => runtime.interrupt().await,
             Self::Grok(runtime) => runtime.interrupt().await,
+            Self::Agy(runtime) => runtime.interrupt().await,
         }
     }
 
@@ -308,6 +342,7 @@ impl BackendRuntime for PaneRuntime {
             Self::Opencode(runtime) => runtime.transcript(pane_id).await,
             Self::Codex(runtime) => runtime.transcript(pane_id).await,
             Self::Grok(runtime) => runtime.transcript(pane_id).await,
+            Self::Agy(runtime) => runtime.transcript(pane_id).await,
         }
     }
 }
@@ -335,6 +370,10 @@ fn codex_unattended_update_args() -> Vec<String> {
     ]
 }
 
+pub(super) struct PreparedAgyRun {
+    pub(super) resume_session: Option<String>,
+}
+
 pub(super) struct PreparedGrokRun {
     pub(super) session_id: String,
     pub(super) leader_socket: std::path::PathBuf,
@@ -348,6 +387,7 @@ pub(super) enum PreparedBackendRun {
     },
     Codex(PreparedCodexRun),
     Grok(PreparedGrokRun),
+    Agy(PreparedAgyRun),
 }
 
 impl PreparedBackendRun {
@@ -357,7 +397,7 @@ impl PreparedBackendRun {
         cwd: &std::path::Path,
     ) -> Vec<String> {
         match self {
-            Self::Claude => extra_args,
+            Self::Claude | Self::Agy(_) => extra_args,
             Self::Opencode { resume_session, .. } => {
                 let mut trailing = strip_resume_flags(extra_args);
                 if let Some(session_id) = resume_session {
@@ -466,11 +506,13 @@ struct ClaudeBackend;
 struct OpencodeBackend;
 struct CodexBackend;
 struct GrokBackend;
+struct AgyBackend;
 
 static CLAUDE_BACKEND: ClaudeBackend = ClaudeBackend;
 static OPENCODE_BACKEND: OpencodeBackend = OpencodeBackend;
 static CODEX_BACKEND: CodexBackend = CodexBackend;
 static GROK_BACKEND: GrokBackend = GrokBackend;
+static AGY_BACKEND: AgyBackend = AgyBackend;
 
 pub(super) fn backend_lifecycle(backend: libslop::Backend) -> &'static dyn BackendLifecycle {
     match backend {
@@ -478,6 +520,7 @@ pub(super) fn backend_lifecycle(backend: libslop::Backend) -> &'static dyn Backe
         libslop::Backend::Opencode => &OPENCODE_BACKEND,
         libslop::Backend::Codex => &CODEX_BACKEND,
         libslop::Backend::Grok => &GROK_BACKEND,
+        libslop::Backend::Agy => &AGY_BACKEND,
     }
 }
 
@@ -1134,6 +1177,101 @@ impl BackendLifecycle for GrokBackend {
             context.event_tx.clone(),
             true,
         ));
+        Ok(id)
+    }
+}
+
+/// agy keeps one login under HOME, so slopd runs it without a config dir. A
+/// dir that came with an account of another backend does not apply to agy and
+/// is dropped; an agy account's own dir would be a second agy login, which is
+/// not supported yet.
+pub(super) fn agy_account(
+    mut resolved: libslop::ResolvedAccount,
+    account_backend: libslop::Backend,
+) -> Result<libslop::ResolvedAccount, String> {
+    if account_backend == libslop::Backend::Agy && resolved.config_dir.is_some() {
+        return Err(format!(
+            "account {:?}: config_dir is not supported for the agy backend yet (one agy login only)",
+            resolved.name
+        ));
+    }
+    resolved.config_dir = None;
+    Ok(resolved)
+}
+
+#[async_trait::async_trait]
+impl BackendLifecycle for AgyBackend {
+    async fn prepare_run(
+        &self,
+        context: PrepareRunContext<'_>,
+    ) -> Result<PreparedBackendRun, String> {
+        Ok(PreparedBackendRun::Agy(PreparedAgyRun {
+            resume_session: agy::resume_target(context.extra_args),
+        }))
+    }
+
+    async fn fork(&self, _context: ForkContext<'_>) -> Result<(Vec<String>, String), String> {
+        Err("fork is not supported for the agy backend yet".to_string())
+    }
+
+    async fn recover(&self, context: RecoverContext<'_>) -> Result<(), String> {
+        context
+            .panes
+            .get_or_insert(context.pane_id)
+            .set_runtime(PaneRuntime::Agy(AgyState));
+        Ok(())
+    }
+
+    async fn restore(&self, context: RestoreContext<'_>) -> Result<String, String> {
+        if context.resolved.config_dir.is_some() {
+            return Err(format!(
+                "cannot restore agy pane {}: config_dir is not supported for the agy backend yet",
+                context.old_pane_id
+            ));
+        }
+        let hook_path = context.config.resolved_hook_path(context.resolved);
+        if let Err(error) = libslop::inject_backend_hooks_into_file(
+            &hook_path,
+            &context.config.hook_slopctl(),
+            libslop::Backend::Agy,
+        ) {
+            warn!(
+                "failed to inject agy hooks into {}: {}",
+                hook_path.display(),
+                error
+            );
+        }
+        let id = spawn_pane(
+            context.config,
+            context.session_lock,
+            &SpawnSpec {
+                disable_mcp: !context.resolved.mcp,
+                working_dir: context.working_dir.clone(),
+                config_dir: None,
+                backend: libslop::Backend::Agy,
+                executable: context.resolved.executable.clone(),
+                extra_env: context.extra_env.to_vec(),
+                trailing_args: vec!["-r".to_string(), context.session_id.to_string()],
+            },
+        )
+        .await
+        .map_err(|error| {
+            format!(
+                "failed to restore agy pane {} (conversation {}): {}",
+                context.old_pane_id, context.session_id, error
+            )
+        })?;
+        let _ = tmux_set_pane_option(
+            context.config,
+            &id,
+            libslop::TmuxOption::SlopdBackend.as_str(),
+            "agy",
+        )
+        .await;
+        context
+            .panes
+            .get_or_insert(&id)
+            .set_runtime(PaneRuntime::Agy(AgyState));
         Ok(id)
     }
 }
