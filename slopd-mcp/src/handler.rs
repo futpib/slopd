@@ -4334,15 +4334,21 @@ fn agent_selector_key(arguments: Option<&Map<String, Value>>, pane_id: Option<&s
     .to_string()
 }
 
-/// The account a new pane of `backend` runs under when no account is named.
-/// The default account keeps the pane when it already runs that backend;
-/// otherwise the account named after the backend, else the first account
-/// configured for it. Without one the daemon flips the default account, which
-/// keeps that account's executable when it is a wrapper.
+/// The account a new pane of `backend` runs under when no account is named:
+/// the backend's `[default_accounts]` entry; else the default account when it
+/// already runs that backend; else the account named after the backend, else
+/// the first account configured for it. Without one the daemon flips the
+/// default account, which keeps that account's executable when it is a wrapper.
 fn account_for_backend(
     accounts: &[libslop::AccountInfo],
     backend: libslop::Backend,
 ) -> Option<String> {
+    if let Some(info) = accounts
+        .iter()
+        .find(|info| info.backend_default && info.backend == backend)
+    {
+        return Some(info.name.clone());
+    }
     let default = accounts
         .iter()
         .find(|info| info.is_default)
@@ -5018,6 +5024,7 @@ mod tests {
             backend,
             config_dir: None,
             is_default,
+            backend_default: false,
         };
         let accounts = [
             account("claude", Claude, true),
@@ -5034,6 +5041,20 @@ mod tests {
         assert_eq!(account_for_backend(&accounts, Grok), None);
         let accounts = [account("main", Claude, true), account("work", Agy, false)];
         assert_eq!(account_for_backend(&accounts, Agy).as_deref(), Some("work"));
+
+        // [default_accounts] wins over the default account and the name.
+        let mut roman = account("claude-roman", Claude, false);
+        roman.backend_default = true;
+        let accounts = [
+            account("agy", Agy, true),
+            account("claude", Claude, false),
+            roman,
+        ];
+        assert_eq!(
+            account_for_backend(&accounts, Claude).as_deref(),
+            Some("claude-roman")
+        );
+        assert_eq!(account_for_backend(&accounts, Agy), None);
     }
 
     #[test]
