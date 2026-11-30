@@ -1626,23 +1626,20 @@ async fn natural_surface_lists_and_recovers_closed_agents() {
     };
     // The closed agent once it reaches the graveyard, polled because the
     // daemon records a death after the kill returns.
-    let closed_entry = |id: u64, pane_id: String| {
-        let call = call.clone();
-        async move {
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            loop {
-                let listed = tool_payload(&call(id, "list_closed_agents", json!({})).await);
-                if let Some(entry) = listed["agents"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|entry| entry["pane_id"] == pane_id)
-                {
-                    break (listed.clone(), entry.clone());
-                }
-                assert!(std::time::Instant::now() < deadline, "{listed}");
-                tokio::time::sleep(Duration::from_millis(100)).await;
+    let closed_entry = |id: u64, pane_id: String| async move {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let listed = tool_payload(&call(id, "list_closed_agents", json!({})).await);
+            if let Some(entry) = listed["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["pane_id"] == pane_id)
+            {
+                break (listed.clone(), entry.clone());
             }
+            assert!(std::time::Instant::now() < deadline, "{listed}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     };
 
