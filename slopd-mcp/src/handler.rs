@@ -1600,7 +1600,7 @@ impl SlopdMcp {
         arguments: Option<&Map<String, Value>>,
         entry: Option<&MailboxEntry>,
     ) -> Result<String, McpError> {
-        let account = optional_string(arguments, "account");
+        let mut account = optional_string(arguments, "account");
         let backend = match optional_string(arguments, "backend") {
             Some(name) => Some(parse_backend(&name).map_err(invalid_argument)?),
             None => None,
@@ -1608,6 +1608,12 @@ impl SlopdMcp {
         let extra_tag = optional_string(arguments, "tag");
         let extra_args = self.launch_args(arguments).await?;
         let mut client = connect(&self.socket).await?;
+        if account.is_none()
+            && let Some(backend) = backend
+        {
+            let result = client.accounts().await;
+            account = account_for_backend(&self.slopd_result(result).await?, backend);
+        }
         let result = client.subscribe(ready_event_filters()).await;
         let mut subscription = self.slopd_result(result).await?;
         let result = client
@@ -4328,6 +4334,30 @@ fn agent_selector_key(arguments: Option<&Map<String, Value>>, pane_id: Option<&s
     .to_string()
 }
 
+/// The account a new pane of `backend` runs under when no account is named.
+/// The default account keeps the pane when it already runs that backend;
+/// otherwise the account named after the backend, else the first account
+/// configured for it. Without one the daemon flips the default account, which
+/// keeps that account's executable when it is a wrapper.
+fn account_for_backend(
+    accounts: &[libslop::AccountInfo],
+    backend: libslop::Backend,
+) -> Option<String> {
+    let default = accounts
+        .iter()
+        .find(|info| info.is_default)
+        .or_else(|| accounts.iter().find(|info| info.name == "default"));
+    if default.is_some_and(|info| info.backend == backend) {
+        return None;
+    }
+    let mut matching = accounts.iter().filter(|info| info.backend == backend);
+    let first = matching.clone().next();
+    matching
+        .find(|info| info.name == backend.canonical_executable())
+        .or(first)
+        .map(|info| info.name.clone())
+}
+
 pub fn parse_backend(name: &str) -> Result<libslop::Backend, String> {
     match name {
         "claude" => Ok(libslop::Backend::Claude),
@@ -4606,12 +4636,13 @@ fn actionable_error(
 #[cfg(test)]
 mod tests {
     use super::{
-        OverviewBrief, OverviewSeen, SlopdMcp, TranscriptPages, TranscriptTail, brief,
-        closed_agent, closed_agent_matches, effort_args, elapsed_phrase, expand_wait_transcripts,
-        failure_retry_scheduled, latest_user_request, overview_brief, overview_pane, parse_backend,
-        preferred_mcp_pane_id, recovered_agent, reply_failure_message, reply_record,
-        reply_snapshot, request_reply_snapshot, same_prompt, select_closed_agent, simple_record,
-        substantial_request, summary_sentence, task_label, transcript_text, valid_pane_id,
+        OverviewBrief, OverviewSeen, SlopdMcp, TranscriptPages, TranscriptTail,
+        account_for_backend, brief, closed_agent, closed_agent_matches, effort_args,
+        elapsed_phrase, expand_wait_transcripts, failure_retry_scheduled, latest_user_request,
+        overview_brief, overview_pane, parse_backend, preferred_mcp_pane_id, recovered_agent,
+        reply_failure_message, reply_record, reply_snapshot, request_reply_snapshot, same_prompt,
+        select_closed_agent, simple_record, substantial_request, summary_sentence, task_label,
+        transcript_text, valid_pane_id,
     };
     use serde_json::{Value, json};
     use std::collections::BTreeSet;
@@ -4976,6 +5007,33 @@ mod tests {
                 assert_eq!(full.failure, trimmed.failure, "{prompt}");
             }
         }
+    }
+
+    #[test]
+    fn a_backend_without_an_account_runs_under_that_backends_account() {
+        use libslop::Backend::{Agy, Claude, Codex, Grok};
+        let account = |name: &str, backend, is_default| libslop::AccountInfo {
+            mcp: true,
+            name: name.into(),
+            backend,
+            config_dir: None,
+            is_default,
+        };
+        let accounts = [
+            account("claude", Claude, true),
+            account("codex-futpib", Codex, false),
+            account("codex", Codex, false),
+            account("agy", Agy, false),
+        ];
+        assert_eq!(account_for_backend(&accounts, Claude), None);
+        assert_eq!(account_for_backend(&accounts, Agy).as_deref(), Some("agy"));
+        assert_eq!(
+            account_for_backend(&accounts, Codex).as_deref(),
+            Some("codex")
+        );
+        assert_eq!(account_for_backend(&accounts, Grok), None);
+        let accounts = [account("main", Claude, true), account("work", Agy, false)];
+        assert_eq!(account_for_backend(&accounts, Agy).as_deref(), Some("work"));
     }
 
     #[test]
