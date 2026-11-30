@@ -114,7 +114,4 @@ jobs:
           profile: pixel_6
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
-          script: |
-            cd android-app
-            flutter test integration_test/identity_selection_test.dart -d emulator-5554 &&
-              flutter test integration_test/chat_updates_test.dart -d emulator-5554
+          script: cd android-app && flutter test integration_test/identity_selection_test.dart -d emulator-5554 && flutter test integration_test/chat_updates_test.dart -d emulator-5554
