@@ -4607,7 +4607,7 @@ fn actionable_error(
 mod tests {
     use super::{
         OverviewBrief, OverviewSeen, SlopdMcp, TranscriptPages, TranscriptTail, brief,
-        closed_agent, closed_agent_matches, elapsed_phrase, expand_wait_transcripts,
+        closed_agent, closed_agent_matches, effort_args, elapsed_phrase, expand_wait_transcripts,
         failure_retry_scheduled, latest_user_request, overview_brief, overview_pane, parse_backend,
         preferred_mcp_pane_id, recovered_agent, reply_failure_message, reply_record,
         reply_snapshot, request_reply_snapshot, same_prompt, select_closed_agent, simple_record,
@@ -4982,6 +4982,11 @@ mod tests {
     fn parse_backend_accepts_canonical_names() {
         assert_eq!(parse_backend("grok").unwrap(), libslop::Backend::Grok);
         assert_eq!(parse_backend("agy").unwrap(), libslop::Backend::Agy);
+        assert_eq!(
+            effort_args(libslop::Backend::Agy, "xhigh").unwrap(),
+            ["--effort", "xhigh"]
+        );
+        assert!(effort_args(libslop::Backend::Agy, "minimal").is_err());
         assert!(parse_backend("claude-code").is_err());
     }
 

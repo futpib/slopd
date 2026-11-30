@@ -1,0 +1,299 @@
+//! Deterministic Antigravity CLI (`agy`) double used by integration tests.
+//!
+//! It reads the named hooks in `$HOME/.gemini/config/hooks.json`, sends
+//! camelCase payloads, and runs as a TUI that takes bracketed pastes plus
+//! Enter. It records each launch in `$HOME/mock-agy-launches.jsonl`, and any
+//! hook whose stdout is not a JSON object in `$HOME/mock-agy-hook-errors`.
+//! It refuses to run with HOME set to the user's real home directory.
+
+use serde_json::{Value, json};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+mod mock_support;
+
+use mock_support::{
+    AGY_HELP as MOCK_HELP, MockCommand, parse as parse_mock_command, reject_unknown_mock_option,
+};
+
+struct Agy {
+    home: PathBuf,
+    hooks: Value,
+    conversation: String,
+    cwd: PathBuf,
+}
+
+impl Agy {
+    /// Run every enabled named hook's handlers for `event`, as agy does.
+    fn fire(&self, event: &str, extra: Value) {
+        let mut payload = json!({
+            "conversationId": self.conversation,
+            "workspacePaths": [self.cwd],
+            "transcriptPath": self.cwd.join(".gemini/antigravity-cli/transcript.jsonl"),
+            "modelName": "mock-agy",
+            "hookEventName": event,
+            "cwd": self.cwd,
+        });
+        if let (Some(payload), Some(extra)) = (payload.as_object_mut(), extra.as_object()) {
+            payload.extend(extra.clone());
+        }
+        let Some(named_hooks) = self.hooks.as_object() else {
+            return;
+        };
+        for (name, spec) in named_hooks {
+            if spec.get("enabled") == Some(&Value::Bool(false)) {
+                continue;
+            }
+            let Some(entries) = spec.get(event).and_then(Value::as_array) else {
+                continue;
+            };
+            for entry in entries {
+                // Tool events wrap handlers in a matcher group; the rest are flat.
+                let handlers = match entry.get("hooks").and_then(Value::as_array) {
+                    Some(handlers) => handlers.clone(),
+                    None => vec![entry.clone()],
+                };
+                for handler in handlers {
+                    if let Some(command) = handler.get("command").and_then(Value::as_str) {
+                        self.run_handler(name, event, command, &payload);
+                    }
+                }
+            }
+        }
+    }
+
+    fn run_handler(&self, name: &str, event: &str, command: &str, payload: &Value) {
+        let Ok(mut child) = Command::new("sh")
+            .args(["-c", command])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            self.hook_error(name, event, "failed to start");
+            return;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(payload.to_string().as_bytes());
+        }
+        let Ok(output) = child.wait_with_output() else {
+            self.hook_error(name, event, "failed to wait");
+            return;
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if !serde_json::from_str::<Value>(&stdout).is_ok_and(|value| value.is_object()) {
+            self.hook_error(
+                name,
+                event,
+                &format!("stdout is not a JSON object: {stdout:?}"),
+            );
+        }
+    }
+
+    fn hook_error(&self, name: &str, event: &str, message: &str) {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.home.join("mock-agy-hook-errors"))
+            .expect("open mock agy hook error log");
+        let _ = writeln!(file, "{name} {event}: {message}");
+    }
+
+    fn stop(&self, reason: &str, error: &str) {
+        self.fire(
+            "Stop",
+            json!({
+                "executionNum": 0, "terminationReason": reason, "error": error,
+                "fullyIdle": true, "continuationActive": false,
+            }),
+        );
+    }
+}
+
+fn real_home() -> Option<PathBuf> {
+    // SAFETY: getpwuid returns a pointer into static storage or null.
+    unsafe {
+        let entry = libc::getpwuid(libc::getuid());
+        if entry.is_null() || (*entry).pw_dir.is_null() {
+            return None;
+        }
+        let dir = std::ffi::CStr::from_ptr((*entry).pw_dir);
+        Some(PathBuf::from(dir.to_string_lossy().into_owned()))
+    }
+}
+
+fn launch_args() -> (Vec<String>, Option<String>) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut resume = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "-r" | "--resume" | "--conversation" => {
+                resume = args.get(index + 1).cloned();
+                index += 1;
+            }
+            "--model" | "--effort" => index += 1,
+            option if option.starts_with("--mock-") => {
+                reject_unknown_mock_option("mock_agy", option)
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    (args, resume)
+}
+
+/// Wait up to `millis` for another byte on stdin, so a lone Escape can be told
+/// apart from the start of a bracketed-paste marker.
+fn byte_within(millis: i32) -> Option<u8> {
+    let mut poll = libc::pollfd {
+        fd: 0,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd for stdin.
+    if unsafe { libc::poll(&mut poll, 1, millis) } <= 0 {
+        return None;
+    }
+    let mut byte = [0_u8; 1];
+    match std::io::stdin().read(&mut byte) {
+        Ok(1) => Some(byte[0]),
+        _ => None,
+    }
+}
+
+fn main() {
+    let home = PathBuf::from(std::env::var_os("HOME").expect("HOME must be set"));
+    if real_home().is_some_and(|real| real == home) {
+        eprintln!("mock_agy: refusing to run with the real home directory as HOME");
+        std::process::exit(2);
+    }
+    let (args, resume) = launch_args();
+    let cwd = std::env::current_dir().unwrap();
+    let conversation = resume.unwrap_or_else(|| format!("mock-agy-{}", uuid::Uuid::new_v4()));
+    let hooks_path = home.join(".gemini/config/hooks.json");
+    let hooks = std::fs::read_to_string(&hooks_path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_else(|| json!({}));
+    let mut launches = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(home.join("mock-agy-launches.jsonl"))
+        .expect("open mock agy launch log");
+    writeln!(
+        launches,
+        "{}",
+        json!({"conversationId": conversation, "args": args, "cwd": cwd})
+    )
+    .unwrap();
+    let agy = Agy {
+        home,
+        hooks,
+        conversation,
+        cwd,
+    };
+
+    let original = unsafe {
+        let mut termios: libc::termios = std::mem::zeroed();
+        libc::tcgetattr(0, &mut termios);
+        let original = termios;
+        libc::cfmakeraw(&mut termios);
+        libc::tcsetattr(0, libc::TCSANOW, &termios);
+        original
+    };
+    let mut stdout = std::io::stdout();
+    stdout.write_all(b"\x1b[?2004h").unwrap();
+    println!("mock agy conversation: {}\r", agy.conversation);
+    stdout.flush().unwrap();
+    // Ready only once the composer takes bracketed pastes.
+    agy.fire("SessionStart", json!({}));
+
+    let mut line = Vec::new();
+    let mut active = false;
+    let mut pasting = false;
+    let mut byte = [0_u8; 1];
+    loop {
+        match std::io::stdin().read(&mut byte) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        match byte[0] {
+            0x03 | 0x04 => break,
+            0x15 => line.clear(),
+            0x1b => {
+                // `ESC [ 200 ~` starts a paste and `ESC [ 201 ~` ends it; a
+                // lone Escape cancels the running turn.
+                let mut marker = Vec::new();
+                while marker.len() < 5 {
+                    match byte_within(50) {
+                        Some(next) => marker.push(next),
+                        None => break,
+                    }
+                }
+                match marker.as_slice() {
+                    b"[200~" => pasting = true,
+                    b"[201~" => pasting = false,
+                    _ if active => {
+                        active = false;
+                        agy.stop("USER_CANCELED", "");
+                    }
+                    _ => {}
+                }
+            }
+            b'\r' | b'\n' if pasting => line.push(b'\n'),
+            b'\r' | b'\n' => {
+                let prompt = String::from_utf8_lossy(&line).trim().to_string();
+                line.clear();
+                if prompt.is_empty() {
+                    continue;
+                }
+                let command = match parse_mock_command(&prompt) {
+                    Ok(command) => command,
+                    Err(error) => {
+                        eprintln!("mock_agy: {error}");
+                        break;
+                    }
+                };
+                agy.fire(
+                    "PreInvocation",
+                    json!({"invocationNum": 0, "initialNumSteps": 0, "lastUserInput": prompt}),
+                );
+                match command {
+                    Some(MockCommand::Active) => active = true,
+                    Some(MockCommand::Tool) => {
+                        active = true;
+                        agy.fire(
+                            "PreToolUse",
+                            json!({"toolCall": {"id": "tool-1", "name": "run_command", "args": {}}, "stepIdx": 1}),
+                        );
+                    }
+                    Some(MockCommand::FailOnce) => {
+                        agy.fire("PostInvocation", json!({"invocationNum": 0}));
+                        agy.stop("ERROR", "mock agy failure");
+                    }
+                    Some(MockCommand::Help) | None => {
+                        let reply = if command.is_some() {
+                            MOCK_HELP.replace('\n', "\r\n")
+                        } else {
+                            format!("mock response: {prompt}")
+                        };
+                        print!("{reply}\r\n");
+                        let _ = std::io::stdout().flush();
+                        agy.fire("PostInvocation", json!({"invocationNum": 0}));
+                        agy.stop("NO_TOOL_CALL", "");
+                    }
+                    Some(other) => {
+                        eprintln!("mock_agy: unsupported command {other:?}");
+                        break;
+                    }
+                }
+            }
+            value => line.push(value),
+        }
+    }
+    unsafe {
+        libc::tcsetattr(0, libc::TCSANOW, &original);
+    }
+}

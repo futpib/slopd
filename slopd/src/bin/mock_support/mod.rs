@@ -31,6 +31,13 @@ pub const CODEX_HELP: &str = "\
 ::mock policy <show|restrict>";
 
 #[allow(dead_code)] // This shared module is compiled separately into each mock binary.
+pub const AGY_HELP: &str = "\
+::mock help
+::mock active
+::mock tool
+::mock fail once";
+
+#[allow(dead_code)] // This shared module is compiled separately into each mock binary.
 pub const OPENCODE_HELP: &str = "\
 ::mock help
 ::mock switch-session

@@ -19387,3 +19387,273 @@ fn opencode_subagent_emits_subagent_hooks() {
     assert!(saw_stop, "expected a synthesized SubagentStop hook");
     kill_slopd(slopd);
 }
+
+#[test]
+fn agy_mock_run_send_interrupt_resume_restore_and_unsupported_paths() {
+    build_bin("slopd");
+    build_bin("slopctl");
+    build_bin("mock_agy");
+    let mock_agy = cargo_bin("mock_agy");
+    let slopctl = cargo_bin("slopctl");
+    let workdir = tempfile::tempdir().unwrap();
+    let foreign_dir = tempfile::tempdir().unwrap();
+    // The hooks must run this build's slopctl, whatever is on PATH.
+    let env =
+        TestEnv::new_full(None, Some(slopctl.to_str().unwrap()), None).expect("tmux required");
+    // agy reads ~/.gemini under HOME. slopd's HOME is the test config dir;
+    // every pane on the test tmux server gets the same HOME, so mock_agy
+    // never sees the real one.
+    let home = env.config_dir.path().to_path_buf();
+    assert!(
+        env.tmux
+            .tmux()
+            .args(["set-environment", "-g", "HOME", home.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    env.append_config(&format!(
+        "\n[accounts.agy]\nbackend = \"agy\"\nexecutable = {mock:?}\n\
+         \n[accounts.agy-nomcp]\nbackend = \"agy\"\nmcp = false\nexecutable = {mock:?}\n\
+         \n[accounts.agy-second]\nbackend = \"agy\"\nconfig_dir = {foreign:?}\nexecutable = {mock:?}\n\
+         \n[accounts.claude-dir]\nbackend = \"claude\"\nconfig_dir = {foreign:?}\nexecutable = {mock:?}\n",
+        mock = mock_agy.to_str().unwrap(),
+        foreign = foreign_dir.path().to_str().unwrap(),
+    ));
+    let launches = || -> Vec<serde_json::Value> {
+        std::fs::read_to_string(home.join("mock-agy-launches.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let wait_state = |pane: &str, want: libslop::PaneDetailedState, what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (_, detailed) = env.pane_state(pane);
+            if detailed == want {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{what}: pane {pane} is {detailed:?}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+
+    let slopd = env.spawn_slopd();
+    let run = env.slopctl_raw(&[
+        "run",
+        "--account",
+        "agy",
+        "-c",
+        workdir.path().to_str().unwrap(),
+        "--ready-timeout",
+        "20",
+        "--",
+        "--model",
+        "mock-model",
+        "--effort",
+        "high",
+    ]);
+    assert!(
+        run.status.success(),
+        "agy run failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let source = String::from_utf8_lossy(&run.stdout).trim().to_string();
+
+    // One named hook, in agy's shape, in agy's file.
+    let hooks: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(home.join(".gemini/config/hooks.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(hooks.as_object().unwrap().len(), 1, "{hooks}");
+    for event in ["SessionStart", "PreInvocation", "PostInvocation", "Stop"] {
+        assert!(
+            hooks["slopd"][event][0]["command"]
+                .as_str()
+                .is_some_and(|command| command.ends_with(&format!("hook --backend agy {event}"))),
+            "{event}: {hooks}"
+        );
+    }
+    assert!(hooks["slopd"]["PreToolUse"][0]["hooks"][0]["command"].is_string());
+
+    // Launched in the working directory with --model and --effort, and bound
+    // to agy's conversationId.
+    let launch = launches().pop().unwrap();
+    assert_eq!(
+        std::fs::canonicalize(launch["cwd"].as_str().unwrap()).unwrap(),
+        std::fs::canonicalize(workdir.path()).unwrap()
+    );
+    let args: Vec<&str> = launch["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|arg| arg.as_str().unwrap())
+        .collect();
+    assert_eq!(args, ["--model", "mock-model", "--effort", "high"]);
+    let conversation = launch["conversationId"].as_str().unwrap().to_string();
+    let ps: Vec<libslop::PaneInfo> =
+        serde_json::from_slice(&env.slopctl(&["ps", "--json"]).stdout).unwrap();
+    let info = ps.iter().find(|pane| pane.pane_id == source).unwrap();
+    assert_eq!(info.backend, libslop::Backend::Agy);
+    assert_eq!(info.session_id.as_deref(), Some(conversation.as_str()));
+
+    // Paste plus Enter, confirmed by PreInvocation; Stop makes it ready.
+    let send = env.slopctl(&["send", &source, "hello mock agy"]);
+    assert!(send.status.success(), "agy send failed: {send:?}");
+    wait_state(&source, libslop::PaneDetailedState::Ready, "normal stop");
+
+    // PreToolUse is tool use; Esc cancels and the cancel makes it ready.
+    assert!(
+        env.slopctl(&["send", &source, "::mock tool"])
+            .status
+            .success()
+    );
+    wait_state(&source, libslop::PaneDetailedState::BusyToolUse, "tool use");
+    assert!(env.slopctl(&["interrupt", &source]).status.success());
+    wait_state(&source, libslop::PaneDetailedState::Ready, "cancel");
+
+    assert!(
+        env.slopctl(&["send", &source, "::mock active"])
+            .status
+            .success()
+    );
+    wait_state(
+        &source,
+        libslop::PaneDetailedState::BusyProcessing,
+        "invocation",
+    );
+    assert!(env.slopctl(&["interrupt", &source]).status.success());
+    wait_state(
+        &source,
+        libslop::PaneDetailedState::Ready,
+        "cancel while busy",
+    );
+
+    // A failed turn leaves the pane ready for the next prompt.
+    assert!(
+        env.slopctl(&["send", &source, "::mock fail once"])
+            .status
+            .success()
+    );
+    wait_state(&source, libslop::PaneDetailedState::Ready, "failure");
+    assert!(
+        env.slopctl(&["send", &source, "after failure"])
+            .status
+            .success()
+    );
+    wait_state(&source, libslop::PaneDetailedState::Ready, "after failure");
+
+    // Every hook answered agy with a JSON object.
+    assert!(
+        !home.join("mock-agy-hook-errors").exists(),
+        "{}",
+        std::fs::read_to_string(home.join("mock-agy-hook-errors")).unwrap()
+    );
+
+    // Unsupported for now.
+    let fork = env.slopctl_raw(&["fork", &source, "--ready-timeout", "5"]);
+    assert!(!fork.status.success());
+    assert!(
+        String::from_utf8_lossy(&fork.stderr).contains("fork is not supported for the agy backend"),
+        "{}",
+        String::from_utf8_lossy(&fork.stderr)
+    );
+    for (account, message) in [
+        (
+            "agy-nomcp",
+            "mcp=false is not supported for the agy backend",
+        ),
+        (
+            "agy-second",
+            "config_dir is not supported for the agy backend",
+        ),
+    ] {
+        let run = env.slopctl_raw(&["run", "--account", account, "--ready-timeout", "5"]);
+        assert!(!run.status.success(), "{account} unexpectedly ran");
+        assert!(
+            String::from_utf8_lossy(&run.stderr).contains(message),
+            "{account}: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
+    // Another backend's config dir does not apply to agy: HOME stays put, so
+    // mock_agy finds the hooks and the pane becomes ready.
+    let switched = env.slopctl_raw(&[
+        "run",
+        "--account",
+        "claude-dir",
+        "--backend",
+        "agy",
+        "--ready-timeout",
+        "20",
+    ]);
+    assert!(
+        switched.status.success(),
+        "agy over a Claude account failed: {}",
+        String::from_utf8_lossy(&switched.stderr)
+    );
+
+    // Resume with -r: the pane is bound to the conversation it resumes.
+    let resumed = env.slopctl_raw(&[
+        "run",
+        "--account",
+        "agy",
+        "--ready-timeout",
+        "20",
+        "--",
+        "-r",
+        &conversation,
+    ]);
+    assert!(
+        resumed.status.success(),
+        "agy resume failed: {}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let resumed = String::from_utf8_lossy(&resumed.stdout).trim().to_string();
+    assert_eq!(launches().pop().unwrap()["conversationId"], conversation);
+    assert!(env.slopctl(&["kill", &resumed]).status.success());
+
+    // A slopd restart keeps the pane working.
+    kill_slopd(slopd);
+    let slopd = env.spawn_slopd();
+    assert!(
+        env.slopctl(&["send", &source, "after restart"])
+            .status
+            .success()
+    );
+    wait_state(&source, libslop::PaneDetailedState::Ready, "after restart");
+
+    // Backup restore resumes the conversation with agy -r.
+    assert!(env.slopctl(&["backup"]).status.success());
+    assert!(env.slopctl(&["kill", &source]).status.success());
+    assert!(env.slopctl(&["restore"]).status.success());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let restored = loop {
+        let ps: Vec<libslop::PaneInfo> =
+            serde_json::from_slice(&env.slopctl(&["ps", "--json"]).stdout).unwrap();
+        if let Some(pane) = ps.iter().find(|pane| {
+            pane.session_id.as_deref() == Some(conversation.as_str())
+                && pane.detailed_state == libslop::PaneDetailedState::Ready
+        }) {
+            break pane.pane_id.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "agy pane was not restored: {ps:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let launch = launches().pop().unwrap();
+    assert_eq!(launch["args"], serde_json::json!(["-r", conversation]));
+    assert!(
+        env.slopctl(&["send", &restored, "after restore"])
+            .status
+            .success()
+    );
+    kill_slopd(slopd);
+}
