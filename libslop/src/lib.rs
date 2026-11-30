@@ -1452,6 +1452,7 @@ mod tests {
                 backend: Backend::Claude,
                 config_dir: None,
                 is_default: true,
+                backend_default: false,
             }]
         );
     }
@@ -1481,6 +1482,7 @@ mod tests {
                     backend: Backend::Codex,
                     config_dir: None,
                     is_default: false,
+                    backend_default: false,
                 },
                 AccountInfo {
                     mcp: true,
@@ -1488,6 +1490,7 @@ mod tests {
                     backend: Backend::Grok,
                     config_dir: Some(PathBuf::from("/explicit-default")),
                     is_default: false,
+                    backend_default: false,
                 },
                 AccountInfo {
                     mcp: true,
@@ -1495,6 +1498,7 @@ mod tests {
                     backend: Backend::Claude,
                     config_dir: Some(home_dir().join("work")),
                     is_default: true,
+                    backend_default: false,
                 },
             ]
         );
@@ -1516,6 +1520,41 @@ mod tests {
         let resolved = cfg.resolve_account(None).unwrap();
         assert_eq!(resolved.name, "work");
         assert_eq!(resolved.config_dir, Some(PathBuf::from("/srv/work")));
+    }
+
+    #[test]
+    fn default_accounts_pick_an_account_per_backend() {
+        let cfg = config_from_toml(
+            r#"
+            default_account = "agy"
+            [default_accounts]
+            claude = "work"
+            codex = "agy"
+            [accounts.agy]
+            backend = "agy"
+            [accounts.claude]
+            [accounts.work]
+            config_dir = "/srv/work"
+        "#,
+        );
+        assert_eq!(cfg.resolve_account(None).unwrap().name, "agy");
+        assert_eq!(
+            cfg.backend_default_account(Backend::Claude)
+                .unwrap()
+                .as_deref(),
+            Some("work")
+        );
+        assert_eq!(cfg.backend_default_account(Backend::Agy).unwrap(), None);
+        let error = cfg.backend_default_account(Backend::Codex).unwrap_err();
+        assert!(error.contains("runs the agy backend"), "{error}");
+        let flagged: Vec<String> = cfg
+            .list_accounts()
+            .unwrap()
+            .into_iter()
+            .filter(|info| info.backend_default)
+            .map(|info| info.name)
+            .collect();
+        assert_eq!(flagged, ["work"]);
     }
 
     #[test]
@@ -2258,6 +2297,12 @@ pub struct SlopdConfig {
     /// inherited from the parent pane. When unset, the [`DEFAULT_ACCOUNT`]
     /// account is used.
     pub default_account: Option<String>,
+    /// Account for each backend when a pane asks for a backend without naming
+    /// an account (`slopctl run --backend`, slopd-mcp's `backend`), as
+    /// `[default_accounts] claude = "work"`. Without an entry the default
+    /// account is switched to the requested backend.
+    #[serde(default)]
+    pub default_accounts: std::collections::BTreeMap<Backend, String>,
     /// Effective non-default control socket selected at process startup, after
     /// applying CLI-over-config precedence. Runtime-only so a SIGHUP reload
     /// cannot move hooks away from the socket the process actually bound.
@@ -2388,6 +2433,10 @@ pub struct AccountInfo {
     pub config_dir: Option<PathBuf>,
     /// Selected when no explicit or inherited account is provided to `run`.
     pub is_default: bool,
+    /// Selected for its backend when `run` asks for that backend without an
+    /// account (`[default_accounts]`).
+    #[serde(default)]
+    pub backend_default: bool,
 }
 
 fn mcp_enabled_by_default() -> bool {
@@ -2435,7 +2484,9 @@ impl SlopdTmuxConfig {
 /// see [`Backend::resolve`]. Inference recognizes only the canonical binary
 /// names (`claude`, `opencode`, `codex`, `grok`, `agy`); a custom path/wrapper needs an explicit
 /// `backend` and is treated as an executable override.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Backend {
     /// Anthropic's Claude Code CLI (default). Uses `~/.claude`, injects
@@ -2915,6 +2966,25 @@ impl SlopdConfig {
         })
     }
 
+    /// The account `[default_accounts]` names for `backend`, checked to exist
+    /// and to run that backend.
+    pub fn backend_default_account(&self, backend: Backend) -> Result<Option<String>, String> {
+        let Some(name) = self.default_accounts.get(&backend) else {
+            return Ok(None);
+        };
+        let resolved = self
+            .resolve_account(Some(name))
+            .map_err(|e| format!("default_accounts.{}: {e}", backend.canonical_executable()))?;
+        if resolved.backend != backend {
+            return Err(format!(
+                "default_accounts.{}: account {name:?} runs the {} backend",
+                backend.canonical_executable(),
+                resolved.backend.canonical_executable(),
+            ));
+        }
+        Ok(Some(resolved.name))
+    }
+
     /// List launchable accounts in name order, including the reserved default.
     pub fn list_accounts(&self) -> Result<Vec<AccountInfo>, String> {
         let default = self.resolve_account(None)?.name;
@@ -2928,6 +2998,8 @@ impl SlopdConfig {
                 Ok(AccountInfo {
                     mcp: resolved.mcp,
                     is_default: resolved.name == default,
+                    backend_default: self.default_accounts.get(&resolved.backend)
+                        == Some(&resolved.name),
                     name: resolved.name,
                     backend: resolved.backend,
                     config_dir: resolved.config_dir,

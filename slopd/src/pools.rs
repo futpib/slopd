@@ -129,6 +129,8 @@ impl AccountHealth {
                 is_default: config
                     .resolve_account(None)
                     .is_ok_and(|a| a.name == account.name),
+                backend_default: config.default_accounts.get(&account.backend)
+                    == Some(&account.name),
                 name: account.name,
                 backend: account.backend,
                 config_dir: account.config_dir,

@@ -12090,6 +12090,56 @@ fn restart_reinjects_hooks_into_recovered_pane_account_dir() {
     kill_slopd(slopd2);
 }
 
+#[test]
+fn run_backend_without_an_account_uses_the_backends_default_account() {
+    build_bin("slopd");
+    build_bin("slopctl");
+    build_bin("mock_claude");
+
+    let slopctl_path = cargo_bin("slopctl").to_str().unwrap().to_string();
+    let mock_claude_path = cargo_bin("mock_claude").to_str().unwrap().to_string();
+    let accounts_root = tempfile::tempdir().unwrap();
+    let work_dir = accounts_root.path().join("work");
+    let personal_dir = accounts_root.path().join("personal");
+    let Some(env) = TestEnv::new_with_accounts(
+        Some(&[&mock_claude_path]),
+        Some(&slopctl_path),
+        &[
+            ("work", work_dir.as_path()),
+            ("personal", personal_dir.as_path()),
+        ],
+        Some("personal"),
+    ) else {
+        eprintln!("skipping: tmux not found");
+        return;
+    };
+    env.append_config("[default_accounts]\nclaude = \"work\"");
+
+    let slopd = env.spawn_slopd();
+    let account_of = |args: &[&str]| {
+        let out = env.slopctl(args);
+        let pane = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert!(!pane.is_empty(), "slopctl {args:?} failed: {out:?}");
+        let option = env
+            .tmux
+            .tmux()
+            .args(["show-options", "-p", "-t", &pane, "-v", "@slopd_account"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&option.stdout).trim().to_string()
+    };
+    assert_eq!(account_of(&["run", "--backend", "claude"]), "work");
+    assert_eq!(account_of(&["run"]), "personal");
+    assert_eq!(
+        account_of(&["run", "--backend", "claude", "--account", "personal"]),
+        "personal"
+    );
+    let listing = String::from_utf8_lossy(&env.slopctl(&["accounts"]).stdout).to_string();
+    assert!(listing.contains("work"), "{listing}");
+
+    kill_slopd(slopd);
+}
+
 // #3 — shutdown removes hooks from every account that had a pane, not just one.
 #[test]
 fn shutdown_removes_hooks_from_all_used_account_dirs() {

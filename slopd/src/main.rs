@@ -6496,6 +6496,15 @@ async fn handle_request(
                     None => None,
                 },
             };
+            // A backend asked for without an account runs on that backend's
+            // `[default_accounts]` entry, when there is one.
+            let requested_account = match (requested_account, backend) {
+                (None, Some(backend)) => match config.backend_default_account(backend) {
+                    Ok(name) => name,
+                    Err(message) => return libslop::ResponseBody::Error { message },
+                },
+                (requested, _) => requested,
+            };
             // Resolve to the account's Claude config dir before doing anything
             // else, so an unknown account fails fast without spawning.
             let resolved = match config.resolve_account(requested_account.as_deref()) {
