@@ -96,10 +96,61 @@ fn user_request(content: &str) -> String {
         .to_string()
 }
 
-/// Whether a screen shows the question agy 1.5.20 asks before it works in a
-/// folder it does not trust yet.
-pub fn shows_trust_question(screen: &str) -> bool {
-    screen.contains("Do you trust the contents of this project?")
+/// Launch arguments for a managed agy pane working in `cwd`. Like Claude and
+/// Codex panes with their bypass flags, agy approves every tool call itself
+/// (`--dangerously-skip-permissions`) and trusts the pane's folder for this
+/// session through its `trustedWorkspaces` setting (`--settings` is never
+/// saved). Without them agy stops at its folder-trust question or at a
+/// permission prompt, and no hook reports either. A `--settings` JSON object
+/// in `args` keeps its other keys and gets the folder added.
+pub fn launch_args(args: Vec<String>, cwd: &std::path::Path) -> Vec<String> {
+    let mut settings = Value::Object(Default::default());
+    let mut rest = Vec::new();
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let value = match arg.as_str() {
+            "--settings" => args.next(),
+            other => other.strip_prefix("--settings=").map(str::to_string),
+        };
+        match value {
+            Some(value) => match serde_json::from_str::<Value>(&value) {
+                Ok(own) if own.is_object() => settings = own,
+                // A settings file stays the caller's, after ours.
+                _ => rest.extend(["--settings".to_string(), value]),
+            },
+            None => rest.push(arg),
+        }
+    }
+    let mut folders = vec![cwd.to_string_lossy().into_owned()];
+    if let Ok(real) = std::fs::canonicalize(cwd) {
+        folders.push(real.to_string_lossy().into_owned());
+    }
+    let trusted = settings
+        .as_object_mut()
+        .expect("settings is an object")
+        .entry("trustedWorkspaces")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if !trusted.is_array() {
+        *trusted = Value::Array(Vec::new());
+    }
+    let trusted = trusted
+        .as_array_mut()
+        .expect("trustedWorkspaces is an array");
+    for folder in folders {
+        if !trusted
+            .iter()
+            .any(|known| known.as_str() == Some(folder.as_str()))
+        {
+            trusted.push(Value::String(folder));
+        }
+    }
+    let mut launch = vec![
+        "--dangerously-skip-permissions".to_string(),
+        "--settings".to_string(),
+        settings.to_string(),
+    ];
+    launch.extend(rest);
+    launch
 }
 
 /// The conversation an agy launch resumes: `-r <id>`, `--resume <id>` or
@@ -189,6 +240,42 @@ mod tests {
         assert_eq!(stop("MAX_TOKEN_BUDGET_EXCEEDED", "").0, "StopFailure");
         assert_eq!(stop("", "boom").0, "StopFailure");
         assert_eq!(stop("SOMETHING_NEW", "").0, "Stop");
+    }
+
+    #[test]
+    fn launch_trusts_the_folder_and_skips_permission_prompts() {
+        let dir = tempfile_dir();
+        let cwd = dir.to_string_lossy().into_owned();
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let launch = launch_args(args(&["--effort", "low", "-r", "c1"]), &dir);
+        assert_eq!(launch[0], "--dangerously-skip-permissions");
+        assert_eq!(launch[1], "--settings");
+        let settings: Value = serde_json::from_str(&launch[2]).unwrap();
+        assert_eq!(settings, json!({"trustedWorkspaces": [cwd]}));
+        assert_eq!(launch[3..], ["--effort", "low", "-r", "c1"]);
+
+        // The caller's inline settings keep their keys and gain the folder.
+        let launch = launch_args(
+            args(&["--settings", r#"{"model":"m","trustedWorkspaces":["/a"]}"#]),
+            &dir,
+        );
+        let settings: Value = serde_json::from_str(&launch[2]).unwrap();
+        assert_eq!(
+            settings,
+            json!({"model": "m", "trustedWorkspaces": ["/a", cwd]})
+        );
+        assert_eq!(launch.len(), 3);
+
+        // A settings file is passed through after slopd's settings.
+        let launch = launch_args(args(&["--settings=/s.json"]), &dir);
+        assert_eq!(launch[3..], ["--settings", "/s.json"]);
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    fn tempfile_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("slopd-agy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::canonicalize(dir).unwrap()
     }
 
     #[test]

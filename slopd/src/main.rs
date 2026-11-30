@@ -264,18 +264,6 @@ async fn tmux_paste_text(
     child.wait().await
 }
 
-/// Whether agy's folder-trust question is on the pane's screen.
-async fn agy_asks_for_trust(config: &libslop::SlopdConfig, pane_id: &str) -> bool {
-    tmux(config)
-        .args(["capture-pane", "-p", "-t", pane_id])
-        .output()
-        .await
-        .is_ok_and(|output| {
-            output.status.success()
-                && agy::shows_trust_question(&String::from_utf8_lossy(&output.stdout))
-        })
-}
-
 /// Submit a retry through the backend's normal transport. OpenCode resubmits
 /// its last accepted prompt; the hook-driven backends receive `continue`.
 async fn submit_auto_continue(
@@ -6628,9 +6616,14 @@ async fn handle_request(
                 session_lock,
                 &SpawnSpec {
                     disable_mcp: !resolved.mcp,
+                    // agy works in its process folder, the one its launch trusts.
                     working_dir: effective_start_dir
                         .as_ref()
-                        .and_then(|d| d.to_str().map(str::to_string)),
+                        .and_then(|d| d.to_str().map(str::to_string))
+                        .or_else(|| {
+                            (resolved.backend == libslop::Backend::Agy)
+                                .then(|| spawn_cwd.to_string_lossy().into_owned())
+                        }),
                     config_dir: resolved.config_dir.clone(),
                     backend: resolved.backend,
                     executable: if resolved.backend == libslop::Backend::Grok {
@@ -7461,19 +7454,6 @@ async fn handle_request(
 
             // Acquire the type-mutex so concurrent sends don't interleave keystrokes.
             let _guard = state.type_mutex.lock().await;
-
-            // agy asks once per folder whether to trust it, with "Yes" selected.
-            // A pasted prompt plus Enter would answer that question, trusting
-            // the folder for good and losing the prompt, so leave it to a person.
-            if state.runtime().backend() == libslop::Backend::Agy
-                && agy_asks_for_trust(config, &pane_id).await
-            {
-                return libslop::ResponseBody::Error {
-                    message: format!(
-                        "agy in pane {pane_id} is asking whether to trust its folder; answer it in the pane, then send again"
-                    ),
-                };
-            }
 
             // Clear any residual input first with Ctrl-U (a queued draft, a
             // ghosted autocomplete suggestion, or leftover keystrokes) so the

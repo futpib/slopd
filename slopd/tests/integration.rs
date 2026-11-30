@@ -19416,8 +19416,7 @@ fn agy_mock_run_send_interrupt_resume_restore_and_unsupported_paths() {
         "\n[accounts.agy]\nbackend = \"agy\"\nexecutable = {mock:?}\n\
          \n[accounts.agy-nomcp]\nbackend = \"agy\"\nmcp = false\nexecutable = {mock:?}\n\
          \n[accounts.agy-second]\nbackend = \"agy\"\nconfig_dir = {foreign:?}\nexecutable = {mock:?}\n\
-         \n[accounts.claude-dir]\nbackend = \"claude\"\nconfig_dir = {foreign:?}\nexecutable = {mock:?}\n\
-         \n[accounts.agy-untrusted]\nbackend = \"agy\"\nexecutable = [{mock:?}, \"--mock-untrusted\"]\n",
+         \n[accounts.claude-dir]\nbackend = \"claude\"\nconfig_dir = {foreign:?}\nexecutable = {mock:?}\n",
         mock = mock_agy.to_str().unwrap(),
         foreign = foreign_dir.path().to_str().unwrap(),
     ));
@@ -19494,7 +19493,20 @@ fn agy_mock_run_send_interrupt_resume_restore_and_unsupported_paths() {
         .iter()
         .map(|arg| arg.as_str().unwrap())
         .collect();
-    assert_eq!(args, ["--model", "mock-model", "--effort", "high"]);
+    // Unattended like the other backends: no permission prompts, and the
+    // folder trusted for this session only.
+    assert_eq!(args[..2], ["--dangerously-skip-permissions", "--settings"]);
+    let settings: serde_json::Value = serde_json::from_str(args[2]).unwrap();
+    let workdir_real = std::fs::canonicalize(workdir.path()).unwrap();
+    assert!(
+        settings["trustedWorkspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|folder| folder.as_str() == workdir_real.to_str()),
+        "{settings}"
+    );
+    assert_eq!(args[3..], ["--model", "mock-model", "--effort", "high"]);
     let conversation = launch["conversationId"].as_str().unwrap().to_string();
     let ps: Vec<libslop::PaneInfo> =
         serde_json::from_slice(&env.slopctl(&["ps", "--json"]).stdout).unwrap();
@@ -19608,37 +19620,6 @@ fn agy_mock_run_send_interrupt_resume_restore_and_unsupported_paths() {
         );
     }
 
-    // A send never answers agy's folder-trust question for the user.
-    let untrusted =
-        env.slopctl_raw(&["run", "--account", "agy-untrusted", "--ready-timeout", "20"]);
-    assert!(untrusted.status.success());
-    let untrusted = String::from_utf8_lossy(&untrusted.stdout)
-        .trim()
-        .to_string();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let screen = env
-            .tmux
-            .tmux()
-            .args(["capture-pane", "-p", "-t", &untrusted])
-            .output()
-            .unwrap();
-        if String::from_utf8_lossy(&screen.stdout).contains("Do you trust") {
-            break;
-        }
-        assert!(Instant::now() < deadline, "mock trust question not shown");
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    let send = env.slopctl_raw(&["send", &untrusted, "hello"]);
-    assert!(!send.status.success(), "send typed into the trust question");
-    assert!(
-        String::from_utf8_lossy(&send.stderr).contains("asking whether to trust its folder"),
-        "{}",
-        String::from_utf8_lossy(&send.stderr)
-    );
-    assert!(!home.join("mock-agy-trusted").exists());
-    assert!(env.slopctl(&["kill", &untrusted]).status.success());
-
     // Another backend's config dir does not apply to agy: HOME stays put, so
     // mock_agy finds the hooks and the pane becomes ready.
     let switched = env.slopctl_raw(&[
@@ -19712,11 +19693,18 @@ fn agy_mock_run_send_interrupt_resume_restore_and_unsupported_paths() {
         std::thread::sleep(Duration::from_millis(50));
     };
     let launch = launches().pop().unwrap();
-    assert_eq!(launch["args"], serde_json::json!(["-r", conversation]));
+    let args = launch["args"].as_array().unwrap();
+    assert_eq!(args[0], "--dangerously-skip-permissions");
+    assert_eq!(
+        args[3..],
+        [serde_json::json!("-r"), serde_json::json!(conversation)]
+    );
     assert!(
         env.slopctl(&["send", &restored, "after restore"])
             .status
             .success()
     );
+    // No launch ever stopped at the folder-trust question.
+    assert!(!home.join("mock-agy-trusted").exists());
     kill_slopd(slopd);
 }

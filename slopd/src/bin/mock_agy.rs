@@ -2,7 +2,9 @@
 //!
 //! It reads the named hooks in `$HOME/.gemini/config/hooks.json`, sends
 //! camelCase payloads, and runs as a TUI that takes bracketed pastes plus
-//! Enter. As in agy 1.5.20, a lone Esc cancels a turn without a Stop hook.
+//! Enter. As in agy 1.5.20, a lone Esc cancels a turn without a Stop hook,
+//! and it asks whether to trust its folder unless `--settings` trust it;
+//! answering writes `$HOME/mock-agy-trusted`.
 //! Each conversation's steps go to agy's `transcript_full.jsonl` under
 //! `$HOME/.gemini/antigravity-cli/brain`. It records each launch in
 //! `$HOME/mock-agy-launches.jsonl`, and any
@@ -153,10 +155,12 @@ fn real_home() -> Option<PathBuf> {
     }
 }
 
-fn launch_args() -> (Vec<String>, Option<String>, bool) {
+/// The launch's arguments, the conversation it resumes, and the folders its
+/// `--settings` trust.
+fn launch_args() -> (Vec<String>, Option<String>, Vec<PathBuf>) {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut resume = None;
-    let mut untrusted = false;
+    let mut trusted = Vec::new();
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -165,8 +169,20 @@ fn launch_args() -> (Vec<String>, Option<String>, bool) {
                 index += 1;
             }
             "--model" | "--effort" => index += 1,
-            // Ask agy's folder-trust question before the composer opens.
-            "--mock-untrusted" => untrusted = true,
+            "--settings" => {
+                index += 1;
+                let settings: Value = args
+                    .get(index)
+                    .and_then(|value| serde_json::from_str(value).ok())
+                    .unwrap_or_default();
+                trusted = settings["trustedWorkspaces"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(PathBuf::from)
+                    .collect();
+            }
             option if option.starts_with("--mock-") => {
                 reject_unknown_mock_option("mock_agy", option)
             }
@@ -174,7 +190,7 @@ fn launch_args() -> (Vec<String>, Option<String>, bool) {
         }
         index += 1;
     }
-    (args, resume, untrusted)
+    (args, resume, trusted)
 }
 
 /// Wait up to `millis` for another byte on stdin, so a lone Escape can be told
@@ -202,11 +218,13 @@ fn main() {
         eprintln!("mock_agy: refusing to run with the real home directory as HOME");
         std::process::exit(2);
     }
-    let (args, resume, mut untrusted) = launch_args();
+    let (args, resume, trusted) = launch_args();
     // Like agy, start a conversation (and fire SessionStart) only at the first
     // prompt; a resumed conversation fires none.
     let mut session_started = resume.is_some();
     let cwd = std::env::current_dir().unwrap();
+    // Like agy, ask whether to trust a folder the settings do not trust.
+    let mut untrusted = !trusted.contains(&cwd);
     let conversation = resume.unwrap_or_else(|| format!("mock-agy-{}", uuid::Uuid::new_v4()));
     let hooks_path = home.join(".gemini/config/hooks.json");
     let hooks = std::fs::read_to_string(&hooks_path)

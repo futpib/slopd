@@ -397,7 +397,8 @@ impl PreparedBackendRun {
         cwd: &std::path::Path,
     ) -> Vec<String> {
         match self {
-            Self::Claude | Self::Agy(_) => extra_args,
+            Self::Claude => extra_args,
+            Self::Agy(_) => agy::launch_args(extra_args, cwd),
             Self::Opencode { resume_session, .. } => {
                 let mut trailing = strip_resume_flags(extra_args);
                 if let Some(session_id) = resume_session {
@@ -1241,17 +1242,26 @@ impl BackendLifecycle for AgyBackend {
                 error
             );
         }
+        let cwd = context.working_dir.clone().unwrap_or_else(|| {
+            std::env::current_dir()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        });
         let id = spawn_pane(
             context.config,
             context.session_lock,
             &SpawnSpec {
                 disable_mcp: !context.resolved.mcp,
-                working_dir: context.working_dir.clone(),
+                working_dir: Some(cwd.clone()),
                 config_dir: None,
                 backend: libslop::Backend::Agy,
                 executable: context.resolved.executable.clone(),
                 extra_env: context.extra_env.to_vec(),
-                trailing_args: vec!["-r".to_string(), context.session_id.to_string()],
+                trailing_args: agy::launch_args(
+                    vec!["-r".to_string(), context.session_id.to_string()],
+                    std::path::Path::new(&cwd),
+                ),
             },
         )
         .await
