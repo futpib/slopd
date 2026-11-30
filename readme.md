@@ -1417,25 +1417,42 @@ backend = "agy"
 Google's terms allow agy accounts in slopd only with an API key or a Google
 Cloud project. A consumer Google sign-in may not be driven by another agent.
 
+agy asks whether to trust each new folder, and asks again even with
+`--dangerously-skip-permissions`. slopd never answers for you: a send to a pane
+showing that question fails with an error. Answer it in the pane, or trust the
+folder for one session with
+`slopctl run --backend agy -- --settings '{"trustedWorkspaces":["<dir>"]}'`.
+
 slopd writes one named hook, `slopd`, into `~/.gemini/config/hooks.json`. The
 Antigravity IDE reads the same file. Each hook runs `slopctl hook --backend agy
 <event>`, which prints `{}` and always exits 0. slopd takes `conversationId` as
 the pane's session id, and maps the hooks to pane state as follows:
 
-- `SessionStart`: the pane is ready.
+- `SessionStart`: the pane is ready. agy 1.5.20 fires it only when the first
+  prompt starts a conversation, not at launch or on resume, so slopd marks
+  agy panes ready as soon as they start.
 - `PreInvocation` and `PostInvocation`: the pane is busy. The first
   `PreInvocation` after a send confirms the prompt.
 - `PreToolUse`: the pane is using a tool.
 - `Stop`: `terminationReason` gives `Stop`, `StopFailure` (`ERROR` and the
   `MAX_*` limits) or `StopCancelled` (`USER_CANCELED`).
 
-Prompts are pasted into the composer and submitted with Enter, and Esc
-interrupts. `slopctl run --backend agy -- -r <conversationId>` resumes a
-conversation, and backup restore uses the same flag.
+Prompts are pasted into the composer and submitted with Enter. Esc
+interrupts; agy 1.5.20 fires no `Stop` for it, so `slopctl interrupt` marks the
+pane ready itself. An Esc typed directly in the pane leaves it busy until the
+next hook.
+
+Each hook names the conversation's `transcript_full.jsonl`, which slopd tails:
+prompts become `user` records and replies `assistant` records, each with a
+`text` field. A resumed pane finds its transcript at its first hook, that is,
+its next prompt.
+
+`slopctl run --backend agy -- -r <conversationId>` resumes a conversation, and
+backup restore uses the same flag.
 
 Not supported yet: fork, `mcp = false`, a second agy login (an agy account
-with `config_dir`), transcripts and replies, and permission prompts. agy has no
-hook that reports a permission prompt.
+with `config_dir`), and permission prompts. agy has no hook that reports a
+permission prompt.
 
 ---
 
