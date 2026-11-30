@@ -4297,6 +4297,10 @@ fn effort_args(backend: libslop::Backend, effort: &str) -> Result<Vec<String>, S
             &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
             vec!["-c".to_string(), format!("model_reasoning_effort={effort}")],
         ),
+        libslop::Backend::Agy => (
+            &["low", "medium", "high", "xhigh", "max"],
+            vec!["--effort".to_string(), effort.to_string()],
+        ),
         other => {
             return Err(format!(
                 "effort is not supported for the {} backend; omit effort",
@@ -4330,8 +4334,9 @@ pub fn parse_backend(name: &str) -> Result<libslop::Backend, String> {
         "opencode" => Ok(libslop::Backend::Opencode),
         "codex" => Ok(libslop::Backend::Codex),
         "grok" => Ok(libslop::Backend::Grok),
+        "agy" => Ok(libslop::Backend::Agy),
         other => Err(format!(
-            "unknown backend {other:?}; expected claude, opencode, codex, or grok"
+            "unknown backend {other:?}; expected claude, opencode, codex, grok, or agy"
         )),
     }
 }
@@ -4976,6 +4981,7 @@ mod tests {
     #[test]
     fn parse_backend_accepts_canonical_names() {
         assert_eq!(parse_backend("grok").unwrap(), libslop::Backend::Grok);
+        assert_eq!(parse_backend("agy").unwrap(), libslop::Backend::Agy);
         assert!(parse_backend("claude-code").is_err());
     }
 

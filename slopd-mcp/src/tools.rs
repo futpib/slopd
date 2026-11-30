@@ -776,7 +776,7 @@ fn tag_schema() -> Value {
 fn backend_schema() -> Value {
     json!({
         "type": "string",
-        "enum": ["claude", "opencode", "codex", "grok"],
+        "enum": ["claude", "opencode", "codex", "grok", "agy"],
         "description": "Agent type; omit for slopd's configured default."
     })
 }
@@ -784,7 +784,7 @@ fn backend_schema() -> Value {
 fn model_schema() -> Value {
     json!({
         "type": "string",
-        "description": "The new agent's model (--model); omit for the account default. Claude takes an alias such as sonnet, opus, or fable, or a full model ID; Codex a model slug; OpenCode provider/model; Grok a Grok model ID."
+        "description": "The new agent's model (--model); omit for the account default. Claude takes an alias such as sonnet, opus, or fable, or a full model ID; Codex a model slug; OpenCode provider/model; Grok a Grok model ID; agy an Antigravity model name."
     })
 }
 
@@ -792,7 +792,7 @@ fn effort_schema() -> Value {
     json!({
         "type": "string",
         "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
-        "description": "The new agent's reasoning effort; omit for the account default. Claude accepts low to max, Codex none to max; OpenCode and Grok have none."
+        "description": "The new agent's reasoning effort; omit for the account default. Claude and agy accept low to max, Codex none to max; OpenCode and Grok have none."
     })
 }
 

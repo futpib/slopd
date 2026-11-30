@@ -114,7 +114,7 @@ pub enum CommonCommand {
         /// back to slopd's default_account.
         #[arg(short = 'a', long, value_name = "NAME")]
         account: Option<String>,
-        /// Override the pane's agent backend — `claude`, `opencode`, `codex`, or `grok`. By default
+        /// Override the pane's agent backend — `claude`, `opencode`, `codex`, `grok`, or `agy`. By default
         /// the account's resolved backend is used. An explicit override wins: the
         /// executable is kept if it already matches or is a custom path, else
         /// swapped to the backend's canonical binary. Handy for `slopctl run
@@ -2475,9 +2475,10 @@ where
                 Some("opencode") => Some(libslop::Backend::Opencode),
                 Some("codex") => Some(libslop::Backend::Codex),
                 Some("grok") => Some(libslop::Backend::Grok),
+                Some("agy") => Some(libslop::Backend::Agy),
                 Some(other) => {
                     return Err(Error::RunFailed(format!(
-                        "invalid --backend {other:?}: expected \"claude\", \"opencode\", \"codex\", or \"grok\""
+                        "invalid --backend {other:?}: expected \"claude\", \"opencode\", \"codex\", \"grok\", or \"agy\""
                     )));
                 }
                 None => None,
