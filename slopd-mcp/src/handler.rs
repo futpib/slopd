@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use futures_util::FutureExt;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, Implementation,
@@ -34,6 +35,10 @@ const MAILBOX_WORKER_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 const MAILBOX_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 /// Wait before reconnecting a request watcher whose slopd connection dropped.
 const MAILBOX_RECONNECT_DELAY: Duration = Duration::from_secs(5);
+/// A request watcher's first read of a refresh. Most refreshes find a few new
+/// records, and a page of screenshots can be megabytes, so pages start small
+/// and double up to TRANSCRIPT_TAIL_PAGE_LIMIT while every record is new.
+const TRANSCRIPT_TAIL_FIRST_PAGE: u64 = 8;
 const TRANSCRIPT_TAIL_PAGE_LIMIT: u64 = 200;
 const READ_REPLY_DEFAULT_CHARS: u64 = 6_000;
 const READ_REPLY_MAX_CHARS: u64 = 50_000;
@@ -2590,36 +2595,54 @@ async fn wait_for_mailbox_reply(
                 "pane {pane_id} did not reply within 24 hours"
             )));
         }
-        match tokio::time::timeout(remaining.min(MAILBOX_RECHECK_INTERVAL), subscription.next())
-            .await
+        // A timeout is the periodic re-check; the deadline is tested at the top
+        // of the loop.
+        if let Ok(item) =
+            tokio::time::timeout(remaining.min(MAILBOX_RECHECK_INTERVAL), subscription.next()).await
         {
-            Ok(Ok(Some(libslopctl::SubscriptionItem::Record(record))))
-                if record.source == "slopd" && record.event_type == "PaneDestroyed" =>
-            {
-                return Err(ReplyWait::Failed(format!(
-                    "pane {pane_id} exited before replying"
-                )));
+            reply_event(item, pane_id, &mut retry_pending)?;
+            // Take everything else already queued before re-checking once. The
+            // queue is unbounded and each item is a whole transcript record, so
+            // re-checking per item let a busy pane outrun the watcher.
+            while let Some(item) = subscription.next().now_or_never() {
+                reply_event(item, pane_id, &mut retry_pending)?;
             }
-            Ok(Ok(Some(libslopctl::SubscriptionItem::Record(record))))
-                if record.source == "hook" && record.event_type == "StopFailure" =>
-            {
-                if failure_retry_scheduled(&record.payload) != Some(true) {
-                    return Err(ReplyWait::Failed(reply_failure_message(&record.payload)));
-                }
-                retry_pending = true;
-            }
-            Ok(Ok(Some(libslopctl::SubscriptionItem::Record(record)))) => {
-                if event_starts_retry(&record) {
-                    retry_pending = false;
-                }
-            }
-            Ok(Ok(Some(libslopctl::SubscriptionItem::Subscribed))) => {}
-            Ok(Ok(None)) | Ok(Err(_)) => {
-                return Err(ReplyWait::Disconnected("reply subscription closed".into()));
-            }
-            // Periodic re-check; the deadline is tested at the top of the loop.
-            Err(_) => {}
         }
+    }
+}
+
+/// Apply one item of a request's reply subscription: a terminal event ends
+/// the wait, and retry events update `retry_pending`.
+fn reply_event(
+    item: Result<Option<libslopctl::SubscriptionItem>, libslopctl::Error>,
+    pane_id: &str,
+    retry_pending: &mut bool,
+) -> Result<(), ReplyWait> {
+    match item {
+        Ok(Some(libslopctl::SubscriptionItem::Record(record)))
+            if record.source == "slopd" && record.event_type == "PaneDestroyed" =>
+        {
+            Err(ReplyWait::Failed(format!(
+                "pane {pane_id} exited before replying"
+            )))
+        }
+        Ok(Some(libslopctl::SubscriptionItem::Record(record)))
+            if record.source == "hook" && record.event_type == "StopFailure" =>
+        {
+            if failure_retry_scheduled(&record.payload) != Some(true) {
+                return Err(ReplyWait::Failed(reply_failure_message(&record.payload)));
+            }
+            *retry_pending = true;
+            Ok(())
+        }
+        Ok(Some(libslopctl::SubscriptionItem::Record(record))) => {
+            if event_starts_retry(&record) {
+                *retry_pending = false;
+            }
+            Ok(())
+        }
+        Ok(Some(libslopctl::SubscriptionItem::Subscribed)) => Ok(()),
+        Ok(None) | Err(_) => Err(ReplyWait::Disconnected("reply subscription closed".into())),
     }
 }
 
@@ -2648,19 +2671,23 @@ impl TranscriptPages
     }
 }
 
-/// Every transcript record after a request's starting cursor, oldest first.
-/// A refresh pages backwards from the newest record only until it reaches the
-/// records already held, so a long turn can never push the request's own
-/// prompt out of a fixed-size window (Claude writes ~10 records per step).
+/// The transcript records after a request's starting cursor that can decide
+/// its reply, oldest first, each cut down by `reply_record`. A request can
+/// stay pending for hours on a pane whose transcript grows by megabytes of
+/// tool output and screenshots, so only this text is kept. A refresh pages
+/// backwards from the newest record only until it reaches what was already
+/// read, so a long turn can never push the request's own prompt out of a
+/// fixed-size window (Claude writes ~10 records per step).
 struct TranscriptTail {
-    after_cursor: Option<u64>,
+    /// The newest cursor read so far; the request's starting cursor at first.
+    read_through: Option<u64>,
     records: Vec<libslop::Record>,
 }
 
 impl TranscriptTail {
     fn new(after_cursor: Option<u64>) -> Self {
         Self {
-            after_cursor,
+            read_through: after_cursor,
             records: Vec::new(),
         }
     }
@@ -2670,38 +2697,65 @@ impl TranscriptTail {
         pages: &mut impl TranscriptPages,
         pane_id: &str,
     ) -> Result<(), String> {
-        let known = self
-            .records
-            .last()
-            .and_then(|record| record.cursor)
-            .or(self.after_cursor);
+        let known = self.read_through;
         let is_new = |record: &libslop::Record| {
             record
                 .cursor
                 .is_some_and(|cursor| known.is_none_or(|known| cursor > known))
         };
         let mut newer: Vec<libslop::Record> = Vec::new();
+        let mut newest = known;
         let mut before = None;
+        let mut limit = TRANSCRIPT_TAIL_FIRST_PAGE;
         loop {
-            let mut page = pages
-                .page(pane_id, before, TRANSCRIPT_TAIL_PAGE_LIMIT)
-                .await?;
+            let page = pages.page(pane_id, before, limit).await?;
             let oldest = page.first().and_then(|record| record.cursor);
-            let exhausted = (page.len() as u64) < TRANSCRIPT_TAIL_PAGE_LIMIT
+            let exhausted = (page.len() as u64) < limit
                 || page.first().is_none_or(|record| !is_new(record))
                 || oldest.is_none()
                 || oldest == before;
-            page.retain(is_new);
+            newest = newest.max(page.iter().filter_map(|record| record.cursor).max());
+            let mut page = page
+                .into_iter()
+                .filter(is_new)
+                .filter_map(reply_record)
+                .collect::<Vec<_>>();
             page.append(&mut newer);
             newer = page;
             if exhausted {
                 break;
             }
             before = oldest;
+            limit = (limit * 2).min(TRANSCRIPT_TAIL_PAGE_LIMIT);
         }
         self.records.append(&mut newer);
+        self.read_through = newest;
         Ok(())
     }
+}
+
+/// `record` with only what `request_reply_snapshot` reads, or None when the
+/// record cannot change a request's reply: tool results, meta messages,
+/// commentary, assistant records without text, and bookkeeping records.
+fn reply_record(record: libslop::Record) -> Option<libslop::Record> {
+    let payload = if matches!(record.event_type.as_str(), "turn_failed" | "turn_completed") {
+        record.payload
+    } else if prompt_record(&record) {
+        let mut payload = json!({ "role": "user" });
+        if let Some(text) = transcript_text(&record.payload) {
+            payload["text"] = json!(text);
+        }
+        payload
+    } else if conversation_role(&record) == Some("assistant") && !progress_record(&record) {
+        let mut payload = json!({ "role": "assistant", "text": transcript_text(&record.payload)? });
+        if let Some(phase) = record.payload.get("phase") {
+            payload["phase"] = phase.clone();
+        }
+        payload
+    } else {
+        return None;
+    };
+    Some(libslop::Record { payload, ..record })
 }
 
 async fn wait_for_mailbox_entry(entry: &MailboxEntry, wait_seconds: u64) {
@@ -4550,8 +4604,8 @@ mod tests {
         OverviewBrief, OverviewSeen, SlopdMcp, TranscriptPages, TranscriptTail, brief,
         closed_agent, closed_agent_matches, elapsed_phrase, expand_wait_transcripts,
         failure_retry_scheduled, latest_user_request, overview_brief, overview_pane, parse_backend,
-        preferred_mcp_pane_id, recovered_agent, reply_failure_message, reply_snapshot,
-        request_reply_snapshot, same_prompt, select_closed_agent, simple_record,
+        preferred_mcp_pane_id, recovered_agent, reply_failure_message, reply_record,
+        reply_snapshot, request_reply_snapshot, same_prompt, select_closed_agent, simple_record,
         substantial_request, summary_sentence, task_label, transcript_text, valid_pane_id,
     };
     use serde_json::{Value, json};
@@ -4657,7 +4711,8 @@ mod tests {
     }
 
     /// A pager over a fixed transcript, newest page first, like ReadTranscript.
-    struct Pages(Vec<libslop::Record>, usize);
+    /// It counts the pages read and how many records they returned.
+    struct Pages(Vec<libslop::Record>, usize, usize);
 
     impl TranscriptPages for Pages {
         async fn page(
@@ -4667,6 +4722,12 @@ mod tests {
             limit: u64,
         ) -> Result<Vec<libslop::Record>, String> {
             self.1 += 1;
+            self.2 += self
+                .0
+                .iter()
+                .filter(|record| before.is_none_or(|before| record.cursor.unwrap() < before))
+                .count()
+                .min(limit as usize);
             let older = self
                 .0
                 .iter()
@@ -4703,30 +4764,213 @@ mod tests {
             "assistant",
             json!({"message": {"role": "assistant", "content": "done"}}),
         ));
-        let mut pages = Pages(records, 0);
+        let mut pages = Pages(records, 0, 0);
         let mut tail = TranscriptTail::new(Some(0));
         tail.refresh(&mut pages, "%86").await.unwrap();
-        assert_eq!(tail.records.len(), 614);
         assert_eq!(
             request_reply_snapshot(&tail.records, prompt)
                 .reply
                 .as_deref(),
             Some("done")
         );
+        // Only the prompt and the reply are held, not the 612 records between.
+        assert_eq!(tail.records.len(), 2);
 
-        // Later refreshes read only what is new.
-        pages
-            .0
-            .push(transcript(6150, "system", json!({"type": "system"})));
-        pages.1 = 0;
-        tail.refresh(&mut pages, "%86").await.unwrap();
-        assert_eq!(tail.records.len(), 615);
-        assert_eq!(pages.1, 1);
+        // Later refreshes read only what is new, in one small page, even when
+        // the records since the reply are not held.
+        for count in [20, 1] {
+            for _ in 0..count {
+                let cursor = pages.0.last().unwrap().cursor.unwrap() + 10;
+                pages
+                    .0
+                    .push(transcript(cursor, "system", json!({"type": "system"})));
+            }
+            (pages.1, pages.2) = (0, 0);
+            tail.refresh(&mut pages, "%86").await.unwrap();
+            assert_eq!(tail.records.len(), 2);
+        }
+        assert_eq!((pages.1, pages.2), (1, 8));
 
         // An empty transcript at send time (no cursor) admits every record.
         let mut tail = TranscriptTail::new(None);
         tail.refresh(&mut pages, "%86").await.unwrap();
-        assert_eq!(tail.records.len(), 616);
+        assert_eq!(
+            request_reply_snapshot(&tail.records, prompt)
+                .reply
+                .as_deref(),
+            Some("done")
+        );
+        assert_eq!(tail.records.len(), 2);
+    }
+
+    /// Pane %223 took screenshots for hours while 41 requests to it were
+    /// pending, and slopd-mcp held every screenshot once per request until
+    /// earlyoom killed it at 13.6 GB.
+    #[tokio::test]
+    async fn transcript_tail_holds_text_not_tool_output() {
+        let prompt = "play the next game";
+        let screenshot = "A".repeat(1 << 20);
+        let mut records = vec![transcript(
+            10,
+            "user",
+            json!({"type": "user", "message": {"role": "user", "content": prompt}}),
+        )];
+        for step in 0..20u64 {
+            let cursor = 100 + step * 10;
+            records.push(transcript(
+                cursor,
+                "assistant",
+                json!({"message": {"role": "assistant", "content": [{"type": "tool_use", "id": format!("t{step}"), "name": "Read", "input": {}}]}}),
+            ));
+            records.push(transcript(
+                cursor + 5,
+                "user",
+                json!({"type": "user", "toolUseResult": {"file": {"base64": screenshot}}, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": format!("t{step}"), "content": [{"type": "image", "source": {"type": "base64", "data": screenshot}}]}]}}),
+            ));
+        }
+        records.push(transcript(
+            400,
+            "assistant",
+            json!({"message": {"role": "assistant", "content": [{"type": "text", "text": "The game ran."}]}}),
+        ));
+        let mut pages = Pages(records, 0, 0);
+        let mut tail = TranscriptTail::new(Some(0));
+        tail.refresh(&mut pages, "%223").await.unwrap();
+        let held = tail
+            .records
+            .iter()
+            .map(|record| record.payload.to_string().len())
+            .sum::<usize>();
+        assert!(held < 1_000, "the tail holds {held} bytes of payload");
+        assert_eq!(
+            request_reply_snapshot(&tail.records, prompt)
+                .reply
+                .as_deref(),
+            Some("The game ran.")
+        );
+    }
+
+    /// `reply_record` drops and trims records without changing any reply.
+    #[test]
+    fn reply_records_keep_the_request_reply() {
+        let message = |event_type: &str, payload: Value| libslop::Record {
+            source: "transcript".into(),
+            event_type: event_type.into(),
+            pane_id: Some("%1".into()),
+            payload,
+            cursor: Some(1),
+        };
+        let failure = json!({
+            "error": {"message": "at capacity"},
+            "error_code": "server_overloaded",
+            "retryable": true,
+            "retry_scheduled": true,
+        });
+        let transcripts = [
+            vec![
+                transcript(
+                    1,
+                    "user",
+                    json!({"type": "user", "message": {"role": "user", "content":
+                    "\n\n<pasted_content id=\"32fb\">\nquestion\n</pasted_content id=\"32fb\">\n"}}),
+                ),
+                transcript(
+                    2,
+                    "assistant",
+                    json!({"message": {"role": "assistant", "content": [{"type": "thinking", "thinking": "..."}]}}),
+                ),
+                transcript(
+                    3,
+                    "assistant",
+                    json!({"message": {"role": "assistant", "content": [{"type": "text", "text": "Reading first."}]}}),
+                ),
+                transcript(
+                    4,
+                    "user",
+                    json!({"type": "user", "toolUseResult": {"stdout": "src"}, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "src"}]}}),
+                ),
+                transcript(
+                    5,
+                    "user",
+                    json!({"type": "user", "isMeta": true, "message": {"role": "user", "content": [{"type": "text", "text": "question"}]}}),
+                ),
+                transcript(
+                    6,
+                    "assistant",
+                    json!({"message": {"role": "assistant", "content": [{"type": "text", "text": "answer"}]}}),
+                ),
+                transcript(
+                    7,
+                    "user",
+                    json!({"type": "user", "message": {"role": "user", "content": "next question"}}),
+                ),
+                transcript(
+                    8,
+                    "assistant",
+                    json!({"message": {"role": "assistant", "content": "next answer"}}),
+                ),
+            ],
+            vec![
+                message("userMessage", json!({ "text": "question" })),
+                message(
+                    "agentMessage",
+                    json!({ "text": "working", "phase": "commentary" }),
+                ),
+                message("turn_failed", failure.clone()),
+                message("userMessage", json!({ "text": "continue" })),
+                message(
+                    "agentMessage",
+                    json!({ "text": "answer", "phase": "final_answer" }),
+                ),
+            ],
+            vec![
+                message("userMessage", json!({ "text": "question" })),
+                message("turn_failed", failure),
+            ],
+            vec![
+                message(
+                    "user_message_chunk",
+                    json!({ "params": { "update": { "content": { "text": "question" } } } }),
+                ),
+                message(
+                    "agent_message_chunk",
+                    json!({ "params": { "update": { "content": { "text": "an" } } } }),
+                ),
+                message(
+                    "agent_message_chunk",
+                    json!({ "params": { "update": { "content": { "text": "swer" } } } }),
+                ),
+                message("turn_completed", json!({})),
+            ],
+            vec![
+                message(
+                    "message",
+                    json!({ "role": "user", "parts": [{ "text": "question" }] }),
+                ),
+                message(
+                    "message",
+                    json!({ "role": "assistant", "parts": [{ "text": "answer" }] }),
+                ),
+            ],
+        ];
+        for records in transcripts {
+            let kept = records
+                .iter()
+                .cloned()
+                .filter_map(reply_record)
+                .collect::<Vec<_>>();
+            assert!(kept.len() <= records.len());
+            for prompt in ["question", "next question", "continue", "missing"] {
+                let full = request_reply_snapshot(&records, prompt);
+                let trimmed = request_reply_snapshot(&kept, prompt);
+                assert_eq!(full.reply, trimmed.reply, "{prompt}");
+                assert_eq!(
+                    full.explicit_complete, trimmed.explicit_complete,
+                    "{prompt}"
+                );
+                assert_eq!(full.failure, trimmed.failure, "{prompt}");
+            }
+        }
     }
 
     #[test]
