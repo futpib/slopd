@@ -3,7 +3,9 @@
 //! It reads the named hooks in `$HOME/.gemini/config/hooks.json`, sends
 //! camelCase payloads, and runs as a TUI that takes bracketed pastes plus
 //! Enter. As in agy 1.5.20, a lone Esc cancels a turn without a Stop hook.
-//! It records each launch in `$HOME/mock-agy-launches.jsonl`, and any
+//! Each conversation's steps go to agy's `transcript_full.jsonl` under
+//! `$HOME/.gemini/antigravity-cli/brain`. It records each launch in
+//! `$HOME/mock-agy-launches.jsonl`, and any
 //! hook whose stdout is not a JSON object in `$HOME/mock-agy-hook-errors`.
 //! It refuses to run with HOME set to the user's real home directory.
 
@@ -26,12 +28,39 @@ struct Agy {
 }
 
 impl Agy {
+    /// Where agy 1.5.20 keeps a conversation's transcript.
+    fn transcript(&self) -> PathBuf {
+        self.home
+            .join(".gemini/antigravity-cli/brain")
+            .join(&self.conversation)
+            .join(".system_generated/logs/transcript_full.jsonl")
+    }
+
+    /// Append one step to the transcript, in agy's shape.
+    fn step(&self, source: &str, kind: &str, content: &str) {
+        let path = self.transcript();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let steps = std::fs::read_to_string(&path)
+            .map(|text| text.lines().count())
+            .unwrap_or(0);
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .expect("open mock agy transcript");
+        let step = json!({
+            "step_index": steps, "source": source, "type": kind,
+            "status": "DONE", "content": content,
+        });
+        writeln!(file, "{step}").expect("write mock agy transcript");
+    }
+
     /// Run every enabled named hook's handlers for `event`, as agy does.
     fn fire(&self, event: &str, extra: Value) {
         let mut payload = json!({
             "conversationId": self.conversation,
             "workspacePaths": [self.cwd],
-            "transcriptPath": self.cwd.join(".gemini/antigravity-cli/transcript.jsonl"),
+            "transcriptPath": self.transcript(),
             "modelName": "mock-agy",
             "hookEventName": event,
             "cwd": self.cwd,
@@ -260,6 +289,11 @@ fn main() {
                     session_started = true;
                     agy.fire("SessionStart", json!({"lastUserInput": prompt}));
                 }
+                agy.step(
+                    "USER_EXPLICIT",
+                    "USER_INPUT",
+                    &format!("<USER_REQUEST>\n{prompt}\n</USER_REQUEST>"),
+                );
                 agy.fire(
                     "PreInvocation",
                     json!({"invocationNum": 0, "initialNumSteps": 0, "lastUserInput": prompt}),
@@ -285,6 +319,7 @@ fn main() {
                         };
                         print!("{reply}\r\n");
                         let _ = std::io::stdout().flush();
+                        agy.step("MODEL", "PLANNER_RESPONSE", &reply);
                         agy.fire("PostInvocation", json!({"invocationNum": 0}));
                         agy.stop("NO_TOOL_CALL", "");
                     }

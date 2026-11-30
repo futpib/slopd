@@ -1,20 +1,27 @@
-//! Antigravity CLI (`agy`) hook normalization.
+//! Antigravity CLI (`agy`) hook and transcript normalization.
 //!
 //! agy runs as a TUI in the pane. Its hooks (`~/.gemini/config/hooks.json`)
 //! send camelCase payloads and have no prompt-submit or permission hooks, so
-//! slopd reads turn state from model invocations and from `Stop`.
+//! slopd reads turn state from model invocations and from `Stop`. Each hook
+//! names the conversation's `transcript_full.jsonl`, which slopd tails.
 
 use serde_json::Value;
 
 /// Map an agy hook into slopd's hook vocabulary. The payload keeps agy's own
-/// fields and gains `session_id` (agy's `conversationId`). `Stop` becomes
+/// fields and gains `session_id` (agy's `conversationId`) and
+/// `transcript_path` (its `transcriptPath`). `Stop` becomes
 /// `Stop`, `StopFailure` or `StopCancelled` by its `terminationReason`; a
 /// failure also gets `error_code`, the lowercased reason.
 pub fn normalize_hook(event: String, mut payload: Value) -> (String, Value) {
-    if let Some(object) = payload.as_object_mut()
-        && let Some(conversation) = object.get("conversationId").cloned()
-    {
-        object.insert("session_id".to_string(), conversation);
+    if let Some(object) = payload.as_object_mut() {
+        for (agy_key, key) in [
+            ("conversationId", "session_id"),
+            ("transcriptPath", "transcript_path"),
+        ] {
+            if let Some(value) = object.get(agy_key).cloned() {
+                object.insert(key.to_string(), value);
+            }
+        }
     }
     if event != "Stop" {
         return (event, payload);
@@ -54,6 +61,39 @@ fn stop_event(reason: &str, errored: bool) -> &'static str {
         "" if errored => "StopFailure",
         _ => "Stop",
     }
+}
+
+/// Decode one step of agy's transcript. A `USER_INPUT` step becomes `user`
+/// with the prompt in `text`, unwrapped from agy's `<USER_REQUEST>` tags; a
+/// `PLANNER_RESPONSE` with content becomes `assistant` with that `text`. Other
+/// steps keep agy's step type and payload.
+pub fn transcript_record(record: &Value) -> Option<(String, Value)> {
+    let kind = record.get("type")?.as_str()?;
+    let content = record.get("content").and_then(Value::as_str);
+    let (event, text) = match (kind, content) {
+        ("USER_INPUT", Some(content)) => ("user", user_request(content)),
+        ("PLANNER_RESPONSE", Some(content)) if !content.trim().is_empty() => {
+            ("assistant", content.to_string())
+        }
+        _ => return Some((kind.to_string(), record.clone())),
+    };
+    let mut payload = record.clone();
+    payload
+        .as_object_mut()?
+        .insert("text".to_string(), Value::String(text));
+    Some((event.to_string(), payload))
+}
+
+fn user_request(content: &str) -> String {
+    const OPEN: &str = "<USER_REQUEST>";
+    const CLOSE: &str = "</USER_REQUEST>";
+    content
+        .find(OPEN)
+        .map(|start| &content[start + OPEN.len()..])
+        .and_then(|rest| rest.find(CLOSE).map(|end| &rest[..end]))
+        .unwrap_or(content)
+        .trim()
+        .to_string()
 }
 
 /// The conversation an agy launch resumes: `-r <id>`, `--resume <id>` or
@@ -102,10 +142,33 @@ mod tests {
         assert_eq!(event, "SessionStart");
         assert_eq!(payload["session_id"], "c1");
         assert_eq!(payload["conversationId"], "c1");
-        assert!(
-            payload.get("transcript_path").is_none(),
-            "agy transcripts are not tailed yet"
-        );
+        assert_eq!(payload["transcript_path"], "/t.jsonl");
+    }
+
+    #[test]
+    fn transcript_steps_become_user_and_assistant_text() {
+        // Shapes as written by agy 1.5.20 in transcript_full.jsonl.
+        let (event, payload) = transcript_record(&json!({
+            "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+            "content": "<USER_REQUEST>\nReply with the single word: pong\n</USER_REQUEST>"
+        }))
+        .unwrap();
+        assert_eq!(event, "user");
+        assert_eq!(payload["text"], "Reply with the single word: pong");
+        let (event, payload) = transcript_record(&json!({
+            "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "model": "gemini-4-neon-low", "content": "pong"
+        }))
+        .unwrap();
+        assert_eq!(event, "assistant");
+        assert_eq!(payload["text"], "pong");
+        assert_eq!(payload["model"], "gemini-4-neon-low");
+        let (event, _) =
+            transcript_record(&json!({"type": "PLANNER_RESPONSE", "content": ""})).unwrap();
+        assert_eq!(event, "PLANNER_RESPONSE");
+        let (event, _) = transcript_record(&json!({"type": "RUN_COMMAND"})).unwrap();
+        assert_eq!(event, "RUN_COMMAND");
+        assert!(transcript_record(&json!({"step_index": 3})).is_none());
     }
 
     #[test]

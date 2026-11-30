@@ -19511,6 +19511,27 @@ fn agy_mock_run_send_interrupt_resume_restore_and_unsupported_paths() {
     let info = ps.iter().find(|pane| pane.pane_id == source).unwrap();
     assert_eq!(info.session_id.as_deref(), Some(conversation.as_str()));
 
+    // The reply reads back from agy's transcript.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let records = loop {
+        let page: serde_json::Value =
+            serde_json::from_slice(&env.slopctl(&["transcript", &source, "--limit", "2"]).stdout)
+                .unwrap();
+        let records = page["records"].as_array().unwrap().clone();
+        if records.len() == 2 {
+            break records;
+        }
+        assert!(Instant::now() < deadline, "agy transcript not read: {page}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(records[0]["event_type"], "user");
+    assert_eq!(records[0]["payload"]["text"], "hello mock agy");
+    assert_eq!(records[1]["event_type"], "assistant");
+    assert_eq!(
+        records[1]["payload"]["text"],
+        "mock response: hello mock agy"
+    );
+
     // PreToolUse is tool use; Esc cancels and the cancel makes it ready.
     assert!(
         env.slopctl(&["send", &source, "::mock tool"])

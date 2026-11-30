@@ -376,6 +376,12 @@ fn reduce_pane_state(
             }
         }
 
+        // agy's state comes from its hooks; its transcript only carries text.
+        PaneStateEvent::TranscriptRecord {
+            backend: libslop::Backend::Agy,
+            ..
+        } => None,
+
         PaneStateEvent::TranscriptRecord {
             backend: libslop::Backend::Grok,
             record,
@@ -2187,7 +2193,7 @@ fn decode_transcript_record(
         )),
         libslop::Backend::Opencode => None,
         libslop::Backend::Grok => grok::decode_record(record),
-        libslop::Backend::Agy => None,
+        libslop::Backend::Agy => agy::transcript_record(record),
     }
 }
 
