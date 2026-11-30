@@ -170,6 +170,9 @@ fn main() {
         std::process::exit(2);
     }
     let (args, resume) = launch_args();
+    // Like agy, start a conversation (and fire SessionStart) only at the first
+    // prompt; a resumed conversation fires none.
+    let mut session_started = resume.is_some();
     let cwd = std::env::current_dir().unwrap();
     let conversation = resume.unwrap_or_else(|| format!("mock-agy-{}", uuid::Uuid::new_v4()));
     let hooks_path = home.join(".gemini/config/hooks.json");
@@ -207,8 +210,6 @@ fn main() {
     stdout.write_all(b"\x1b[?2004h").unwrap();
     println!("mock agy conversation: {}\r", agy.conversation);
     stdout.flush().unwrap();
-    // Ready only once the composer takes bracketed pastes.
-    agy.fire("SessionStart", json!({}));
 
     let mut line = Vec::new();
     let mut active = false;
@@ -256,6 +257,10 @@ fn main() {
                         break;
                     }
                 };
+                if !session_started {
+                    session_started = true;
+                    agy.fire("SessionStart", json!({"lastUserInput": prompt}));
+                }
                 agy.fire(
                     "PreInvocation",
                     json!({"invocationNum": 0, "initialNumSteps": 0, "lastUserInput": prompt}),

@@ -19499,12 +19499,17 @@ fn agy_mock_run_send_interrupt_resume_restore_and_unsupported_paths() {
         serde_json::from_slice(&env.slopctl(&["ps", "--json"]).stdout).unwrap();
     let info = ps.iter().find(|pane| pane.pane_id == source).unwrap();
     assert_eq!(info.backend, libslop::Backend::Agy);
-    assert_eq!(info.session_id.as_deref(), Some(conversation.as_str()));
+    // agy starts the conversation, and fires SessionStart, at the first prompt.
+    assert_eq!(info.session_id, None);
 
     // Paste plus Enter, confirmed by PreInvocation; Stop makes it ready.
     let send = env.slopctl(&["send", &source, "hello mock agy"]);
     assert!(send.status.success(), "agy send failed: {send:?}");
     wait_state(&source, libslop::PaneDetailedState::Ready, "normal stop");
+    let ps: Vec<libslop::PaneInfo> =
+        serde_json::from_slice(&env.slopctl(&["ps", "--json"]).stdout).unwrap();
+    let info = ps.iter().find(|pane| pane.pane_id == source).unwrap();
+    assert_eq!(info.session_id.as_deref(), Some(conversation.as_str()));
 
     // PreToolUse is tool use; Esc cancels and the cancel makes it ready.
     assert!(
@@ -19616,6 +19621,11 @@ fn agy_mock_run_send_interrupt_resume_restore_and_unsupported_paths() {
     );
     let resumed = String::from_utf8_lossy(&resumed.stdout).trim().to_string();
     assert_eq!(launches().pop().unwrap()["conversationId"], conversation);
+    let ps: Vec<libslop::PaneInfo> =
+        serde_json::from_slice(&env.slopctl(&["ps", "--json"]).stdout).unwrap();
+    let info = ps.iter().find(|pane| pane.pane_id == resumed).unwrap();
+    assert_eq!(info.session_id.as_deref(), Some(conversation.as_str()));
+    assert_eq!(info.detailed_state, libslop::PaneDetailedState::Ready);
     assert!(env.slopctl(&["kill", &resumed]).status.success());
 
     // A slopd restart keeps the pane working.

@@ -5471,12 +5471,15 @@ async fn restore_panes(
             let _ = tmux_set_pane_option(config, &new_id, &opt, "1").await;
         }
 
-        // A resumed Codex TUI is usable as soon as its history is rendered, but
-        // (like a fresh/forked TUI) does not fire SessionStart until the next
-        // prompt. Mark it ready now so send can cause that hook. Claude still
-        // uses SessionStart as its boot authority; OpenCode's HTTP driver owns
-        // its initial state and may already have advanced it.
-        if resolved.backend == libslop::Backend::Codex {
+        // A resumed Codex or agy TUI is usable as soon as its history is
+        // rendered, but (like a fresh/forked TUI) does not fire SessionStart
+        // until the next prompt. Mark it ready now so send can cause that hook.
+        // Claude still uses SessionStart as its boot authority; OpenCode's HTTP
+        // driver owns its initial state and may already have advanced it.
+        if matches!(
+            resolved.backend,
+            libslop::Backend::Codex | libslop::Backend::Agy
+        ) {
             let current = panes
                 .get_or_insert(&new_id)
                 .detailed_state
@@ -6990,10 +6993,24 @@ async fn handle_request(
                                 "agy",
                             )
                             .await;
-                            // The pane stays booting until agy's SessionStart.
                             let pane_state = panes.get_or_insert(&pane_id);
                             if matches!(pane_state.runtime(), PaneRuntime::Unbound(_)) {
                                 pane_state.set_runtime(PaneRuntime::Agy(AgyState));
+                            }
+                            // agy fires SessionStart only when the first prompt
+                            // starts a conversation, so waiting for it would keep
+                            // the pane booting and block every send.
+                            let current = pane_state.detailed_state.lock().unwrap().clone();
+                            if current == libslop::PaneDetailedState::BootingUp {
+                                set_pane_detailed_state(
+                                    config,
+                                    &pane_id,
+                                    &libslop::PaneDetailedState::Ready,
+                                    Some(&current),
+                                    event_tx,
+                                    panes,
+                                )
+                                .await;
                             }
                         }
                     }
