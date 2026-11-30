@@ -7600,6 +7600,28 @@ async fn handle_request(
                         message: e.to_string(),
                     };
                 }
+                // agy 1.5.20 cancels the turn on Escape without firing Stop, so
+                // nothing else would return the pane to ready. A later hook still
+                // corrects the state if the turn kept running.
+                if state.runtime().backend() == libslop::Backend::Agy {
+                    let current = state.detailed_state.lock().unwrap().clone();
+                    if matches!(
+                        current,
+                        libslop::PaneDetailedState::BusyProcessing
+                            | libslop::PaneDetailedState::BusyToolUse
+                            | libslop::PaneDetailedState::BusySubagent
+                    ) {
+                        set_pane_detailed_state(
+                            config,
+                            &pane_id,
+                            &libslop::PaneDetailedState::Ready,
+                            Some(&current),
+                            event_tx,
+                            panes,
+                        )
+                        .await;
+                    }
+                }
             } else if let Err(e) = send_interrupt_keys(config, &pane_id).await {
                 return e;
             }

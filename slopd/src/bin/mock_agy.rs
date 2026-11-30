@@ -2,7 +2,8 @@
 //!
 //! It reads the named hooks in `$HOME/.gemini/config/hooks.json`, sends
 //! camelCase payloads, and runs as a TUI that takes bracketed pastes plus
-//! Enter. It records each launch in `$HOME/mock-agy-launches.jsonl`, and any
+//! Enter. As in agy 1.5.20, a lone Esc cancels a turn without a Stop hook.
+//! It records each launch in `$HOME/mock-agy-launches.jsonl`, and any
 //! hook whose stdout is not a JSON object in `$HOME/mock-agy-hook-errors`.
 //! It refuses to run with HOME set to the user's real home directory.
 
@@ -236,10 +237,8 @@ fn main() {
                 match marker.as_slice() {
                     b"[200~" => pasting = true,
                     b"[201~" => pasting = false,
-                    _ if active => {
-                        active = false;
-                        agy.stop("USER_CANCELED", "");
-                    }
+                    // agy cancels the turn without firing Stop.
+                    _ if active => active = false,
                     _ => {}
                 }
             }
