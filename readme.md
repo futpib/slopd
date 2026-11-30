@@ -1417,11 +1417,12 @@ backend = "agy"
 Google's terms allow agy accounts in slopd only with an API key or a Google
 Cloud project. A consumer Google sign-in may not be driven by another agent.
 
-agy asks whether to trust each new folder, and asks again even with
-`--dangerously-skip-permissions`. slopd never answers for you: a send to a pane
-showing that question fails with an error. Answer it in the pane, or trust the
-folder for one session with
-`slopctl run --backend agy -- --settings '{"trustedWorkspaces":["<dir>"]}'`.
+Like Claude and Codex panes with their bypass flags, agy panes run unattended.
+slopd launches agy with `--dangerously-skip-permissions` and a session-only
+`--settings` that trusts the pane's folder (`trustedWorkspaces`; agy never
+saves `--settings`), so neither the folder-trust question nor a permission
+prompt appears. A `--settings` JSON object passed after `--` keeps its keys and
+gains the folder.
 
 slopd writes one named hook, `slopd`, into `~/.gemini/config/hooks.json`. The
 Antigravity IDE reads the same file. Each hook runs `slopctl hook --backend agy
