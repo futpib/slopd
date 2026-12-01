@@ -15,8 +15,10 @@ mod mcp;
 mod opencode;
 mod opencode_v2;
 mod pools;
+mod provider;
 mod tmux_focus;
 use backend::*;
+use provider::ProviderManager;
 
 // Capture before a package upgrade replaces the running binary. On Linux,
 // current_exe() would then append " (deleted)", which cannot launch a pane.
@@ -3877,6 +3879,9 @@ async fn main() {
     let listener = UnixListener::bind(&socket_path).unwrap();
     info!("listening on {}", socket_path.display());
 
+    let providers = ProviderManager::new((*event_tx).clone());
+    providers.reconcile_config(&config).await;
+
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .expect("failed to install SIGTERM handler");
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
@@ -3965,7 +3970,7 @@ async fn main() {
                 let (stream, _addr) = result.unwrap();
                 debug!("accepted connection");
                 let config_snapshot = config_rx.borrow().clone();
-                tokio::spawn(handle_connection(stream, start_time, config_snapshot, panes.clone(), managed_panes.clone(), event_tx.clone(), pane_registered.clone(), session_lock.clone(), config_generation.clone(), pending_restore.clone(), hook_log.clone(), lifecycle.clone(), leases.clone()));
+                tokio::spawn(handle_connection(stream, start_time, config_snapshot, panes.clone(), managed_panes.clone(), event_tx.clone(), pane_registered.clone(), session_lock.clone(), config_generation.clone(), pending_restore.clone(), hook_log.clone(), lifecycle.clone(), leases.clone(), providers.clone()));
             }
             _ = sigterm.recv() => {
                 info!("received SIGTERM, shutting down");
@@ -3992,7 +3997,9 @@ async fn main() {
                             );
                         }
                         apply_overrides(&mut new_config);
-                        let _ = config_tx.send(Arc::new(new_config));
+                        let new_config = Arc::new(new_config);
+                        providers.reconcile_config(&new_config).await;
+                        let _ = config_tx.send(new_config);
                         let new_gen = config_generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                         info!("reloaded config from {} (generation {})", path.display(), new_gen);
                     }
@@ -4003,6 +4010,8 @@ async fn main() {
             }
         }
     }
+
+    providers.shutdown().await;
 
     // Final auto-backup on clean shutdown, so the checkpoint reflects the very
     // latest pane set rather than being up to interval_secs stale. Runs only
@@ -4120,6 +4129,7 @@ async fn handle_connection(
     hook_log: HookLog,
     lifecycle: LifecycleJournal,
     leases: LeaseRegistry,
+    providers: Arc<ProviderManager>,
 ) {
     let (reader, writer) = stream.into_split();
     let writer = Arc::new(Mutex::new(writer));
@@ -4192,27 +4202,52 @@ async fn handle_connection(
                 // Step 1: Subscribe to broadcast FIRST to avoid gaps.
                 let rx = event_tx.subscribe();
 
-                // Step 2: Read last N records from the transcript file on disk.
-                let pane_state = panes.get(&pane_id);
-                let transcript_path = pane_state
-                    .as_ref()
-                    .and_then(|state| state.transcript_path.lock().unwrap().clone());
-                let backend = pane_state
-                    .map(|state| state.runtime().backend())
-                    .unwrap_or(libslop::Backend::Claude);
+                let (replay_records, file_end_offset) = if let Some((provider, ext_id)) =
+                    libslop::parse_provider_pane_id(&pane_id)
+                {
+                    let records = match providers.read_transcript(provider, ext_id, None, last_n).await {
+                        Ok(records) => records,
+                        Err(err) => {
+                            warn!("failed to read provider transcript for replay: {}", err);
+                            Vec::new()
+                        }
+                    };
+                    let max_cursor = records.iter().filter_map(|r| r.cursor).max().unwrap_or(0);
+                    (records, max_cursor)
+                } else {
+                    // Step 2: Read last N records from the transcript file on disk.
+                    let pane_state = panes.get(&pane_id);
+                    let transcript_path = pane_state
+                        .as_ref()
+                        .and_then(|state| state.transcript_path.lock().unwrap().clone());
+                    let backend = pane_state
+                        .map(|state| state.runtime().backend())
+                        .unwrap_or(libslop::Backend::Claude);
 
-                let (records, file_end_offset) = match transcript_path {
-                    Some(ref path) => {
-                        let path = std::path::PathBuf::from(path);
-                        match read_transcript_tail(&path, last_n, backend).await {
-                            Ok((records, file_len)) => (records, file_len),
-                            Err(e) => {
-                                warn!("failed to read transcript for replay: {}", e);
-                                (vec![], 0)
+                    let (raw_records, file_len) = match transcript_path {
+                        Some(ref path) => {
+                            let path = std::path::PathBuf::from(path);
+                            match read_transcript_tail(&path, last_n, backend).await {
+                                Ok((records, file_len)) => (records, file_len),
+                                Err(e) => {
+                                    warn!("failed to read transcript for replay: {}", e);
+                                    (vec![], 0)
+                                }
                             }
                         }
-                    }
-                    None => (vec![], 0),
+                        None => (vec![], 0),
+                    };
+                    let records = raw_records
+                        .into_iter()
+                        .map(|(cursor, event_type, payload)| libslop::Record {
+                            cursor: Some(cursor),
+                            source: "transcript".to_string(),
+                            event_type,
+                            pane_id: Some(pane_id.clone()),
+                            payload,
+                        })
+                        .collect();
+                    (records, file_len)
                 };
 
                 // Step 3: Send Subscribed confirmation.
@@ -4224,14 +4259,7 @@ async fn handle_connection(
                 }
 
                 // Step 4: Send replayed records.
-                for (cursor, event_type, payload) in &records {
-                    let record = libslop::Record {
-                        cursor: Some(*cursor),
-                        source: "transcript".to_string(),
-                        event_type: event_type.clone(),
-                        pane_id: Some(pane_id.clone()),
-                        payload: payload.clone(),
-                    };
+                for record in replay_records {
                     if write_response(&writer, req.id, libslop::ResponseBody::Record(record))
                         .await
                         .is_err()
@@ -4314,6 +4342,7 @@ async fn handle_connection(
                     &hook_log,
                     &lifecycle,
                     &leases,
+                    &providers,
                 )
                 .await;
                 if write_response(&writer, req.id, body).await.is_err() {
@@ -5767,6 +5796,7 @@ async fn handle_request(
     hook_log: &HookLog,
     lifecycle: &LifecycleJournal,
     leases: &LeaseRegistry,
+    providers: &Arc<ProviderManager>,
 ) -> libslop::ResponseBody {
     match body {
         libslop::RequestBody::SelectAccountPool {
@@ -5820,6 +5850,12 @@ async fn handle_request(
         }
 
         libslop::RequestBody::Kill { pane_id } => {
+            if let Some((provider, ext_id)) = libslop::parse_provider_pane_id(&pane_id) {
+                return match providers.close(provider, ext_id).await {
+                    Ok(()) => libslop::ResponseBody::Kill { pane_id },
+                    Err(message) => libslop::ResponseBody::Error { message },
+                };
+            }
             match kill_managed_pane(
                 config,
                 panes,
@@ -6263,6 +6299,19 @@ async fn handle_request(
             env,
             extra_args,
         } => {
+            if let Some((provider, ext_id)) = libslop::parse_provider_pane_id(&pane_id) {
+                let working_dir = start_directory.map(|p| p.display().to_string());
+                return match providers
+                    .fork(provider, ext_id, account, working_dir, extra_args, env)
+                    .await
+                {
+                    Ok((pane_id, session_id)) => libslop::ResponseBody::Forked {
+                        pane_id,
+                        session_id,
+                    },
+                    Err(message) => libslop::ResponseBody::Error { message },
+                };
+            }
             if !managed_panes.contains(&pane_id) {
                 return libslop::ResponseBody::Error {
                     message: format!("pane {} is not managed by slopd", pane_id),
@@ -6466,6 +6515,7 @@ async fn handle_request(
                 hook_log,
                 lifecycle,
                 leases,
+                providers,
             ))
             .await
             {
@@ -6537,6 +6587,20 @@ async fn handle_request(
                 }
                 Err(message) => return libslop::ResponseBody::Error { message },
             };
+            if let Some(provider_name) = resolved.provider.as_deref() {
+                let start_params = libslop::provider::StartParams {
+                    account: resolved.name,
+                    backend: resolved.backend,
+                    parent_id: parent_pane_id,
+                    working_dir: start_directory.map(|p| p.display().to_string()),
+                    extra_args,
+                    env,
+                };
+                return match providers.start(provider_name, start_params).await {
+                    Ok(pane_id) => libslop::ResponseBody::Run { pane_id },
+                    Err(message) => libslop::ResponseBody::Error { message },
+                };
+            }
             // Inject hooks into the backend-specific config file the pane reads.
             if resolved.backend.uses_injected_hooks() {
                 let hook_path = config.resolved_hook_path(&resolved);
@@ -7131,6 +7195,15 @@ async fn handle_request(
             timeout_secs,
             interrupt,
         } => {
+            if let Some((provider, ext_id)) = libslop::parse_provider_pane_id(&pane_id) {
+                return match providers
+                    .send(provider, ext_id, prompt, timeout_secs, interrupt)
+                    .await
+                {
+                    Ok(()) => libslop::ResponseBody::Sent { pane_id },
+                    Err(message) => libslop::ResponseBody::Error { message },
+                };
+            }
             if !managed_panes.contains(&pane_id) {
                 return libslop::ResponseBody::Error {
                     message: format!("pane {} is not managed by slopd", pane_id),
@@ -7591,6 +7664,12 @@ async fn handle_request(
         }
 
         libslop::RequestBody::Interrupt { pane_id } => {
+            if let Some((provider, ext_id)) = libslop::parse_provider_pane_id(&pane_id) {
+                return match providers.interrupt(provider, ext_id).await {
+                    Ok(()) => libslop::ResponseBody::Interrupted { pane_id },
+                    Err(message) => libslop::ResponseBody::Error { message },
+                };
+            }
             if !managed_panes.contains(&pane_id) {
                 return libslop::ResponseBody::Error {
                     message: format!("pane {} is not managed by slopd", pane_id),
@@ -7654,6 +7733,13 @@ async fn handle_request(
             tag,
             remove,
         } => {
+            if let Some((provider, ext_id)) = libslop::parse_provider_pane_id(&pane_id) {
+                return match providers.tag(provider, ext_id, &tag, remove).await {
+                    Ok(()) if remove => libslop::ResponseBody::Untagged { pane_id, tag },
+                    Ok(()) => libslop::ResponseBody::Tagged { pane_id, tag },
+                    Err(message) => libslop::ResponseBody::Error { message },
+                };
+            }
             if !managed_panes.contains(&pane_id) {
                 return libslop::ResponseBody::Error {
                     message: format!("pane {} is not managed by slopd", pane_id),
@@ -7700,6 +7786,12 @@ async fn handle_request(
         }
 
         libslop::RequestBody::Tags { pane_id } => {
+            if let Some((provider, ext_id)) = libslop::parse_provider_pane_id(&pane_id) {
+                return match providers.tags(provider, ext_id).await {
+                    Ok(tags) => libslop::ResponseBody::Tags { pane_id, tags },
+                    Err(message) => libslop::ResponseBody::Error { message },
+                };
+            }
             let output = tmux(config)
                 .args(["show-options", "-t", &pane_id, "-p"])
                 .output()
@@ -7866,8 +7958,9 @@ async fn handle_request(
         }
 
         libslop::RequestBody::Ps => {
+            let provider_panes = providers.list_all_panes().await;
             match list_panes(config, managed_panes).await {
-                Ok(pane_infos) => {
+                Ok(mut pane_infos) => {
                     // Opportunistically refresh each pane's identity snapshot from
                     // this fresh listing — the pane title (which only tmux knows,
                     // set by the agent after spawn) and a session-id/cwd backstop.
@@ -7889,6 +7982,7 @@ async fn handle_request(
                             id.tags = info.tags.clone();
                         }
                     }
+                    pane_infos.extend(provider_panes);
                     libslop::ResponseBody::Ps { panes: pane_infos }
                 }
                 Err(e) => libslop::ResponseBody::Error { message: e },
@@ -7951,15 +8045,41 @@ async fn handle_request(
             limit,
             filter,
             cursor,
-        } => match lifecycle.graveyard_page(boot, limit, &filter, cursor.as_deref()) {
-            Ok((entries, next_cursor)) => libslop::ResponseBody::Graveyard {
-                entries,
-                next_cursor,
-            },
-            Err(message) => libslop::ResponseBody::Error { message },
-        },
+        } => {
+            let include_providers = boot.is_none() && cursor.is_none();
+            let provider_entries = if include_providers {
+                providers.list_closed_all(limit, &filter).await
+            } else {
+                Vec::new()
+            };
+            match lifecycle.graveyard_page(boot, limit, &filter, cursor.as_deref()) {
+                Ok((mut entries, next_cursor)) => {
+                    if !provider_entries.is_empty() {
+                        entries.extend(provider_entries);
+                        entries.sort_by(|a, b| b.destroyed_at.cmp(&a.destroyed_at));
+                        if next_cursor.is_none() && entries.len() > limit {
+                            entries.truncate(limit);
+                        }
+                    }
+                    libslop::ResponseBody::Graveyard {
+                        entries,
+                        next_cursor,
+                    }
+                }
+                Err(message) => libslop::ResponseBody::Error { message },
+            }
+        }
 
         libslop::RequestBody::Revive { target, boot, env } => {
+            if let Some((provider, ext_target)) = target
+                .as_deref()
+                .and_then(libslop::parse_provider_pane_id)
+            {
+                return match providers.recover(provider, ext_target, env).await {
+                    Ok((pane_id, grave_id)) => libslop::ResponseBody::Revived { pane_id, grave_id },
+                    Err(message) => libslop::ResponseBody::Error { message },
+                };
+            }
             if let Err(message) =
                 refresh_or_recreate_lifecycle_generation(config, session_lock, lifecycle).await
             {
@@ -8032,6 +8152,15 @@ async fn handle_request(
             before_cursor,
             limit,
         } => {
+            if let Some((provider, ext_id)) = libslop::parse_provider_pane_id(&pane_id) {
+                return match providers
+                    .read_transcript(provider, ext_id, before_cursor, limit)
+                    .await
+                {
+                    Ok(records) => libslop::ResponseBody::TranscriptPage { records },
+                    Err(message) => libslop::ResponseBody::Error { message },
+                };
+            }
             if !managed_panes.contains(&pane_id) {
                 return libslop::ResponseBody::Error {
                     message: format!("pane {} is not managed by slopd", pane_id),
