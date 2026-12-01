@@ -687,15 +687,9 @@ impl SlopdMcp {
                 "Choose exactly one of request_id, nonempty pane_ids, or all_agents=true",
             ));
         }
-        if pane_ids.len() > 100
-            || pane_ids.iter().any(|id| {
-                !id.strip_prefix('%').is_some_and(|digits| {
-                    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-                })
-            })
-        {
+        if pane_ids.len() > 100 || pane_ids.iter().any(|id| !libslop::is_valid_pane_id(id)) {
             return Err(invalid_argument(
-                "pane_ids must contain at most 100 exact pane IDs such as %30",
+                "pane_ids must contain at most 100 exact pane IDs such as %30 or vm:worker-1",
             ));
         }
         let mut events = optional_string_array(arguments, "events")?;
@@ -1081,7 +1075,7 @@ impl SlopdMcp {
             return Err(actionable_invalid_params(
                 "invalid_pane_id",
                 format!(
-                    "Invalid pane_id {pane_id:?}. Expected exactly \"%<digits>\", for example \"%170\". Copy grave_id or pane_id unchanged from list_closed_agents."
+                    "Invalid pane_id {pane_id:?}. Expected \"%<digits>\" (such as \"%170\") or \"<provider>:<id>\" (such as \"vm:worker-1\"). Copy grave_id or pane_id unchanged from list_closed_agents."
                 ),
                 Some("list_closed_agents"),
                 Vec::new(),
@@ -4492,9 +4486,7 @@ fn reject_unknown_arguments(
 }
 
 fn valid_pane_id(pane_id: &str) -> bool {
-    pane_id.strip_prefix('%').is_some_and(|digits| {
-        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
-    })
+    libslop::is_valid_pane_id(pane_id)
 }
 
 fn value_type(value: &Value) -> &'static str {

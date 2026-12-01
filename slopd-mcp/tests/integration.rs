@@ -508,7 +508,7 @@ async fn lists_supervisor_tools_and_requires_bearer() {
         .unwrap();
     assert_eq!(
         send["inputSchema"]["properties"]["pane_id"]["pattern"],
-        "^%[0-9]+$"
+        "^(%[0-9]+|[a-z0-9][a-z0-9_-]*:[^\\s:]+)$"
     );
     assert!(
         send["description"]

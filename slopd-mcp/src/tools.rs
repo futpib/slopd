@@ -80,7 +80,7 @@ pub fn all() -> Vec<Tool> {
                 "type": "object",
                 "properties": {
                     "window_id": { "type": "string", "pattern": "^@[0-9]+$", "description": "tmux window ID, for example @12." },
-                    "pane_id": pane_id_schema()
+                    "pane_id": tmux_pane_id_schema()
                 },
                 "anyOf": [{ "required": ["window_id"] }, { "required": ["pane_id"] }],
                 "additionalProperties": false
@@ -172,8 +172,8 @@ pub fn all() -> Vec<Tool> {
                     "grave_id": { "type": "string", "minLength": 1, "description": "From list_closed_agents." },
                     "pane_id": {
                         "type": "string",
-                        "pattern": "^%[0-9]+$",
-                        "description": "The pane_id the agent had. tmux reuses pane IDs, so this picks the agent closed there most recently."
+                        "pattern": PANE_ID_PATTERN,
+                        "description": "The pane_id the agent had (for example %146 or vm:worker-1). tmux reuses pane IDs, so this picks the agent closed there most recently."
                     }
                 },
                 "anyOf": [{ "required": ["grave_id"] }, { "required": ["pane_id"] }],
@@ -424,7 +424,7 @@ fn output_schema(name: &str) -> Value {
         "switch_tmux_focus" => json!({
             "session_id": { "type": "string", "pattern": "^\\$[0-9]+$" },
             "window_id": { "type": "string", "pattern": "^@[0-9]+$" },
-            "pane_id": pane_id_schema()
+            "pane_id": tmux_pane_id_schema()
         }),
         "configure_notifications" => json!({
             "watch_id": { "type": "string" },
@@ -502,8 +502,8 @@ fn output_schema(name: &str) -> Value {
             "more": { "type": "boolean", "description": "More recoverable agents exist beyond limit." }
         }),
         "recover_agent" => json!({
-            "pane_id": { "type": "string", "pattern": "^%[0-9]+$", "description": "The live pane now holding the agent." },
-            "recovered_from_pane_id": { "type": "string", "pattern": "^%[0-9]+$", "description": "The pane_id the agent had before it closed." },
+            "pane_id": { "type": "string", "pattern": PANE_ID_PATTERN, "description": "The live pane now holding the agent." },
+            "recovered_from_pane_id": { "type": "string", "pattern": PANE_ID_PATTERN, "description": "The pane_id the agent had before it closed." },
             "grave_id": { "type": "string" },
             "title": { "type": ["string", "null"] },
             "backend": backend_schema(),
@@ -666,7 +666,7 @@ pub(crate) fn closed_agent_schema() -> Value {
         "type": "object",
         "properties": {
             "grave_id": { "type": "string", "description": "Reopens the agent with recover_agent." },
-            "pane_id": { "type": "string", "pattern": "^%[0-9]+$", "description": "The pane_id the agent had; that pane is gone." },
+            "pane_id": { "type": "string", "pattern": PANE_ID_PATTERN, "description": "The pane_id the agent had; that pane is gone." },
             "title": { "type": ["string", "null"] },
             "backend": backend_schema(),
             "account": { "type": "string" },
@@ -753,11 +753,21 @@ fn pane_schema() -> Value {
     })
 }
 
-fn pane_id_schema() -> Value {
+const PANE_ID_PATTERN: &str = "^(%[0-9]+|[a-z0-9][a-z0-9_-]*:[^\\s:]+)$";
+
+fn tmux_pane_id_schema() -> Value {
     json!({
         "type": "string",
         "pattern": "^%[0-9]+$",
-        "description": "Pane ID with its leading %, for example %146."
+        "description": "tmux pane ID with its leading %, for example %146."
+    })
+}
+
+fn pane_id_schema() -> Value {
+    json!({
+        "type": "string",
+        "pattern": PANE_ID_PATTERN,
+        "description": "Pane ID: a tmux ID such as %146 or a provider ID such as vm:worker-1."
     })
 }
 

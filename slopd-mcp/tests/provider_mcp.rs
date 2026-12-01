@@ -1,0 +1,415 @@
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use futures_util::StreamExt;
+use libsloptest::{TestEnv, build_bin, kill_slopd};
+use serde_json::{Value, json};
+use slopd_mcp::{ServeConfig, default_allowed_hosts, serve};
+use tokio::net::TcpListener;
+
+const MOCK_PROVIDER: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+sessions = {
+    "aab-1428": {
+        "id": "aab-1428",
+        "created_at": 1700000000,
+        "last_active": 1700000100,
+        "session_id": "sess-aab-1428",
+        "tags": ["slopd-mcp", "vm"],
+        "state": "awaiting_input",
+        "detailed_state": "awaiting_input_elicitation",
+        "working_dir": "/home/claude/archive",
+        "account": "vm",
+        "backend": "claude",
+        "title": "vm: AAB-1428 missing cover",
+    }
+}
+closed = {}
+transcripts = {
+    "aab-1428": [
+        {"cursor": 1, "event_type": "user", "payload": {"message": {"role": "user", "content": [{"type": "text", "text": "Fix AAB-1428 missing covers"}]}}},
+        {"cursor": 2, "event_type": "assistant", "payload": {"message": {"role": "assistant", "content": [{"type": "text", "text": "Blocked: missing Deep Research Supabase credentials."}]}}},
+    ]
+}
+next_n = 2
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    if mid is None:
+        continue
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        emit({"jsonrpc": "2.0", "id": mid, "result": {
+            "protocolVersion": "1",
+            "name": "mock-vm-provider",
+            "version": "0.1.0",
+            "capabilities": {
+                "list": True, "transcript": True, "send": True, "interrupt": True,
+                "close": True, "start": True, "fork": True, "closed": True,
+                "recover": True, "tags": True, "events": True,
+            },
+        }})
+    elif method == "sessions/list":
+        emit({"jsonrpc": "2.0", "id": mid, "result": {"sessions": list(sessions.values())}})
+    elif method == "sessions/transcript":
+        sid = params["id"]
+        recs = list(transcripts.get(sid, []))
+        before = params.get("before_cursor")
+        if before is not None:
+            recs = [r for r in recs if r["cursor"] < before]
+        limit = params.get("limit", 500)
+        emit({"jsonrpc": "2.0", "id": mid, "result": {"records": recs[-limit:]}})
+    elif method == "sessions/send":
+        sid = params["id"]
+        prompt = params["prompt"]
+        recs = transcripts.setdefault(sid, [])
+        c1 = (recs[-1]["cursor"] if recs else 0) + 1
+        c2 = c1 + 1
+        recs.append({"cursor": c1, "event_type": "user", "payload": {"message": {"role": "user", "content": [{"type": "text", "text": prompt}]}}})
+        reply = f"Handled: {prompt}"
+        recs.append({"cursor": c2, "event_type": "assistant", "payload": {"message": {"role": "assistant", "content": [{"type": "text", "text": reply}]}}})
+        sessions[sid]["state"] = "ready"
+        sessions[sid]["detailed_state"] = "ready"
+        emit({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}})
+        emit({"jsonrpc": "2.0", "method": "notifications/event", "params": {
+            "id": sid, "source": "transcript", "event_type": "assistant", "cursor": c2, "payload": recs[-1]["payload"],
+        }})
+        emit({"jsonrpc": "2.0", "method": "notifications/event", "params": {
+            "id": sid, "source": "slopd", "event_type": "DetailedStateChange",
+            "payload": {"detailed_state": "ready", "state": "ready"},
+        }})
+        emit({"jsonrpc": "2.0", "method": "notifications/event", "params": {
+            "id": sid, "source": "hook", "event_type": "Stop",
+            "payload": {"last_assistant_message": reply},
+        }})
+    elif method == "sessions/tag":
+        sid = params["id"]
+        tag = params["tag"]
+        if sid in sessions and tag not in sessions[sid]["tags"]:
+            sessions[sid]["tags"].append(tag)
+        emit({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}})
+    elif method == "sessions/start":
+        sid = f"started-{next_n}"
+        next_n += 1
+        sessions[sid] = {
+            "id": sid, "created_at": 1700000200, "last_active": 1700000200,
+            "session_id": f"sess-{sid}", "tags": [], "state": "ready",
+            "detailed_state": "ready", "working_dir": "/home/claude/archive",
+            "account": "vm", "backend": "claude", "title": f"vm: {sid}",
+        }
+        transcripts[sid] = []
+        emit({"jsonrpc": "2.0", "id": mid, "result": {"id": sid}})
+        emit({"jsonrpc": "2.0", "method": "notifications/event", "params": {
+            "id": sid, "source": "slopd", "event_type": "DetailedStateChange",
+            "payload": {"detailed_state": "ready", "state": "ready"},
+        }})
+    elif method == "sessions/fork":
+        src = params["id"]
+        sid = f"{src}-fork-{next_n}"
+        next_n += 1
+        sessions[sid] = dict(sessions[src], id=sid, session_id=f"sess-{sid}", state="ready", detailed_state="ready", title=f"vm: fork {src}")
+        transcripts[sid] = list(transcripts.get(src, []))
+        emit({"jsonrpc": "2.0", "id": mid, "result": {"id": sid, "session_id": f"sess-{sid}"}})
+        emit({"jsonrpc": "2.0", "method": "notifications/event", "params": {
+            "id": sid, "source": "slopd", "event_type": "DetailedStateChange",
+            "payload": {"detailed_state": "ready", "state": "ready"},
+        }})
+    elif method == "sessions/close":
+        sid = params["id"]
+        sess = sessions.pop(sid)
+        closed[sid] = {"grave_id": sid, "destroyed_at": 1700000500, "cause": "asleep", "session": sess}
+        emit({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}})
+    elif method == "sessions/list_closed":
+        emit({"jsonrpc": "2.0", "id": mid, "result": {"entries": list(closed.values())}})
+    elif method == "sessions/recover":
+        target = params["target"]
+        entry = closed.pop(target)
+        sessions[target] = dict(entry["session"], state="ready", detailed_state="ready")
+        emit({"jsonrpc": "2.0", "id": mid, "result": {"id": target, "grave_id": target}})
+        emit({"jsonrpc": "2.0", "method": "notifications/event", "params": {
+            "id": target, "source": "slopd", "event_type": "DetailedStateChange",
+            "payload": {"detailed_state": "ready", "state": "ready"},
+        }})
+    else:
+        emit({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"unknown {method}"}})
+"#;
+
+async fn start_mcp(socket: std::path::PathBuf) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = ServeConfig {
+        memory_state: socket.with_extension(format!("mcp-memory-{}.jsonl", addr.port())),
+        request_state: socket.with_extension(format!("mcp-requests-{}.json", addr.port())),
+        oauth_state: socket.with_extension(format!("mcp-oauth-{}.jsonl", addr.port())),
+        socket,
+        token: None,
+        allowed_hosts: default_allowed_hosts(addr),
+        path: "/mcp".into(),
+        public_url: None,
+    };
+    tokio::spawn(async move {
+        serve(listener, config).await.unwrap();
+    });
+    addr
+}
+
+async fn post_mcp(
+    client: &reqwest::Client,
+    addr: SocketAddr,
+    session: Option<&str>,
+    body: Value,
+) -> (Option<String>, Value) {
+    let mut req = client
+        .post(format!("http://{addr}/mcp"))
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .json(&body);
+    if let Some(s) = session {
+        req = req.header("Mcp-Session-Id", s);
+    }
+    let resp = req.send().await.unwrap();
+    let sid = resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let status = resp.status();
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        buf.extend_from_slice(&chunk.unwrap());
+        let text = String::from_utf8_lossy(&buf);
+        if text.trim_start().starts_with('{')
+            && let Ok(val) = serde_json::from_str::<Value>(text.trim())
+            && (val.get("result").is_some() || val.get("error").is_some())
+        {
+            assert!(status.is_success(), "HTTP {status}: {val}");
+            return (sid, val);
+        }
+        for line in text.lines() {
+            if let Some(data) = line.strip_prefix("data:")
+                && let Ok(val) = serde_json::from_str::<Value>(data.trim())
+                && (val.get("result").is_some() || val.get("error").is_some())
+            {
+                assert!(status.is_success(), "HTTP {status}: {val}");
+                return (sid, val);
+            }
+        }
+    }
+    panic!("no JSON-RPC message in MCP response: {}", String::from_utf8_lossy(&buf));
+}
+
+async fn call_tool(
+    client: &reqwest::Client,
+    addr: SocketAddr,
+    session: &str,
+    id: u64,
+    name: &str,
+    arguments: Value,
+) -> Value {
+    let (_, resp) = post_mcp(
+        client,
+        addr,
+        Some(session),
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        }),
+    )
+    .await;
+    assert!(resp.get("error").is_none(), "tool {name} rpc error: {resp}");
+    assert_ne!(
+        resp["result"]["isError"],
+        json!(true),
+        "tool {name} failed: {resp}"
+    );
+    resp["result"]["structuredContent"].clone()
+}
+
+#[tokio::test]
+async fn mcp_treats_provider_sessions_as_first_class_panes() {
+    build_bin("slopd");
+    build_bin("slopctl");
+    let Some(env) = TestEnv::new(None) else {
+        return;
+    };
+
+    let script = env.config_dir.path().join("mock-vm.py");
+    std::fs::write(&script, MOCK_PROVIDER).unwrap();
+    let scratch_claude = env.config_dir.path().join("scratch-claude");
+    std::fs::create_dir_all(&scratch_claude).unwrap();
+
+    let cfg = format!(
+        r#"claude_config_dir = {claude:?}
+
+[tmux]
+socket = {tmux:?}
+
+[providers.vm]
+command = ["python3", {script:?}]
+
+[accounts.vm]
+backend = "claude"
+provider = "vm"
+"#,
+        claude = scratch_claude.to_str().unwrap(),
+        tmux = env.tmux.socket.to_str().unwrap(),
+        script = script.to_str().unwrap(),
+    );
+    std::fs::write(env.config_dir.path().join("slopd/config.toml"), cfg).unwrap();
+
+    let slopd = env.spawn_slopd();
+    let sock = env.runtime_dir.path().join("slopd/slopd.sock");
+    let addr = start_mcp(sock).await;
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+
+    let (session, _) = post_mcp(
+        &http,
+        addr,
+        None,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1" }
+            }
+        }),
+    )
+    .await;
+    let session = session.expect("session header");
+
+    // Wait for provider to connect and show up in get_work_overview.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut overview = Value::Null;
+    while Instant::now() < deadline {
+        overview = call_tool(&http, addr, &session, 2, "get_work_overview", json!({})).await;
+        if overview["panes"]
+            .as_array()
+            .is_some_and(|p| p.iter().any(|x| x["pane_id"] == "vm:aab-1428"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let vm_pane = overview["panes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["pane_id"] == "vm:aab-1428")
+        .expect("vm:aab-1428 missing from overview");
+    assert_eq!(vm_pane["state"], "awaiting_input");
+    assert!(
+        vm_pane["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Supabase"),
+        "unexpected summary: {vm_pane}"
+    );
+
+    // read_agent_reply returns the verbatim latest reply.
+    let reply = call_tool(
+        &http,
+        addr,
+        &session,
+        3,
+        "read_agent_reply",
+        json!({ "pane_id": "vm:aab-1428" }),
+    )
+    .await;
+    assert!(reply["text"].as_str().unwrap().contains("Supabase"));
+
+    // message_existing_agent delivers prompt and resolves reply from push notification.
+    let msg_res = call_tool(
+        &http,
+        addr,
+        &session,
+        4,
+        "message_existing_agent",
+        json!({ "pane_id": "vm:aab-1428", "prompt": "Use the fallback query", "wait_seconds": 10 }),
+    )
+    .await;
+    assert_eq!(msg_res["pane_id"], "vm:aab-1428");
+    assert_eq!(msg_res["status"], "completed");
+    assert_eq!(msg_res["reply"], "Handled: Use the fallback query");
+
+    // start_new_agent on account "vm" creates a new provider session and sends prompt.
+    let start_res = call_tool(
+        &http,
+        addr,
+        &session,
+        5,
+        "start_new_agent",
+        json!({ "account": "vm", "prompt": "Investigate DEE-99", "wait_seconds": 10 }),
+    )
+    .await;
+    assert_eq!(start_res["pane_id"], "vm:started-2");
+    assert_eq!(start_res["status"], "completed");
+    assert_eq!(start_res["reply"], "Handled: Investigate DEE-99");
+
+    // fork_agent forks vm:aab-1428 and sends prompt.
+    let fork_res = call_tool(
+        &http,
+        addr,
+        &session,
+        6,
+        "fork_agent",
+        json!({ "pane_id": "vm:aab-1428", "prompt": "Try alt fix", "wait_seconds": 10 }),
+    )
+    .await;
+    assert!(fork_res["pane_id"].as_str().unwrap().starts_with("vm:aab-1428-fork-"));
+    assert_eq!(fork_res["status"], "completed");
+
+    // close_agent -> list_closed_agents -> recover_agent.
+    let close_res = call_tool(
+        &http,
+        addr,
+        &session,
+        7,
+        "close_agent",
+        json!({ "pane_id": "vm:aab-1428" }),
+    )
+    .await;
+    assert_eq!(close_res["closed"], true);
+
+    let closed = call_tool(&http, addr, &session, 8, "list_closed_agents", json!({})).await;
+    assert!(
+        closed["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["grave_id"] == "vm:aab-1428"),
+        "closed VM missing: {closed}"
+    );
+
+    let recovered = call_tool(
+        &http,
+        addr,
+        &session,
+        9,
+        "recover_agent",
+        json!({ "pane_id": "vm:aab-1428" }),
+    )
+    .await;
+    assert_eq!(recovered["pane_id"], "vm:aab-1428");
+    assert_eq!(recovered["already_open"], false);
+
+    kill_slopd(slopd);
+}
