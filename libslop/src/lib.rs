@@ -1,6 +1,12 @@
 pub mod jsonl;
 mod pools;
+pub mod provider;
 pub use pools::AccountPoolConfig;
+pub use provider::{
+    PROVIDER_PROTOCOL_VERSION, ProviderCapabilities, ProviderConfig, format_provider_pane_id,
+    is_tmux_pane_id, is_valid_pane_id, is_valid_provider_name, is_valid_provider_session_id,
+    parse_provider_pane_id,
+};
 
 use std::path::PathBuf;
 
@@ -2303,6 +2309,11 @@ pub struct SlopdConfig {
     /// account is switched to the requested backend.
     #[serde(default)]
     pub default_accounts: std::collections::BTreeMap<Backend, String>,
+    /// Pluggable external session providers, keyed by provider name
+    /// (`[providers.<name>]`). Each provider is either a local command spawned
+    /// over stdio or a local Unix domain socket slopd connects to.
+    #[serde(default)]
+    pub providers: std::collections::BTreeMap<String, ProviderConfig>,
     /// Effective non-default control socket selected at process startup, after
     /// applying CLI-over-config precedence. Runtime-only so a SIGHUP reload
     /// cannot move hooks away from the socket the process actually bound.
@@ -2365,6 +2376,11 @@ pub struct AccountSettings {
     /// is used (or the backend's canonical binary — see [`Backend::resolve`]).
     #[serde(default)]
     pub executable: Option<Executable>,
+    /// Optional pluggable provider name backing this account (`[providers.<name>]`).
+    /// When set, `run` delegates session creation to that provider instead of
+    /// spawning a local tmux pane, and slopd skips local hook injection.
+    #[serde(default)]
+    pub provider: Option<String>,
 }
 
 impl AccountConfig {
@@ -2398,6 +2414,14 @@ impl AccountConfig {
             AccountConfig::Dir(_) => None,
         }
     }
+
+    /// Backing session provider name, if this account delegates to `[providers.<name>]`.
+    pub fn provider(&self) -> Option<&str> {
+        match self {
+            AccountConfig::Settings(s) => s.provider.as_deref(),
+            AccountConfig::Dir(_) => None,
+        }
+    }
 }
 
 /// The outcome of resolving a requested account name against the config: the
@@ -2420,6 +2444,9 @@ pub struct ResolvedAccount {
     /// The executable to spawn for this account (already resolved against the
     /// backend per [`Backend::resolve`]).
     pub executable: Executable,
+    /// Backing session provider name when this account is served by a plugin
+    /// in `[providers.<name>]` instead of local tmux.
+    pub provider: Option<String>,
 }
 
 /// Public account metadata from the daemon's active configuration.
@@ -2882,11 +2909,33 @@ impl SlopdConfig {
     /// rather than silently dropping back to defaults.
     pub fn try_load_from(path: &std::path::Path) -> Result<Self, String> {
         match std::fs::read_to_string(path) {
-            Ok(contents) => toml::from_str(&contents)
-                .map_err(|e| format!("failed to parse {}: {}", path.display(), e)),
+            Ok(contents) => {
+                let config: Self = toml::from_str(&contents)
+                    .map_err(|e| format!("failed to parse {}: {}", path.display(), e))?;
+                config.validate_providers()?;
+                Ok(config)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(format!("failed to read {}: {}", path.display(), e)),
         }
+    }
+
+    /// Validate all configured `[providers.<name>]` entries and any account
+    /// references to them.
+    pub fn validate_providers(&self) -> Result<(), String> {
+        for (name, cfg) in &self.providers {
+            cfg.validate(name)?;
+        }
+        for (acct_name, acct) in &self.accounts {
+            if let Some(provider) = acct.provider()
+                && !self.providers.contains_key(provider)
+            {
+                return Err(format!(
+                    "account {acct_name:?} references unknown provider {provider:?}"
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn config_dir(&self) -> PathBuf {
@@ -2933,12 +2982,21 @@ impl SlopdConfig {
                 .and_then(|a| a.executable())
                 .or(self.run.executable.as_ref());
             let (backend, executable) = Backend::resolve(explicit_backend, explicit_executable)?;
+            let provider = acct.and_then(|a| a.provider()).map(str::to_string);
+            if let Some(ref provider_name) = provider
+                && !self.providers.contains_key(provider_name)
+            {
+                return Err(format!(
+                    "account {name:?} references unknown provider {provider_name:?}"
+                ));
+            }
             return Ok(ResolvedAccount {
                 mcp: acct.is_none_or(AccountConfig::mcp_enabled),
                 name,
                 config_dir,
                 backend,
                 executable,
+                provider,
             });
         }
 
@@ -2957,12 +3015,21 @@ impl SlopdConfig {
         let explicit_backend = account.backend();
         let explicit_executable = account.executable().or(self.run.executable.as_ref());
         let (backend, executable) = Backend::resolve(explicit_backend, explicit_executable)?;
+        let provider = account.provider().map(str::to_string);
+        if let Some(ref provider_name) = provider
+            && !self.providers.contains_key(provider_name)
+        {
+            return Err(format!(
+                "account {name:?} references unknown provider {provider_name:?}"
+            ));
+        }
         Ok(ResolvedAccount {
             mcp: account.mcp_enabled(),
             name,
             config_dir: account.config_dir().map(|path| expand_path(path)),
             backend,
             executable,
+            provider,
         })
     }
 
@@ -3064,7 +3131,7 @@ impl SlopdConfig {
             // resolve_account only errors for unknown named accounts; every name
             // here comes from the config (or is DEFAULT_ACCOUNT), so this holds.
             if let Ok(resolved) = self.resolve_account(Some(name)) {
-                if !resolved.backend.uses_injected_hooks() {
+                if resolved.provider.is_some() || !resolved.backend.uses_injected_hooks() {
                     continue;
                 }
                 let path = self.resolved_hook_path(&resolved);

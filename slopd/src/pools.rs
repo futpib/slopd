@@ -425,6 +425,7 @@ mod tests {
                     config_dir: Some(dir.path().join(home)),
                     executable: None,
                     mcp: true,
+                    provider: None,
                 }),
             );
         }

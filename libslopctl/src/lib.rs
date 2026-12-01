@@ -516,26 +516,23 @@ fn looks_like_uuid(s: &str) -> bool {
         .all(|(p, &n)| p.len() == n && p.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
-/// Validate the `--pane-id` argument shape. Accepts only tmux pane ids
-/// (`%<digits>`). A UUID-shaped value is rejected with a hint pointing at
-/// `--session-id` — we deliberately do NOT silently route across flags, to
-/// keep filter semantics explicit. Anything else is rejected as garbage.
+/// Validate the `--pane-id` argument shape. Accepts tmux pane ids (`%<digits>`)
+/// and provider-namespaced pane ids (`<provider>:<session>`). A UUID-shaped
+/// value is rejected with a hint pointing at `--session-id` — we deliberately
+/// do NOT silently route across flags, to keep filter semantics explicit.
 fn validate_pane_id_arg(arg: &str) -> Result<(), Error> {
-    if let Some(rest) = arg.strip_prefix('%')
-        && !rest.is_empty()
-        && rest.chars().all(|c| c.is_ascii_digit())
-    {
+    if libslop::is_valid_pane_id(arg) {
         return Ok(());
     }
     if looks_like_uuid(arg) {
         return Err(Error::FilterError(format!(
             "--pane-id {:?} looks like a backend session UUID; use --session-id for UUIDs \
-             (`--pane-id` is for tmux pane ids like %42)",
+             (`--pane-id` is for pane ids like %42 or vm:worker-1)",
             arg
         )));
     }
     Err(Error::FilterError(format!(
-        "--pane-id {:?} is not a tmux pane id (expected `%<digits>`, e.g. %42); \
+        "--pane-id {:?} is not a tmux pane id (`%<digits>`, e.g. %42) or provider pane id (`<provider>:<id>`); \
          use --session-id for a backend session UUID",
         arg
     )))
@@ -2960,6 +2957,12 @@ mod tests {
         // `%` alone or `%abc` shouldn't be treated as a tmux pane id.
         assert!(validate_pane_id_arg("%").is_err());
         assert!(validate_pane_id_arg("%abc").is_err());
+    }
+
+    #[test]
+    fn validate_pane_id_arg_accepts_provider_pane() {
+        assert!(validate_pane_id_arg("vm:fix-bug-aab-1428").is_ok());
+        assert!(validate_pane_id_arg("remote_1:sess-42").is_ok());
     }
 
     fn pane_with(backend: libslop::Backend, account: &str, tags: &[&str]) -> libslop::PaneInfo {
