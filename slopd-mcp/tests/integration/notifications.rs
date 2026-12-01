@@ -314,7 +314,14 @@ async fn request_resources_and_filtered_watches_handle_completion_before_subscri
     }
     let listed =
         read_rpc_message(modern(&client, addr, 322, "resources/list", json!({})).await).await;
-    assert_eq!(listed["result"]["resources"].as_array().unwrap().len(), 3);
+    let listed_uris: Vec<&str> = listed["result"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["uri"].as_str())
+        .collect();
+    assert!(listed_uris.contains(&"slopd://events/agents"), "{listed}");
+    assert_eq!(listed_uris.len(), 4, "{listed}");
     let invalid = modern(
         &client,
         addr,
@@ -607,4 +614,69 @@ async fn mcp_tasks_extension_and_resource_templates_work_end_to_end() {
     )
     .await;
     assert_eq!(cancelled["result"]["status"], "cancelled", "{cancelled}");
+}
+
+#[tokio::test]
+async fn permanent_agent_events_resource_streams_enriched_updates() {
+    let (env, _daemon, _codex_home) =
+        spawn_codex_env().expect("tmux is required for agent events E2E");
+    let addr = start_mcp(env.socket_path(), None).await;
+    let client = http_client();
+    let (_, session) = initialize(&client, addr, None).await;
+
+    let uri = "slopd://events/agents";
+    let initial = read(&client, addr, uri).await;
+    assert_eq!(initial["resource_uri"], uri);
+    assert_eq!(initial["active"], true);
+
+    let mut events = subscribe_modern(&client, addr, uri).await;
+    events.quiet().await;
+
+    let started = call_tool(
+        &client,
+        addr,
+        None,
+        session.as_deref(),
+        500,
+        "start_new_agent",
+        json!({"backend": "codex", "account": "codex", "prompt": "LIVE_FEED_CANARY"}),
+    )
+    .await;
+    let request_id = tool_payload(&started)["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let done = wait_for_request_result(
+        &client,
+        addr,
+        None,
+        session.as_deref(),
+        "/mcp/slopctl",
+        &request_id,
+    )
+    .await;
+    let pane_id = done["pane_id"].as_str().unwrap().to_owned();
+
+    events.updated(uri).await;
+    let feed = read(&client, addr, uri).await;
+    let matched = feed["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ev| ev["kind"] == "completed" && ev["pane_id"] == pane_id)
+        .unwrap_or_else(|| panic!("expected completed event for {pane_id} in {feed}"));
+    assert!(
+        matched["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t == "slopd-mcp"),
+        "{matched}"
+    );
+    assert!(
+        matched["reply"]
+            .as_str()
+            .is_some_and(|r| r.contains("LIVE_FEED_CANARY")),
+        "{matched}"
+    );
 }

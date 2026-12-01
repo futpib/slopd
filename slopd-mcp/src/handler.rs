@@ -22,7 +22,9 @@ use tokio::sync::{Notify, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::memory::MemoryStore;
-use crate::notifications::{Notifications, event_kind};
+use crate::notifications::{
+    AGENT_EVENTS_URI, AgentEventFeed, EventContextCache, Notifications, enrich_record, event_kind,
+};
 use crate::request_store::{RequestStore, StoredRequest, StoredStatus};
 
 const MCP_PANE_TAG: &str = "slopd-mcp";
@@ -540,6 +542,7 @@ pub struct SlopdMcp {
     surface: ToolSurface,
     resource_subscriptions: Arc<ResourceSubscriptions>,
     notifications: Notifications,
+    agent_events: AgentEventFeed,
     overview_seen: OverviewSeen,
 }
 
@@ -553,8 +556,13 @@ impl SlopdMcp {
             surface: ToolSurface::Full,
             resource_subscriptions: Arc::default(),
             notifications: Notifications::default(),
+            agent_events: AgentEventFeed::default(),
             overview_seen: OverviewSeen::default(),
         }
+    }
+
+    pub(crate) fn start_agent_event_feed(&self) {
+        self.agent_events.ensure_started(self.socket.clone());
     }
 
     pub(crate) fn with_memory(mut self, memory: MemoryStore) -> Self {
@@ -594,7 +602,13 @@ impl SlopdMcp {
     }
 
     fn resource_changes(&self, uri: &str) -> Result<ResourceChanges, McpError> {
-        if let Some(watch) = self.notifications.resource(uri) {
+        if uri == AGENT_EVENTS_URI {
+            self.start_agent_event_feed();
+            Ok(ResourceChanges::Events {
+                changes: self.agent_events.subscribe(),
+                initial: false,
+            })
+        } else if let Some(watch) = self.notifications.resource(uri) {
             Ok(ResourceChanges::Events {
                 changes: watch.state.subscribe(),
                 initial: true,
@@ -814,13 +828,18 @@ impl SlopdMcp {
             }
             events = vec!["completed".into(), "failed".into()];
         }
-        if events
-            .iter()
-            .any(|event| !matches!(event.as_str(), "completed" | "failed" | "closed"))
-            || (request_id.is_some() && events.iter().any(|event| event == "closed"))
+        if events.iter().any(|event| {
+            !matches!(
+                event.as_str(),
+                "completed" | "failed" | "awaiting_input" | "closed"
+            )
+        }) || (request_id.is_some()
+            && events
+                .iter()
+                .any(|event| matches!(event.as_str(), "closed" | "awaiting_input")))
         {
             return Err(invalid_argument(
-                "events may contain completed, failed, or closed; request_id supports completed and failed",
+                "events may contain completed, failed, awaiting_input, or closed; request_id supports completed and failed",
             ));
         }
         let duration = optional_u64(arguments, "duration_seconds")?.unwrap_or(3600);
@@ -863,24 +882,30 @@ impl SlopdMcp {
             } else {
                 pane_ids.into_iter().map(Some).collect()
             };
-            let filters = panes
-                .iter()
-                .flat_map(|pane_id| {
-                    events.iter().map(move |kind| {
-                        let (source, event_type) = match kind.as_str() {
-                            "completed" => ("hook", "Stop"),
-                            "failed" => ("hook", "StopFailure"),
-                            _ => ("slopd", "PaneDestroyed"),
-                        };
-                        libslop::EventFilter {
+            let mut filters = Vec::new();
+            for pane_id in &panes {
+                for kind in &events {
+                    let pairs: &[(&str, &str)] = match kind.as_str() {
+                        "completed" => &[("hook", "Stop")],
+                        "failed" => &[("hook", "StopFailure")],
+                        "awaiting_input" => &[
+                            ("hook", "PreToolUse"),
+                            ("hook", "PermissionRequest"),
+                            ("hook", "Elicitation"),
+                            ("slopd", "DetailedStateChange"),
+                        ],
+                        _ => &[("slopd", "PaneDestroyed")],
+                    };
+                    for &(source, event_type) in pairs {
+                        filters.push(libslop::EventFilter {
                             source: Some(source.into()),
                             event_type: Some(event_type.into()),
                             pane_id: pane_id.clone(),
                             ..Default::default()
-                        }
-                    })
-                })
-                .collect();
+                        });
+                    }
+                }
+            }
             let result = client.subscribe(filters).await;
             let mut subscription = self.slopd_result(result).await?;
             watch = self
@@ -888,8 +913,11 @@ impl SlopdMcp {
                 .create(configuration, duration)
                 .map_err(invalid_argument)?;
             let weak = Arc::downgrade(&watch);
+            let socket = self.socket.clone();
+            let watched_events = events;
             watch.start(tokio::spawn(async move {
                 let _client = client;
+                let mut cache = EventContextCache::default();
                 let expired = tokio::time::sleep(Duration::from_secs(duration));
                 tokio::pin!(expired);
                 let reason = loop {
@@ -897,9 +925,13 @@ impl SlopdMcp {
                         _ = &mut expired => break "expired",
                         item = subscription.next() => match item {
                             Ok(Some(libslopctl::SubscriptionItem::Record(record))) => {
-                                if let Some(kind) = event_kind(&record) {
+                                cache.observe(&record);
+                                if let Some(kind) = event_kind(&record)
+                                    && watched_events.iter().any(|wanted| wanted == kind)
+                                {
                                     let Some(watch) = weak.upgrade() else { return; };
-                                    watch.push(json!({"kind": kind, "pane_id": record.pane_id, "record": record}));
+                                    let event = enrich_record(&socket, &mut cache, kind, &record).await;
+                                    watch.push(event);
                                 }
                             }
                             Ok(Some(libslopctl::SubscriptionItem::Subscribed)) => {}
@@ -1407,10 +1439,20 @@ impl SlopdMcp {
                 "message_existing_agent does not accept new_agent; it never creates an agent",
             ));
         }
+        // Let agent_request emit its specific guidance for model/effort before generic unknown-arg rejection.
         reject_unknown_arguments(
             arguments,
             "message_existing_agent",
-            &["pane_id", "tag", "backend", "account", "prompt", "interrupt"],
+            &[
+                "pane_id",
+                "tag",
+                "backend",
+                "account",
+                "prompt",
+                "interrupt",
+                "model",
+                "effort",
+            ],
         )?;
         self.agent_request(arguments, AgentTarget::Existing, false, supports_tasks)
             .await
@@ -2524,11 +2566,13 @@ impl ServerHandler for SlopdMcp {
         _request: Option<rmcp::model::PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
-        let resources = self
-            .mailbox
-            .recent(None, MAILBOX_LIMIT)
-            .iter()
-            .map(|entry| entry.resource())
+        let resources = std::iter::once(AgentEventFeed::resource())
+            .chain(
+                self.mailbox
+                    .recent(None, MAILBOX_LIMIT)
+                    .iter()
+                    .map(|entry| entry.resource()),
+            )
             .chain(self.notifications.resources())
             .collect();
         Ok(ListResourcesResult::with_all_items(resources)
@@ -2541,7 +2585,10 @@ impl ServerHandler for SlopdMcp {
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
-        let value = if let Some(watch) = self.notifications.resource(&request.uri) {
+        let value = if request.uri == AGENT_EVENTS_URI {
+            self.start_agent_event_feed();
+            self.agent_events.snapshot()
+        } else if let Some(watch) = self.notifications.resource(&request.uri) {
             watch.state.borrow().clone()
         } else {
             self.resource_entry(&request.uri)?.json()
@@ -4388,6 +4435,10 @@ fn without_paste_markers(text: &str) -> String {
     }
     unwrapped.push_str(rest);
     unwrapped.trim().to_string()
+}
+
+pub(crate) fn latest_reply_text(records: &[libslop::Record]) -> Option<String> {
+    reply_snapshot(records).reply
 }
 
 fn unix_ms() -> u64 {

@@ -107,6 +107,7 @@ pub fn router(config: ServeConfig) -> std::io::Result<Router> {
     let handler = SlopdMcp::new(config.socket.clone())
         .with_memory(memory::MemoryStore::open(config.memory_state)?)
         .with_request_store(config.request_state)?;
+    handler.start_agent_event_feed();
     let path = if config.path.starts_with('/') {
         config.path.clone()
     } else {

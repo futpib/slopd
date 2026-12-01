@@ -58,14 +58,14 @@ pub fn all() -> Vec<Tool> {
         ),
         tool(
             "configure_notifications",
-            "Watch agents for finished turns (completed), terminal failures (failed), or pane exits (closed): one request_id, a list of pane_ids, or all_agents. Defaults to completed and failed for one hour. Returns a watch resource that an MCP host must subscribe to; a watch never starts a model turn by itself. Stop a watch with its watch_id and enabled=false; to change one, stop it and create another.",
+            "Watch agents for finished turns (completed), terminal failures (failed), input/permission prompts (awaiting_input), or pane exits (closed): one request_id, a list of pane_ids, or all_agents. Defaults to completed and failed for one hour. Returns a subscribable watch resource. Stop a watch with watch_id and enabled=false.",
             json!({
                 "type": "object",
                 "properties": {
                     "request_id": { "type": "string" },
                     "pane_ids": { "type": "array", "items": pane_id_schema(), "minItems": 1, "maxItems": 100, "uniqueItems": true },
                     "all_agents": { "type": "boolean", "default": false },
-                    "events": { "type": "array", "items": { "type": "string", "enum": ["completed", "failed", "closed"] }, "minItems": 1, "uniqueItems": true, "default": ["completed", "failed"] },
+                    "events": { "type": "array", "items": { "type": "string", "enum": ["completed", "failed", "awaiting_input", "closed"] }, "minItems": 1, "uniqueItems": true, "default": ["completed", "failed"] },
                     "duration_seconds": { "type": "integer", "minimum": 1, "maximum": 86400, "default": 3600 },
                     "enabled": { "type": "boolean", "default": true },
                     "watch_id": { "type": "string", "description": "The watch to stop, with enabled=false." }

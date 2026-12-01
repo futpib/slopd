@@ -1,14 +1,22 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rmcp::model::Resource;
 use serde_json::{Value, json};
+use tokio::net::UnixStream;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 const PREFIX: &str = "slopd://notifications/";
+pub(crate) const AGENT_EVENTS_URI: &str = "slopd://events/agents";
 const LIMIT: usize = 100;
+const CONTEXT_TTL: Duration = Duration::from_secs(10 * 60);
+const RECONNECT_INITIAL: Duration = Duration::from_secs(1);
+const RECONNECT_MAX: Duration = Duration::from_secs(5);
+const METADATA_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Default)]
 pub(crate) struct Notifications(Arc<Mutex<VecDeque<Arc<Watch>>>>);
@@ -102,18 +110,7 @@ impl Watch {
     }
 
     pub(crate) fn push(&self, event: Value) {
-        self.state.send_modify(|state| {
-            let sequence = state["sequence"].as_u64().unwrap() + 1;
-            state["sequence"] = json!(sequence);
-            let events = state["events"].as_array_mut().unwrap();
-            if events.len() >= LIMIT {
-                events.remove(0);
-            }
-            let mut event = event;
-            event["sequence"] = json!(sequence);
-            event["observed_at_unix_ms"] = json!(now_ms());
-            events.push(event);
-        });
+        push_event(&self.state, event);
     }
 
     pub(crate) fn close(&self, reason: &str) {
@@ -136,6 +133,21 @@ impl Watch {
     }
 }
 
+fn push_event(state: &watch::Sender<Value>, event: Value) {
+    state.send_modify(|state| {
+        let sequence = state["sequence"].as_u64().unwrap() + 1;
+        state["sequence"] = json!(sequence);
+        let events = state["events"].as_array_mut().unwrap();
+        if events.len() >= LIMIT {
+            events.remove(0);
+        }
+        let mut event = event;
+        event["sequence"] = json!(sequence);
+        event["observed_at_unix_ms"] = json!(now_ms());
+        events.push(event);
+    });
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -151,9 +163,372 @@ pub(crate) fn event_kind(record: &libslop::Record) -> Option<&'static str> {
         {
             Some("failed")
         }
+        ("slopd", "DetailedStateChange") => {
+            let detailed = record.payload.get("detailed_state").and_then(Value::as_str)?;
+            let previous = record
+                .payload
+                .get("previous_detailed_state")
+                .and_then(Value::as_str);
+            if matches!(
+                detailed,
+                "awaiting_input_permission" | "awaiting_input_elicitation"
+            ) && previous != Some(detailed)
+            {
+                Some("awaiting_input")
+            } else {
+                None
+            }
+        }
         ("slopd", "PaneDestroyed") => Some("closed"),
         _ => None,
     }
+}
+
+#[derive(Clone)]
+struct CachedTool {
+    name: String,
+    input: Value,
+    at: Instant,
+}
+
+#[derive(Clone)]
+struct CachedElicitation {
+    message: Option<String>,
+    at: Instant,
+}
+
+#[derive(Default)]
+pub(crate) struct EventContextCache {
+    last_tool: HashMap<String, CachedTool>,
+    last_elicitation: HashMap<String, CachedElicitation>,
+    panes: HashMap<String, libslop::PaneInfo>,
+}
+
+impl EventContextCache {
+    pub(crate) fn observe(&mut self, record: &libslop::Record) {
+        let Some(pane_id) = record.pane_id.as_deref() else {
+            return;
+        };
+        if record.source == "hook"
+            && matches!(
+                record.event_type.as_str(),
+                "PreToolUse" | "PermissionRequest"
+            )
+        {
+            if let Some(name) = record.payload.get("tool_name").and_then(Value::as_str) {
+                let input = record
+                    .payload
+                    .get("tool_input")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                self.last_tool.insert(
+                    pane_id.to_owned(),
+                    CachedTool {
+                        name: name.to_owned(),
+                        input,
+                        at: Instant::now(),
+                    },
+                );
+            }
+        } else if record.source == "hook" && record.event_type == "Elicitation" {
+            let message = record
+                .payload
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            self.last_elicitation.insert(
+                pane_id.to_owned(),
+                CachedElicitation {
+                    message,
+                    at: Instant::now(),
+                },
+            );
+        }
+    }
+
+    pub(crate) fn update_panes(&mut self, panes: Vec<libslop::PaneInfo>) {
+        for pane in panes {
+            self.panes.insert(pane.pane_id.clone(), pane);
+        }
+    }
+
+    pub(crate) fn cached_pane(&self, pane_id: &str) -> Option<&libslop::PaneInfo> {
+        self.panes.get(pane_id)
+    }
+
+    pub(crate) fn enrich(
+        &self,
+        kind: &str,
+        record: &libslop::Record,
+        pane: Option<&libslop::PaneInfo>,
+        reply: Option<String>,
+    ) -> Value {
+        let pane_id = record.pane_id.as_deref();
+        let pane = pane.or_else(|| pane_id.and_then(|id| self.cached_pane(id)));
+        let mut event = json!({
+            "kind": kind,
+            "pane_id": record.pane_id,
+            "record": record,
+        });
+        if let Some(pane) = pane {
+            event["title"] = json!(pane.pane_title);
+            event["tags"] = json!(pane.tags);
+            event["backend"] = json!(pane.backend);
+            event["account"] = json!(pane.account);
+        }
+        match kind {
+            "completed" => {
+                if let Some(reply) = reply.filter(|text| !text.trim().is_empty()) {
+                    event["reply"] = json!(reply);
+                }
+            }
+            "failed" => {
+                if let Some(reply) = reply.filter(|text| !text.trim().is_empty()) {
+                    event["reply"] = json!(reply);
+                }
+                if let Some(error) = record.payload.get("error") {
+                    event["error"] = error.clone();
+                }
+                if let Some(details) = record.payload.get("error_details") {
+                    event["error_details"] = details.clone();
+                }
+            }
+            "awaiting_input" => {
+                let detailed = record
+                    .payload
+                    .get("detailed_state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                event["detailed_state"] = json!(detailed);
+                if let Some(pane_id) = pane_id {
+                    if detailed == "awaiting_input_elicitation" {
+                        if let Some(el) = self
+                            .last_elicitation
+                            .get(pane_id)
+                            .filter(|el| el.at.elapsed() < CONTEXT_TTL)
+                            && let Some(message) = el.message.as_deref()
+                        {
+                            event["message"] = json!(message);
+                        }
+                    } else if let Some(tool) = self
+                        .last_tool
+                        .get(pane_id)
+                        .filter(|tool| tool.at.elapsed() < CONTEXT_TTL)
+                    {
+                        event["tool_name"] = json!(tool.name);
+                        event["tool_input"] = tool.input.clone();
+                    }
+                }
+            }
+            "closed" => {
+                if let Some(cause) = record.payload.get("cause") {
+                    event["cause"] = cause.clone();
+                }
+            }
+            _ => {}
+        }
+        event
+    }
+}
+
+/// Permanent, server-wide live event feed exposed as the subscribable MCP
+/// resource `slopd://events/agents`. Reconnects automatically if slopd restarts.
+#[derive(Clone)]
+pub(crate) struct AgentEventFeed {
+    inner: Arc<AgentEventFeedInner>,
+}
+
+struct AgentEventFeedInner {
+    pub(crate) state: watch::Sender<Value>,
+    started: AtomicBool,
+    task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for AgentEventFeedInner {
+    fn drop(&mut self) {
+        if let Some(task) = self
+            .task
+            .get_mut()
+            .unwrap_or_else(|lock| lock.into_inner())
+            .take()
+        {
+            task.abort();
+        }
+    }
+}
+
+impl Default for AgentEventFeed {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(AgentEventFeedInner {
+                state: watch::channel(json!({
+                    "resource_uri": AGENT_EVENTS_URI,
+                    "active": true,
+                    "sequence": 0,
+                    "events": []
+                }))
+                .0,
+                started: AtomicBool::new(false),
+                task: Mutex::new(None),
+            }),
+        }
+    }
+}
+
+impl AgentEventFeed {
+    pub(crate) fn resource() -> Resource {
+        Resource::new(AGENT_EVENTS_URI, "Live agent events")
+            .with_title("Live agent events")
+            .with_description(
+                "Live lifecycle events for all slopd-managed agents (local panes and session providers): completed turns, terminal failures, awaiting_input prompts, and closed panes. Subscribe for notifications/resources/updated, then read and deduplicate by sequence.",
+            )
+            .with_mime_type("application/json")
+    }
+
+    pub(crate) fn snapshot(&self) -> Value {
+        self.inner.state.borrow().clone()
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<Value> {
+        self.inner.state.subscribe()
+    }
+
+    pub(crate) fn ensure_started(&self, socket: PathBuf) {
+        if self.inner.started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let weak = Arc::downgrade(&self.inner);
+        let handle = tokio::spawn(async move {
+            run_agent_event_feed(socket, weak).await;
+        });
+        *self
+            .inner
+            .task
+            .lock()
+            .unwrap_or_else(|lock| lock.into_inner()) = Some(handle);
+    }
+}
+
+pub(crate) fn agent_event_filters(pane_id: Option<String>) -> Vec<libslop::EventFilter> {
+    [
+        ("hook", "Stop"),
+        ("hook", "StopFailure"),
+        ("hook", "PreToolUse"),
+        ("hook", "PermissionRequest"),
+        ("hook", "Elicitation"),
+        ("slopd", "DetailedStateChange"),
+        ("slopd", "PaneDestroyed"),
+    ]
+    .into_iter()
+    .map(|(source, event_type)| libslop::EventFilter {
+        source: Some(source.into()),
+        event_type: Some(event_type.into()),
+        pane_id: pane_id.clone(),
+        ..Default::default()
+    })
+    .collect()
+}
+
+async fn connect_raw(
+    socket: &Path,
+) -> std::io::Result<
+    libslopctl::Client<tokio::net::unix::OwnedReadHalf, tokio::net::unix::OwnedWriteHalf>,
+> {
+    let stream = UnixStream::connect(socket).await?;
+    let (reader, writer) = stream.into_split();
+    Ok(libslopctl::Client::new(reader, writer))
+}
+
+async fn run_agent_event_feed(socket: PathBuf, weak: std::sync::Weak<AgentEventFeedInner>) {
+    let mut backoff = RECONNECT_INITIAL;
+    let mut cache = EventContextCache::default();
+    loop {
+        if weak.upgrade().is_none() {
+            return;
+        }
+        match connect_raw(&socket).await {
+            Ok(mut client) => {
+                if let Ok(Ok(panes)) = tokio::time::timeout(METADATA_TIMEOUT, client.ps()).await {
+                    cache.update_panes(panes);
+                }
+                match client.subscribe(agent_event_filters(None)).await {
+                    Ok(mut subscription) => {
+                        backoff = RECONNECT_INITIAL;
+                        loop {
+                            let item = subscription.next().await;
+                            let Some(feed) = weak.upgrade() else {
+                                return;
+                            };
+                            match item {
+                                Ok(Some(libslopctl::SubscriptionItem::Record(record))) => {
+                                    cache.observe(&record);
+                                    let Some(kind) = event_kind(&record) else {
+                                        continue;
+                                    };
+                                    let event = enrich_record(&socket, &mut cache, kind, &record).await;
+                                    push_event(&feed.state, event);
+                                }
+                                Ok(Some(libslopctl::SubscriptionItem::Subscribed)) => {}
+                                _ => break,
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "agent event feed subscribe failed");
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::debug!(%error, "agent event feed connect failed");
+            }
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(RECONNECT_MAX);
+    }
+}
+
+pub(crate) async fn enrich_record(
+    socket: &Path,
+    cache: &mut EventContextCache,
+    kind: &str,
+    record: &libslop::Record,
+) -> Value {
+    let mut live_pane = None;
+    let mut reply = record
+        .payload
+        .get("last_assistant_message")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .filter(|text| !text.trim().is_empty());
+    if let Some(pane_id) = record.pane_id.as_deref()
+        && kind != "closed"
+        && let Ok(Ok(mut meta_client)) =
+            tokio::time::timeout(METADATA_TIMEOUT, connect_raw(socket)).await
+    {
+        if let Ok(Ok(panes)) = tokio::time::timeout(METADATA_TIMEOUT, meta_client.ps()).await {
+            live_pane = panes.iter().find(|p| p.pane_id == pane_id).cloned();
+            cache.update_panes(panes);
+        }
+        if matches!(kind, "completed" | "failed")
+            && reply.is_none()
+            && let Ok(Ok(records)) = tokio::time::timeout(
+                METADATA_TIMEOUT,
+                meta_client.read_transcript(pane_id.to_owned(), None, 40),
+            )
+            .await
+        {
+            reply = crate::handler::latest_reply_text(&records);
+        }
+    }
+    let event = cache.enrich(kind, record, live_pane.as_ref(), reply);
+    if kind == "closed"
+        && let Some(pane_id) = record.pane_id.as_deref()
+    {
+        cache.panes.remove(pane_id);
+        cache.last_tool.remove(pane_id);
+        cache.last_elicitation.remove(pane_id);
+    }
+    event
 }
 
 #[cfg(test)]
@@ -178,6 +553,83 @@ mod tests {
         record.event_type = "StateChange".into();
         record.payload = json!({"state":"ready"});
         assert_eq!(event_kind(&record), None);
+    }
+
+    #[test]
+    fn detailed_state_change_detects_awaiting_input_transitions_only() {
+        let mut record = libslop::Record {
+            cursor: None,
+            source: "slopd".into(),
+            event_type: "DetailedStateChange".into(),
+            pane_id: Some("vm:alpha".into()),
+            payload: json!({
+                "state": "awaiting_input",
+                "detailed_state": "awaiting_input_elicitation",
+                "previous_detailed_state": "busy_processing"
+            }),
+        };
+        assert_eq!(event_kind(&record), Some("awaiting_input"));
+        // Same detailed_state -> no duplicate transition.
+        record.payload["previous_detailed_state"] = json!("awaiting_input_elicitation");
+        assert_eq!(event_kind(&record), None);
+        // Permission prompt without previous_detailed_state still triggers.
+        record.payload = json!({
+            "state": "awaiting_input",
+            "detailed_state": "awaiting_input_permission"
+        });
+        assert_eq!(event_kind(&record), Some("awaiting_input"));
+        // Ready is not awaiting_input.
+        record.payload = json!({
+            "state": "ready",
+            "detailed_state": "ready",
+            "previous_detailed_state": "busy_processing"
+        });
+        assert_eq!(event_kind(&record), None);
+    }
+
+    #[test]
+    fn context_cache_enriches_permission_and_elicitation_events() {
+        let mut cache = EventContextCache::default();
+        cache.observe(&libslop::Record {
+            cursor: None,
+            source: "hook".into(),
+            event_type: "PermissionRequest".into(),
+            pane_id: Some("%7".into()),
+            payload: json!({ "tool_name": "Bash", "tool_input": { "command": "rm -rf build" } }),
+        });
+        let waiting = libslop::Record {
+            cursor: None,
+            source: "slopd".into(),
+            event_type: "DetailedStateChange".into(),
+            pane_id: Some("%7".into()),
+            payload: json!({
+                "detailed_state": "awaiting_input_permission",
+                "previous_detailed_state": "busy_tool_use"
+            }),
+        };
+        let enriched = cache.enrich("awaiting_input", &waiting, None, None);
+        assert_eq!(enriched["tool_name"], "Bash");
+        assert_eq!(enriched["tool_input"]["command"], "rm -rf build");
+
+        cache.observe(&libslop::Record {
+            cursor: None,
+            source: "hook".into(),
+            event_type: "Elicitation".into(),
+            pane_id: Some("vm:box-1".into()),
+            payload: json!({ "message": "Which database should I query?" }),
+        });
+        let ask = libslop::Record {
+            cursor: None,
+            source: "slopd".into(),
+            event_type: "DetailedStateChange".into(),
+            pane_id: Some("vm:box-1".into()),
+            payload: json!({
+                "detailed_state": "awaiting_input_elicitation",
+                "previous_detailed_state": "busy_processing"
+            }),
+        };
+        let enriched_ask = cache.enrich("awaiting_input", &ask, None, None);
+        assert_eq!(enriched_ask["message"], "Which database should I query?");
     }
 
     #[test]

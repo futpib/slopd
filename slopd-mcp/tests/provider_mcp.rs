@@ -448,5 +448,107 @@ provider = "vm"
     assert_eq!(recovered["pane_id"], "vm:aab-1428");
     assert_eq!(recovered["already_open"], false);
 
+    // Subscribe to slopd://events/agents and verify provider-emitted Stop and awaiting_input
+    // events arrive as native MCP notifications/resources/updated.
+    let mut sse = http
+        .post(format!("http://{addr}/mcp"))
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Protocol-Version", "2026-07-28")
+        .header("Mcp-Method", "subscriptions/listen")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 900,
+            "method": "subscriptions/listen",
+            "params": {
+                "notifications": { "resourceSubscriptions": ["slopd://events/agents"] },
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientInfo": { "name": "provider-notif-test", "version": "1" },
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(sse.status().is_success(), "subscribe status: {}", sse.status());
+    // Consume the initial acknowledgment frame.
+    let ack_chunk = tokio::time::timeout(Duration::from_secs(5), sse.chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let ack_text = String::from_utf8_lossy(&ack_chunk);
+    assert!(
+        ack_text.contains("notifications/subscriptions/acknowledged"),
+        "expected ack, got: {ack_text}"
+    );
+
+    // Trigger a provider turn on vm:aab-1428 which emits hook/Stop.
+    let _ = call_tool(
+        &http,
+        addr,
+        &session,
+        10,
+        "message_existing_agent",
+        json!({ "pane_id": "vm:aab-1428", "prompt": "Notify via MCP resource" }),
+    )
+    .await;
+
+    // Wait for notifications/resources/updated for slopd://events/agents.
+    let mut buf = String::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if buf.contains("notifications/resources/updated") && buf.contains("slopd://events/agents") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "did not receive provider notification: {buf}");
+        let chunk = tokio::time::timeout(Duration::from_secs(5), sse.chunk())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("sse closed");
+        buf.push_str(&String::from_utf8_lossy(&chunk));
+    }
+
+    // Read slopd://events/agents and verify the provider completed event carries metadata & reply.
+    let (_, read_resp) = post_mcp(
+        &http,
+        addr,
+        Some(&session),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "resources/read",
+            "params": { "uri": "slopd://events/agents" }
+        }),
+    )
+    .await;
+    let feed: Value = serde_json::from_str(
+        read_resp["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let provider_ev = feed["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|e| {
+            e["kind"] == "completed"
+                && e["pane_id"] == "vm:aab-1428"
+                && e["reply"] == "Handled: Notify via MCP resource"
+        })
+        .unwrap_or_else(|| panic!("provider completed event missing in {feed}"));
+    assert!(
+        provider_ev["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t == "slopd-mcp"),
+        "{provider_ev}"
+    );
+
     kill_slopd(slopd);
 }
