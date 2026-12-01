@@ -96,6 +96,76 @@ fn http_client() -> reqwest::Client {
         .unwrap()
 }
 
+async fn wait_for_request_result(
+    client: &reqwest::Client,
+    addr: SocketAddr,
+    token: Option<&str>,
+    session: Option<&str>,
+    path: &str,
+    request_id: &str,
+) -> Value {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut id = 9000u64;
+    loop {
+        let response = call_tool_at(
+            client,
+            addr,
+            token,
+            session,
+            path,
+            id,
+            "get_agent_result",
+            json!({ "request_id": request_id }),
+        )
+        .await;
+        id += 1;
+        let payload = tool_payload(&response);
+        if payload["finished"] == true {
+            return payload;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for request {request_id}: {payload}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn wait_for_request_pane(
+    client: &reqwest::Client,
+    addr: SocketAddr,
+    token: Option<&str>,
+    session: Option<&str>,
+    path: &str,
+    request_id: &str,
+) -> String {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut id = 9500u64;
+    loop {
+        let response = call_tool_at(
+            client,
+            addr,
+            token,
+            session,
+            path,
+            id,
+            "get_agent_result",
+            json!({ "request_id": request_id }),
+        )
+        .await;
+        id += 1;
+        let payload = tool_payload(&response);
+        if let Some(pane_id) = payload["pane_id"].as_str() {
+            return pane_id.to_owned();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for pane_id on {request_id}: {payload}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn rpc(
     client: &reqwest::Client,
     addr: SocketAddr,
@@ -528,10 +598,9 @@ async fn lists_supervisor_tools_and_requires_bearer() {
         .find(|tool| tool["name"] == "get_agent_result")
         .unwrap();
     assert!(
-        get_agent_result["description"]
-            .as_str()
-            .unwrap()
-            .contains("wait_seconds")
+        get_agent_result["inputSchema"]["properties"]
+            .get("wait_seconds")
+            .is_none()
     );
     assert!(
         get_agent_result["inputSchema"]["properties"]
@@ -541,9 +610,10 @@ async fn lists_supervisor_tools_and_requires_bearer() {
     let result_properties = &get_agent_result["outputSchema"]["properties"];
     assert_eq!(result_properties["reply"]["type"], "string");
     assert_eq!(result_properties["finished"]["type"], "boolean");
+    assert_eq!(result_properties["resource_uri"]["type"], "string");
     assert_eq!(
         result_properties["status"]["enum"],
-        json!(["pending", "completed", "failed", "not_found"])
+        json!(["pending", "completed", "failed", "cancelled", "not_found"])
     );
     for removed in [
         "answer",
@@ -733,15 +803,22 @@ async fn natural_surface_separates_new_and_existing_agents() {
             "dispatch_tool",
         ]
     );
-    for name in ["start_new_agent", "message_existing_agent"] {
+    for name in [
+        "start_new_agent",
+        "fork_agent",
+        "message_existing_agent",
+        "get_agent_result",
+    ] {
         let tool = listed["result"]["tools"]
             .as_array()
             .unwrap()
             .iter()
             .find(|tool| tool["name"] == name)
             .unwrap();
-        assert_eq!(
-            tool["inputSchema"]["properties"]["wait_seconds"]["default"], 3,
+        assert!(
+            tool["inputSchema"]["properties"]
+                .get("wait_seconds")
+                .is_none(),
             "{tool}"
         );
     }
@@ -831,12 +908,19 @@ async fn natural_surface_separates_new_and_existing_agents() {
         "message_existing_agent",
         json!({
             "backend": "codex",
-            "prompt": "MUST_NOT_CREATE",
-            "wait_seconds": 10
+            "prompt": "MUST_NOT_CREATE"
         }),
     )
     .await;
-    let missing = tool_payload(&missing);
+    let missing = wait_for_request_result(
+        &client,
+        addr,
+        None,
+        session.as_deref(),
+        "/mcp",
+        tool_payload(&missing)["request_id"].as_str().unwrap(),
+    )
+    .await;
     assert_eq!(missing["status"], "failed", "{missing}");
     assert!(missing["pane_id"].is_null(), "{missing}");
     assert!(
@@ -857,12 +941,19 @@ async fn natural_surface_separates_new_and_existing_agents() {
         json!({
             "account": "codex",
             "backend": "codex",
-            "prompt": "NEW_INTENT_CANARY",
-            "wait_seconds": 10
+            "prompt": "NEW_INTENT_CANARY"
         }),
     )
     .await;
-    let started = tool_payload(&started);
+    let started = wait_for_request_result(
+        &client,
+        addr,
+        None,
+        session.as_deref(),
+        "/mcp",
+        tool_payload(&started)["request_id"].as_str().unwrap(),
+    )
+    .await;
     assert_eq!(started["status"], "completed", "{started}");
     assert!(
         started["reply"]
@@ -882,12 +973,19 @@ async fn natural_surface_separates_new_and_existing_agents() {
         "message_existing_agent",
         json!({
             "account": "codex",
-            "prompt": "EXISTING_INTENT_CANARY",
-            "wait_seconds": 10
+            "prompt": "EXISTING_INTENT_CANARY"
         }),
     )
     .await;
-    let messaged = tool_payload(&messaged);
+    let messaged = wait_for_request_result(
+        &client,
+        addr,
+        None,
+        session.as_deref(),
+        "/mcp",
+        tool_payload(&messaged)["request_id"].as_str().unwrap(),
+    )
+    .await;
     assert_eq!(messaged["status"], "completed", "{messaged}");
     assert_eq!(messaged["pane_id"], pane_id, "{messaged}");
     assert!(
@@ -1024,12 +1122,19 @@ async fn new_agents_launch_with_the_requested_model_and_existing_ones_refuse_it(
             "account": "codex",
             "prompt": "MODEL_CANARY",
             "model": "mock-model-1.5",
-            "effort": "Max",
-            "wait_seconds": 10
+            "effort": "Max"
         }),
     )
     .await;
-    let started = tool_payload(&started);
+    let started = wait_for_request_result(
+        &client,
+        addr,
+        None,
+        session.as_deref(),
+        "/mcp",
+        tool_payload(&started)["request_id"].as_str().unwrap(),
+    )
+    .await;
     assert_eq!(started["status"], "completed", "{started}");
     assert_eq!(started["reply"], "mock response: MODEL_CANARY");
     let pane_id = started["pane_id"].as_str().unwrap().to_string();
@@ -1130,10 +1235,18 @@ async fn claude_agents_take_effort_and_existing_ones_refuse_it() {
         "/mcp",
         301,
         "start_new_agent",
-        json!({ "prompt": "EFFORT_CANARY", "effort": "max", "wait_seconds": 10 }),
+        json!({ "prompt": "EFFORT_CANARY", "effort": "max" }),
     )
     .await;
-    let started = tool_payload(&started);
+    let started = wait_for_request_result(
+        &client,
+        addr,
+        None,
+        session.as_deref(),
+        "/mcp",
+        tool_payload(&started)["request_id"].as_str().unwrap(),
+    )
+    .await;
     let pane_id = started["pane_id"].as_str().unwrap().to_string();
     let args = pane_process_args(&env, &pane_id);
     assert!(
@@ -1178,7 +1291,15 @@ async fn natural_surface_blocks_unconfirmed_parallel_starts() {
     .await;
     let first = tool_payload(&first);
     assert_eq!(first["status"], "pending", "{first}");
-    let first_pane = first["pane_id"].as_str().unwrap().to_string();
+    let first_pane = wait_for_request_pane(
+        &client,
+        addr,
+        None,
+        session.as_deref(),
+        "/mcp",
+        first["request_id"].as_str().unwrap(),
+    )
+    .await;
 
     let blocked = call_tool_at(
         &client,
@@ -1227,12 +1348,19 @@ async fn natural_surface_blocks_unconfirmed_parallel_starts() {
         "start_new_agent",
         json!({
             "prompt": "PARALLEL_AGENT_CANARY",
-            "parallel": true,
-            "wait_seconds": 10
+            "parallel": true
         }),
     )
     .await;
-    let parallel = tool_payload(&parallel);
+    let parallel = wait_for_request_result(
+        &client,
+        addr,
+        None,
+        session.as_deref(),
+        "/mcp",
+        tool_payload(&parallel)["request_id"].as_str().unwrap(),
+    )
+    .await;
     let parallel_pane = parallel["pane_id"].as_str().unwrap().to_string();
     assert_ne!(parallel_pane, first_pane, "{parallel}");
 
@@ -1413,11 +1541,19 @@ async fn natural_surface_discovers_and_dispatches_tools_by_name() {
         "dispatch_tool",
         json!({
             "name": "start_new_agent",
-            "arguments": { "prompt": "DISPATCH_SOURCE_CANARY", "wait_seconds": 10 }
+            "arguments": { "prompt": "DISPATCH_SOURCE_CANARY" }
         }),
     )
     .await;
-    let started = tool_payload(&started);
+    let started = wait_for_request_result(
+        &client,
+        addr,
+        None,
+        session.as_deref(),
+        "/mcp",
+        tool_payload(&started)["request_id"].as_str().unwrap(),
+    )
+    .await;
     assert_eq!(started["status"], "completed", "{started}");
     let source = started["pane_id"].as_str().unwrap().to_string();
     let forked = call(
@@ -1425,11 +1561,19 @@ async fn natural_surface_discovers_and_dispatches_tools_by_name() {
         "dispatch_tool",
         json!({
             "name": "fork_agent",
-            "arguments": { "pane_id": source, "prompt": "DISPATCH_FORK_CANARY", "wait_seconds": 10 }
+            "arguments": { "pane_id": source, "prompt": "DISPATCH_FORK_CANARY" }
         }),
     )
     .await;
-    let forked = tool_payload(&forked);
+    let forked = wait_for_request_result(
+        &client,
+        addr,
+        None,
+        session.as_deref(),
+        "/mcp",
+        tool_payload(&forked)["request_id"].as_str().unwrap(),
+    )
+    .await;
     assert_eq!(forked["status"], "completed", "{forked}");
     assert_ne!(forked["pane_id"], source, "{forked}");
 
@@ -1503,20 +1647,36 @@ async fn natural_surface_forks_an_agent_with_its_conversation() {
     let started = call(
         181,
         "start_new_agent",
-        json!({ "prompt": "FORK_SOURCE_CANARY", "wait_seconds": 10 }),
+        json!({ "prompt": "FORK_SOURCE_CANARY" }),
     )
     .await;
-    let started = tool_payload(&started);
+    let started = wait_for_request_result(
+        &client,
+        addr,
+        None,
+        session.as_deref(),
+        "/mcp",
+        tool_payload(&started)["request_id"].as_str().unwrap(),
+    )
+    .await;
     assert_eq!(started["status"], "completed", "{started}");
     let source = started["pane_id"].as_str().unwrap().to_string();
 
     let forked = call(
         182,
         "fork_agent",
-        json!({ "pane_id": source, "prompt": "FORK_CHILD_CANARY", "wait_seconds": 10 }),
+        json!({ "pane_id": source, "prompt": "FORK_CHILD_CANARY" }),
     )
     .await;
-    let forked = tool_payload(&forked);
+    let forked = wait_for_request_result(
+        &client,
+        addr,
+        None,
+        session.as_deref(),
+        "/mcp",
+        tool_payload(&forked)["request_id"].as_str().unwrap(),
+    )
+    .await;
     assert_eq!(forked["status"], "completed", "{forked}");
     assert_eq!(
         forked["reply"].as_str().map(str::trim),
@@ -1530,7 +1690,7 @@ async fn natural_surface_forks_an_agent_with_its_conversation() {
     let repeated = call(
         183,
         "fork_agent",
-        json!({ "pane_id": source, "prompt": "FORK_CHILD_CANARY", "wait_seconds": 10 }),
+        json!({ "pane_id": source, "prompt": "FORK_CHILD_CANARY" }),
     )
     .await;
     let repeated = tool_payload(&repeated);
@@ -1565,19 +1725,35 @@ async fn natural_surface_forks_an_agent_with_its_conversation() {
     let followed = call(
         186,
         "message_existing_agent",
-        json!({ "prompt": "FORK_FOLLOW_UP_CANARY", "wait_seconds": 10 }),
+        json!({ "prompt": "FORK_FOLLOW_UP_CANARY" }),
     )
     .await;
-    let followed = tool_payload(&followed);
+    let followed = wait_for_request_result(
+        &client,
+        addr,
+        None,
+        session.as_deref(),
+        "/mcp",
+        tool_payload(&followed)["request_id"].as_str().unwrap(),
+    )
+    .await;
     assert_eq!(followed["pane_id"], fork, "{followed}");
 
     let unknown = call(
         187,
         "fork_agent",
-        json!({ "pane_id": "%999999", "prompt": "FORK_UNKNOWN_CANARY", "wait_seconds": 10 }),
+        json!({ "pane_id": "%999999", "prompt": "FORK_UNKNOWN_CANARY" }),
     )
     .await;
-    let unknown = tool_payload(&unknown);
+    let unknown = wait_for_request_result(
+        &client,
+        addr,
+        None,
+        session.as_deref(),
+        "/mcp",
+        tool_payload(&unknown)["request_id"].as_str().unwrap(),
+    )
+    .await;
     assert_eq!(unknown["status"], "failed", "{unknown}");
     assert!(unknown["pane_id"].is_null(), "{unknown}");
     let overview = call(188, "get_work_overview", json!({})).await;
@@ -1650,10 +1826,18 @@ async fn natural_surface_lists_and_recovers_closed_agents() {
     let started = call(
         211,
         "start_new_agent",
-        json!({ "prompt": "RECOVER_SOURCE_CANARY", "wait_seconds": 10 }),
+        json!({ "prompt": "RECOVER_SOURCE_CANARY" }),
     )
     .await;
-    let started = tool_payload(&started);
+    let started = wait_for_request_result(
+        &client,
+        addr,
+        None,
+        session.as_deref(),
+        "/mcp",
+        tool_payload(&started)["request_id"].as_str().unwrap(),
+    )
+    .await;
     assert_eq!(started["status"], "completed", "{started}");
     let source = started["pane_id"].as_str().unwrap().to_string();
     let closed = call(212, "close_agent", json!({ "pane_id": source })).await;
@@ -1746,10 +1930,18 @@ async fn natural_surface_lists_and_recovers_closed_agents() {
     let followed = call(
         223,
         "message_existing_agent",
-        json!({ "pane_id": revived, "prompt": "RECOVER_FOLLOW_UP_CANARY", "wait_seconds": 10 }),
+        json!({ "pane_id": revived, "prompt": "RECOVER_FOLLOW_UP_CANARY" }),
     )
     .await;
-    let followed = tool_payload(&followed);
+    let followed = wait_for_request_result(
+        &client,
+        addr,
+        None,
+        session.as_deref(),
+        "/mcp",
+        tool_payload(&followed)["request_id"].as_str().unwrap(),
+    )
+    .await;
     assert_eq!(followed["status"], "completed", "{followed}");
     assert_eq!(
         followed["reply"].as_str().map(str::trim),
@@ -1827,7 +2019,7 @@ async fn natural_surface_lists_and_recovers_closed_agents() {
 }
 
 #[tokio::test]
-async fn natural_surface_mailboxes_slow_work_after_three_seconds() {
+async fn natural_surface_returns_immediately_without_blocking() {
     let Some((env, _daemon, _claude_config)) = spawn_env() else {
         eprintln!("skipping: tmux is unavailable");
         return;
@@ -1836,34 +2028,62 @@ async fn natural_surface_mailboxes_slow_work_after_three_seconds() {
     let client = http_client();
     let (_, session) = initialize_at(&client, addr, None, "/mcp").await;
 
+    // Removed wait_seconds is strictly rejected by the schema.
+    for (id, name, args) in [
+        (15, "start_new_agent", json!({ "prompt": "hi", "wait_seconds": 5 })),
+        (16, "message_existing_agent", json!({ "prompt": "hi", "wait_seconds": 5 })),
+        (17, "fork_agent", json!({ "pane_id": "%1", "prompt": "hi", "wait_seconds": 5 })),
+        (18, "get_agent_result", json!({ "wait_seconds": 5 })),
+    ] {
+        let rejected = call_tool_at(&client, addr, None, session.as_deref(), "/mcp", id, name, args).await;
+        assert_eq!(rejected["error"]["code"], -32602, "{name} {rejected}");
+    }
+
     let before = std::time::Instant::now();
-    let pending = call_tool_at(
+    let response = call_tool_at(
         &client,
         addr,
         None,
         session.as_deref(),
         "/mcp",
-        16,
+        19,
         "start_new_agent",
         json!({ "prompt": "::mock sleep 10s" }),
     )
     .await;
     let elapsed = before.elapsed();
-    let pending = tool_payload(&pending);
+    assert!(elapsed < Duration::from_secs(2), "start_new_agent blocked for {elapsed:?}");
+    assert!(
+        response["result"]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|block| block["type"] == "resource_link"
+                && block["uri"]
+                    .as_str()
+                    .is_some_and(|uri| uri.starts_with("slopd://requests/"))),
+        "{response}"
+    );
+    let pending = tool_payload(&response);
     assert_eq!(pending["status"], "pending", "{pending}");
-    assert!(elapsed >= Duration::from_secs(2), "{elapsed:?}");
-    assert!(elapsed < Duration::from_secs(8), "{elapsed:?}");
     assert_eq!(pending["finished"], false, "{pending}");
+    let request_id = pending["request_id"].as_str().unwrap();
+    assert_eq!(
+        pending["resource_uri"],
+        format!("slopd://requests/{request_id}"),
+        "{pending}"
+    );
     // A pending result is only facts: no reply, error, or routing text yet.
-    let keys = pending
+    let mut keys = pending
         .as_object()
         .unwrap()
         .keys()
         .cloned()
         .collect::<Vec<_>>();
+    keys.retain(|k| k != "pane_id");
     assert_eq!(
         keys,
-        ["finished", "pane_id", "request_id", "status"],
+        ["finished", "request_id", "resource_uri", "status"],
         "{pending}"
     );
 }
@@ -1915,18 +2135,15 @@ async fn delivered_requests_resume_after_a_restart() {
     let addr = start_mcp_with_request_state(env.socket_path(), state.clone()).await;
     let client = http_client();
     let (_, session) = initialize_at(&client, addr, None, "/mcp").await;
-    let result = call_tool_at(
+    let result = wait_for_request_result(
         &client,
         addr,
         None,
         session.as_deref(),
         "/mcp",
-        2,
-        "get_agent_result",
-        json!({ "request_id": "delivered", "wait_seconds": 30 }),
+        "delivered",
     )
     .await;
-    let result = tool_payload(&result);
     assert_eq!(result["status"], "completed", "{result}");
     assert_eq!(
         result["reply"].as_str().map(str::trim_end),
@@ -2830,12 +3047,19 @@ async fn codex_wait_for_reply_crosses_retry_and_reports_terminal_failure() {
             "account": "codex",
             "backend": "codex",
             "prompt": "FAIL_USAGE_LIMIT_ONCE",
-            "new_agent": true,
-            "wait_seconds": 10
+            "new_agent": true
         }),
     )
     .await;
-    let recovered = tool_payload(&recovered);
+    let recovered = wait_for_request_result(
+        &client,
+        addr,
+        None,
+        control_session.as_deref(),
+        "/mcp/slopctl",
+        tool_payload(&recovered)["request_id"].as_str().unwrap(),
+    )
+    .await;
     assert_eq!(recovered["status"], "completed", "{recovered}");
     assert_eq!(recovered["reply"], "mock response: continue", "{recovered}");
 
@@ -2850,12 +3074,19 @@ async fn codex_wait_for_reply_crosses_retry_and_reports_terminal_failure() {
             "account": "codex",
             "backend": "codex",
             "prompt": "FAIL_AUTHENTICATION",
-            "new_agent": true,
-            "wait_seconds": 10
+            "new_agent": true
         }),
     )
     .await;
-    let terminal = tool_payload(&terminal);
+    let terminal = wait_for_request_result(
+        &client,
+        addr,
+        None,
+        control_session.as_deref(),
+        "/mcp/slopctl",
+        tool_payload(&terminal)["request_id"].as_str().unwrap(),
+    )
+    .await;
     assert_eq!(terminal["status"], "failed", "{terminal}");
     assert!(
         terminal["error"]
@@ -2913,12 +3144,21 @@ async fn implicit_mutations_create_owned_panes_instead_of_using_untagged_matches
         "message_existing_agent",
         json!({
             "pane_id": unowned,
-            "prompt": "EXPLICIT_UNOWNED_CANARY",
-            "wait_seconds": 10
+            "prompt": "EXPLICIT_UNOWNED_CANARY"
         }),
     )
     .await;
-    let explicitly_messaged = tool_payload(&explicitly_messaged);
+    let explicitly_messaged = wait_for_request_result(
+        &client,
+        addr,
+        None,
+        simple_session.as_deref(),
+        "/mcp",
+        tool_payload(&explicitly_messaged)["request_id"]
+            .as_str()
+            .unwrap(),
+    )
+    .await;
     assert_eq!(explicitly_messaged["pane_id"], unowned);
     assert_eq!(explicitly_messaged["status"], "completed");
     assert_eq!(
@@ -2936,12 +3176,19 @@ async fn implicit_mutations_create_owned_panes_instead_of_using_untagged_matches
         json!({
             "account": "codex",
             "backend": "codex",
-            "prompt": "IMPLICIT_OWNERSHIP_CANARY",
-            "wait_seconds": 10
+            "prompt": "IMPLICIT_OWNERSHIP_CANARY"
         }),
     )
     .await;
-    let asked = tool_payload(&asked);
+    let asked = wait_for_request_result(
+        &client,
+        addr,
+        None,
+        session.as_deref(),
+        "/mcp/slopctl",
+        tool_payload(&asked)["request_id"].as_str().unwrap(),
+    )
+    .await;
     let owned = asked["pane_id"].as_str().unwrap().to_string();
     assert_ne!(owned, unowned);
     assert_eq!(asked["status"], "completed");
@@ -3003,8 +3250,7 @@ async fn failed_agent_start_is_current_deduplicated_and_not_silently_replaced() 
         "account": "broken",
         "backend": "codex",
         "prompt": "START_FAILURE_CANARY",
-        "new_agent": true,
-        "wait_seconds": 10
+        "new_agent": true
     });
 
     let first = call_tool(
@@ -3017,7 +3263,15 @@ async fn failed_agent_start_is_current_deduplicated_and_not_silently_replaced() 
         first_arguments.clone(),
     )
     .await;
-    let first = tool_payload(&first);
+    let first = wait_for_request_result(
+        &client,
+        addr,
+        None,
+        session.as_deref(),
+        "/mcp/slopctl",
+        tool_payload(&first)["request_id"].as_str().unwrap(),
+    )
+    .await;
     assert_eq!(first["status"], "failed", "{first}");
     assert_eq!(first["finished"], true, "{first}");
     assert!(first.get("request_reused").is_none(), "{first}");
@@ -3055,12 +3309,19 @@ async fn failed_agent_start_is_current_deduplicated_and_not_silently_replaced() 
         json!({
             "account": "broken",
             "backend": "codex",
-            "prompt": "FOLLOW_UP_CANARY",
-            "wait_seconds": 10
+            "prompt": "FOLLOW_UP_CANARY"
         }),
     )
     .await;
-    let follow_up = tool_payload(&follow_up);
+    let follow_up = wait_for_request_result(
+        &client,
+        addr,
+        None,
+        session.as_deref(),
+        "/mcp/slopctl",
+        tool_payload(&follow_up)["request_id"].as_str().unwrap(),
+    )
+    .await;
     assert_eq!(follow_up["status"], "failed", "{follow_up}");
     assert_eq!(follow_up["pane_id"], first_pane, "{follow_up}");
     assert_ne!(follow_up["request_id"], first_request, "{follow_up}");
@@ -3240,12 +3501,19 @@ async fn simple_mode_hides_events_and_waits_for_the_final_reply() {
         "ask_or_tell_agent",
         json!({
             "backend": "codex",
-            "prompt": "MAILBOX_SYNC_CANARY",
-            "wait_seconds": 10
+            "prompt": "MAILBOX_SYNC_CANARY"
         }),
     )
     .await;
-    let asked = tool_payload(&asked);
+    let asked = wait_for_request_result(
+        &client,
+        addr,
+        None,
+        control_session.as_deref(),
+        "/mcp/slopctl",
+        tool_payload(&asked)["request_id"].as_str().unwrap(),
+    )
+    .await;
     assert_eq!(asked["pane_id"], pane_id);
     assert_eq!(asked["status"], "completed");
     assert_eq!(asked["reply"], "mock response: MAILBOX_SYNC_CANARY");
@@ -3362,8 +3630,7 @@ async fn simple_mode_hides_events_and_waits_for_the_final_reply() {
         "ask_or_tell_agent",
         json!({
             "pane_id": pane_id.clone(),
-            "prompt": "::mock active",
-            "wait_seconds": 0
+            "prompt": "::mock active"
         }),
     )
     .await;
@@ -3401,17 +3668,15 @@ async fn simple_mode_hides_events_and_waits_for_the_final_reply() {
     .await;
     assert_eq!(tool_payload(&steered)["pane_ids"], json!([pane_id]));
 
-    let completed = call_tool(
+    let completed = wait_for_request_result(
         &client,
         addr,
         None,
         fresh_session.as_deref(),
-        93,
-        "get_agent_result",
-        json!({ "wait_seconds": 10 }),
+        "/mcp/slopctl",
+        &pending_id,
     )
     .await;
-    let completed = tool_payload(&completed);
     assert_eq!(completed["request_id"], pending_id);
     assert_eq!(completed["status"], "completed");
     assert_eq!(completed["finished"], true);

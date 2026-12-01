@@ -98,7 +98,7 @@ pub fn all() -> Vec<Tool> {
         ),
         tool(
             "start_new_agent",
-            "Start a new, independent agent with prompt as its first task. Waits wait_seconds, then returns the request: completed with the reply, failed with the error, or pending while the agent keeps working, which get_agent_result follows up on. While another request is pending, a new agent needs parallel=true. Omit backend, account, model, and effort for the defaults.",
+            "Start a new, independent agent with prompt as its first task. Returns right away with a pending request_id and subscribable resource (slopd://requests/<id>), or an MCP task handle when supported. Follow up with get_agent_result or read_agent_reply. While another request is pending, needs parallel=true. Omit backend, account, model, and effort for defaults.",
             json!({
                 "type": "object",
                 "properties": {
@@ -107,8 +107,7 @@ pub fn all() -> Vec<Tool> {
                     "model": model_schema(),
                     "effort": effort_schema(),
                     "prompt": { "type": "string", "description": "The new agent's first task." },
-                    "parallel":{ "type": "boolean", "default": false, "description": "Start alongside a pending request instead of being rejected." },
-                    "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 300, "default": 3, "description": "Seconds to wait for the reply before returning a pending request." }
+                    "parallel":{ "type": "boolean", "default": false, "description": "Start alongside a pending request instead of being rejected." }
                 },
                 "required": ["prompt"],
                 "additionalProperties": false
@@ -116,13 +115,12 @@ pub fn all() -> Vec<Tool> {
         ),
         tool(
             "fork_agent",
-            "Start a new agent from a copy of the conversation of the agent in pane_id and send it prompt. The source agent receives nothing. The fork runs the source's backend and account in its working directory. Returns the request like start_new_agent; its pane_id is the fork.",
+            "Start a new agent from a copy of the conversation of the agent in pane_id and send it prompt. The source agent receives nothing. The fork runs the source's backend and account in its working directory. Returns right away with a pending request like start_new_agent; its pane_id is the fork once ready.",
             json!({
                 "type": "object",
                 "properties": {
                     "pane_id": pane_id_schema(),
-                    "prompt": { "type": "string", "description": "The fork's task." },
-                    "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 300, "default": 3, "description": "Seconds to wait for the reply before returning a pending request." }
+                    "prompt": { "type": "string", "description": "The fork's task." }
                 },
                 "required": ["pane_id", "prompt"],
                 "additionalProperties": false
@@ -130,7 +128,7 @@ pub fn all() -> Vec<Tool> {
         ),
         tool(
             "message_existing_agent",
-            "Send prompt to an existing agent: the one in pane_id, or the one contacted most recently when pane_id is omitted (tag, backend, and account narrow that choice). Use it for follow-ups, corrections, and new tasks for an agent that already exists. interrupt=true stops a busy agent's turn first. Returns the request like start_new_agent. An agent keeps the model and effort it started with.",
+            "Send prompt to an existing agent: the one in pane_id, or the one contacted most recently when pane_id is omitted (tag, backend, and account narrow that choice). Use it for follow-ups, corrections, and new tasks for an existing agent. interrupt=true stops a busy turn first. Returns right away like start_new_agent. Keeps its starting model and effort.",
             json!({
                 "type": "object",
                 "properties": {
@@ -139,7 +137,6 @@ pub fn all() -> Vec<Tool> {
                     "backend": backend_schema(),
                     "account": { "type": "string" },
                     "prompt": { "type": "string" },
-                    "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 300, "default": 3, "description": "Seconds to wait for the reply before returning a pending request." },
                     "interrupt": { "type": "boolean", "default": false, "description": "Interrupt a busy agent's turn before sending." }
                 },
                 "required": ["prompt"],
@@ -202,7 +199,7 @@ pub fn all() -> Vec<Tool> {
         ),
         tool(
             "ask_or_tell_agent",
-            "Send prompt to an agent, choosing an existing one or creating one: the lower-level form of start_new_agent and message_existing_agent. new_agent=true always creates one, and model and effort need it. An identical call within a minute returns the original request. Returns the request like start_new_agent.",
+            "Send prompt to an agent, choosing an existing one or creating one: the lower-level form of start_new_agent and message_existing_agent. new_agent=true always creates one, and model and effort need it. An identical call within a minute returns the original request. Returns right away like start_new_agent.",
             json!({
                 "type": "object",
                 "properties": {
@@ -213,7 +210,6 @@ pub fn all() -> Vec<Tool> {
                     "model": model_schema(),
                     "effort": effort_schema(),
                     "prompt": { "type": "string" },
-                    "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 300, "default": 3, "description": "Seconds to wait for the reply before returning a pending request." },
                     "interrupt": { "type": "boolean", "default": false },
                     "new_agent":{ "type": "boolean", "default": false, "description": "Create a new agent instead of choosing an existing one." }
                 },
@@ -223,13 +219,12 @@ pub fn all() -> Vec<Tool> {
         ),
         tool(
             "get_agent_result",
-            "Get the current state of work given to an agent: the request named by request_id, the latest request for pane_id, or the latest request overall. wait_seconds waits for it to finish first. A pending request may have finished since it was returned, so check here when the user asks about progress or results.",
+            "Get the current state of work given to an agent immediately without blocking: the request named by request_id, the latest request for pane_id, or the latest request overall. A pending request may have finished since it was returned, so check here when the user asks about progress or results.",
             json!({
                 "type": "object",
                 "properties": {
                     "request_id": { "type": "string" },
-                    "pane_id": pane_id_schema(),
-                    "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 300, "default": 0 }
+                    "pane_id": pane_id_schema()
                 },
                 "additionalProperties": false
             }),
@@ -520,13 +515,14 @@ fn output_schema(name: &str) -> Value {
         }
         "get_agent_result" => {
             let mut properties = mailbox_result_properties();
-            properties["status"]["enum"] = json!(["pending", "completed", "failed", "not_found"]);
+            properties["status"]["enum"] =
+                json!(["pending", "completed", "failed", "cancelled", "not_found"]);
             properties
         }
         "read_agent_reply" => json!({
             "request_id": { "type": ["string", "null"] },
             "pane_id": { "anyOf": [pane_id_schema(), { "type": "null" }] },
-            "status": { "type": "string", "enum": ["completed", "in_progress", "pending", "failed", "no_reply"] },
+            "status": { "type": "string", "enum": ["completed", "in_progress", "pending", "failed", "cancelled", "no_reply"] },
             "text": { "type": ["string", "null"], "description": "This page of the reply, verbatim." },
             "offset": { "type": "integer" },
             "next_offset": { "type": ["integer", "null"], "description": "Offset of the next page; null on the last page." },
@@ -630,8 +626,9 @@ fn memory_entry_schema() -> Value {
 fn mailbox_result_properties() -> Value {
     json!({
         "request_id": { "type": "string" },
+        "resource_uri": { "type": "string", "description": "Subscribable MCP resource URI for this request (slopd://requests/<request_id>)." },
         "pane_id": pane_id_schema(),
-        "status": { "type": "string", "enum": ["pending", "completed", "failed"] },
+        "status": { "type": "string", "enum": ["pending", "completed", "failed", "cancelled"] },
         "finished": { "type": "boolean" },
         "reply": { "type": "string", "description": "The agent's final reply, verbatim." },
         "error": { "type": "string" }

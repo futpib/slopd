@@ -238,6 +238,36 @@ async fn call_tool(
     resp["result"]["structuredContent"].clone()
 }
 
+async fn wait_for_request(
+    http: &reqwest::Client,
+    addr: SocketAddr,
+    session: &str,
+    request_id: &str,
+) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut id = 500u64;
+    loop {
+        let res = call_tool(
+            http,
+            addr,
+            session,
+            id,
+            "get_agent_result",
+            json!({ "request_id": request_id }),
+        )
+        .await;
+        id += 1;
+        if res["finished"] == true {
+            return res;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {request_id}: {res}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test]
 async fn mcp_treats_provider_sessions_as_first_class_panes() {
     build_bin("slopd");
@@ -336,44 +366,51 @@ provider = "vm"
     .await;
     assert!(reply["text"].as_str().unwrap().contains("Supabase"));
 
-    // message_existing_agent delivers prompt and resolves reply from push notification.
-    let msg_res = call_tool(
+    // message_existing_agent returns immediately and resolves reply from push notification.
+    let msg_pending = call_tool(
         &http,
         addr,
         &session,
         4,
         "message_existing_agent",
-        json!({ "pane_id": "vm:aab-1428", "prompt": "Use the fallback query", "wait_seconds": 10 }),
+        json!({ "pane_id": "vm:aab-1428", "prompt": "Use the fallback query" }),
     )
     .await;
+    assert_eq!(msg_pending["pane_id"], "vm:aab-1428");
+    let msg_id = msg_pending["request_id"].as_str().unwrap();
+    let msg_res = wait_for_request(&http, addr, &session, msg_id).await;
     assert_eq!(msg_res["pane_id"], "vm:aab-1428");
     assert_eq!(msg_res["status"], "completed");
     assert_eq!(msg_res["reply"], "Handled: Use the fallback query");
 
     // start_new_agent on account "vm" creates a new provider session and sends prompt.
-    let start_res = call_tool(
+    let start_pending = call_tool(
         &http,
         addr,
         &session,
         5,
         "start_new_agent",
-        json!({ "account": "vm", "prompt": "Investigate DEE-99", "wait_seconds": 10 }),
+        json!({ "account": "vm", "prompt": "Investigate DEE-99" }),
     )
     .await;
+    let start_id = start_pending["request_id"].as_str().unwrap();
+    let start_res = wait_for_request(&http, addr, &session, start_id).await;
     assert_eq!(start_res["pane_id"], "vm:started-2");
     assert_eq!(start_res["status"], "completed");
     assert_eq!(start_res["reply"], "Handled: Investigate DEE-99");
 
     // fork_agent forks vm:aab-1428 and sends prompt.
-    let fork_res = call_tool(
+    let fork_pending = call_tool(
         &http,
         addr,
         &session,
         6,
         "fork_agent",
-        json!({ "pane_id": "vm:aab-1428", "prompt": "Try alt fix", "wait_seconds": 10 }),
+        json!({ "pane_id": "vm:aab-1428", "prompt": "Try alt fix" }),
     )
     .await;
+    let fork_id = fork_pending["request_id"].as_str().unwrap();
+    let fork_res = wait_for_request(&http, addr, &session, fork_id).await;
     assert!(fork_res["pane_id"].as_str().unwrap().starts_with("vm:aab-1428-fork-"));
     assert_eq!(fork_res["status"], "completed");
 

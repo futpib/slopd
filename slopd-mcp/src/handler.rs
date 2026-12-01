@@ -6,11 +6,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use futures_util::FutureExt;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
-    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, Implementation,
+    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams,
+    ContentBlock, CreateTaskResult, DetailedTask, GetTaskParams, GetTaskResult, Implementation,
     ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, ReadResourceRequestParams,
-    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents,
+    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ResourceTemplate,
     ResourceUpdatedNotificationParam, ServerCapabilities, ServerInfo, SubscribeRequestParams,
-    SubscriptionFilter, Tool, UnsubscribeRequestParams,
+    SubscriptionFilter, Task, TaskPayload, TaskStatus, Tool, UnsubscribeRequestParams,
 };
 use rmcp::service::{RequestContext, SubscriptionContext};
 use rmcp::{ErrorData as McpError, RoleServer};
@@ -28,8 +29,8 @@ const MCP_PANE_TAG: &str = "slopd-mcp";
 const MAILBOX_LIMIT: usize = 100;
 const REQUEST_RESOURCE_PREFIX: &str = "slopd://requests/";
 const MAILBOX_DEDUPE_WINDOW_MS: u64 = 60_000;
-const MAILBOX_DEFAULT_WAIT_SECONDS: u64 = 3;
 const MAILBOX_WORKER_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+const TASK_POLL_INTERVAL_MS: u64 = 2_000;
 /// Re-read a pending request's pane at least this often, so a missed or
 /// coalesced event cannot leave a finished request pending.
 const MAILBOX_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
@@ -106,6 +107,7 @@ struct MailboxEntry {
     selector_key: String,
     dedupe_key: String,
     created_at_unix_ms: u64,
+    updated_at_unix_ms: Mutex<u64>,
     delivery: Mutex<Option<Delivery>>,
     state: watch::Sender<MailboxState>,
     changed: Arc<Notify>,
@@ -123,6 +125,7 @@ enum MailboxState {
     Pending,
     Completed(String),
     Failed(String),
+    Cancelled,
 }
 
 enum MailboxInsert {
@@ -251,13 +254,15 @@ impl Mailbox {
 
 impl MailboxEntry {
     fn new(prompt: String, selector_key: String, dedupe_key: String, changed: Arc<Notify>) -> Self {
+        let now = unix_ms();
         Self {
             request_id: uuid::Uuid::new_v4().to_string(),
             pane_id: Mutex::new(None),
             prompt,
             selector_key,
             dedupe_key,
-            created_at_unix_ms: unix_ms(),
+            created_at_unix_ms: now,
+            updated_at_unix_ms: Mutex::new(now),
             delivery: Mutex::new(None),
             state: watch::channel(MailboxState::Pending).0,
             changed,
@@ -269,6 +274,7 @@ impl MailboxEntry {
             StoredStatus::Pending => MailboxState::Pending,
             StoredStatus::Completed => MailboxState::Completed(request.reply.unwrap_or_default()),
             StoredStatus::Failed => MailboxState::Failed(request.error.unwrap_or_default()),
+            StoredStatus::Cancelled => MailboxState::Cancelled,
         };
         Self {
             request_id: request.request_id,
@@ -277,6 +283,7 @@ impl MailboxEntry {
             selector_key: request.selector_key,
             dedupe_key: request.dedupe_key,
             created_at_unix_ms: request.created_at_unix_ms,
+            updated_at_unix_ms: Mutex::new(request.created_at_unix_ms),
             delivery: Mutex::new(request.delivered.then_some(Delivery {
                 after_cursor: request.after_cursor,
             })),
@@ -291,6 +298,7 @@ impl MailboxEntry {
             MailboxState::Pending => (StoredStatus::Pending, None, None),
             MailboxState::Completed(reply) => (StoredStatus::Completed, Some(reply), None),
             MailboxState::Failed(error) => (StoredStatus::Failed, None, Some(error)),
+            MailboxState::Cancelled => (StoredStatus::Cancelled, None, None),
         };
         StoredRequest {
             request_id: self.request_id.clone(),
@@ -307,6 +315,20 @@ impl MailboxEntry {
         }
     }
 
+    fn touch(&self) {
+        *self
+            .updated_at_unix_ms
+            .lock()
+            .unwrap_or_else(|lock| lock.into_inner()) = unix_ms();
+    }
+
+    fn updated_at_unix_ms(&self) -> u64 {
+        *self
+            .updated_at_unix_ms
+            .lock()
+            .unwrap_or_else(|lock| lock.into_inner())
+    }
+
     fn delivery(&self) -> Option<Delivery> {
         *self
             .delivery
@@ -319,6 +341,7 @@ impl MailboxEntry {
             .delivery
             .lock()
             .unwrap_or_else(|lock| lock.into_inner()) = Some(Delivery { after_cursor });
+        self.touch();
         self.changed.notify_one();
     }
 
@@ -331,6 +354,7 @@ impl MailboxEntry {
 
     fn set_pane_id(&self, pane_id: String) {
         *self.pane_id.lock().unwrap_or_else(|lock| lock.into_inner()) = Some(pane_id);
+        self.touch();
         self.changed.notify_one();
     }
 
@@ -338,7 +362,7 @@ impl MailboxEntry {
         self.state.borrow().clone()
     }
 
-    fn finish(&self, state: MailboxState) {
+    fn finish(&self, state: MailboxState) -> bool {
         let finished = self.state.send_if_modified(|current| {
             if matches!(current, MailboxState::Pending) {
                 *current = state;
@@ -348,13 +372,19 @@ impl MailboxEntry {
             }
         });
         if finished {
+            self.touch();
             self.changed.notify_one();
         }
+        finished
+    }
+
+    fn resource_uri(&self) -> String {
+        format!("{REQUEST_RESOURCE_PREFIX}{}", self.request_id)
     }
 
     fn resource(&self) -> Resource {
         Resource::new(
-            format!("{REQUEST_RESOURCE_PREFIX}{}", self.request_id),
+            self.resource_uri(),
             format!("Agent request {}", self.request_id),
         )
         .with_description("An agent request's status and its reply or error. Subscribe to be notified when it finishes.")
@@ -365,7 +395,10 @@ impl MailboxEntry {
     /// Fields that do not apply (a reply before completion, an error without
     /// a failure, a pane before one was allocated) are left out.
     fn json(&self) -> Value {
-        let mut result = json!({ "request_id": self.request_id });
+        let mut result = json!({
+            "request_id": self.request_id,
+            "resource_uri": self.resource_uri(),
+        });
         if let Some(pane_id) = self.pane_id() {
             result["pane_id"] = json!(pane_id);
         }
@@ -379,10 +412,74 @@ impl MailboxEntry {
                 result["error"] = json!(error);
                 ("failed", true)
             }
+            MailboxState::Cancelled => ("cancelled", true),
         };
         result["status"] = json!(status);
         result["finished"] = json!(finished);
         result
+    }
+
+    fn tool_result(&self, request_reused: bool) -> Result<CallToolResult, McpError> {
+        let mut value = self.json();
+        if request_reused {
+            value["request_reused"] = json!(true);
+        }
+        let mut result = ok_json(value)?;
+        result.content.push(ContentBlock::resource_link(self.resource()));
+        Ok(result)
+    }
+
+    fn mcp_task(&self) -> Task {
+        let (status, message) = match self.state() {
+            MailboxState::Pending => (
+                TaskStatus::Working,
+                match self.pane_id() {
+                    Some(pane_id) => format!("Working in pane {pane_id}"),
+                    None => "Starting agent".to_string(),
+                },
+            ),
+            MailboxState::Completed(_) => (TaskStatus::Completed, "Completed".to_string()),
+            MailboxState::Failed(error) => (TaskStatus::Failed, error),
+            MailboxState::Cancelled => (TaskStatus::Cancelled, "Cancelled".to_string()),
+        };
+        Task::new(
+            self.request_id.clone(),
+            status,
+            format_rfc3339_utc(self.created_at_unix_ms),
+            format_rfc3339_utc(self.updated_at_unix_ms()),
+        )
+        .with_status_message(message)
+        .with_ttl_ms(MAILBOX_WORKER_TIMEOUT.as_millis() as u64)
+        .with_poll_interval_ms(TASK_POLL_INTERVAL_MS)
+    }
+
+    fn detailed_task(&self) -> Result<DetailedTask, McpError> {
+        let task = self.mcp_task();
+        let payload = match self.state() {
+            MailboxState::Pending => TaskPayload::Working,
+            MailboxState::Completed(_) => {
+                let call_result = self.tool_result(false)?;
+                let result = serde_json::to_value(call_result)
+                    .ok()
+                    .and_then(|value| value.as_object().cloned())
+                    .ok_or_else(|| {
+                        McpError::internal_error("failed to serialize task tool result", None)
+                    })?;
+                TaskPayload::Completed { result }
+            }
+            MailboxState::Failed(error) => {
+                let err = McpError::internal_error(error, None);
+                let error = serde_json::to_value(err)
+                    .ok()
+                    .and_then(|value| value.as_object().cloned())
+                    .ok_or_else(|| {
+                        McpError::internal_error("failed to serialize task error", None)
+                    })?;
+                TaskPayload::Failed { error }
+            }
+            MailboxState::Cancelled => TaskPayload::Cancelled,
+        };
+        Ok(DetailedTask::new(task, payload))
     }
 }
 
@@ -541,7 +638,8 @@ impl SlopdMcp {
         &self,
         request: CallToolRequestParams,
         client: u64,
-    ) -> Result<CallToolResult, McpError> {
+        supports_tasks: bool,
+    ) -> Result<CallToolResponse, McpError> {
         let request = if request.name == "dispatch_tool" {
             self.forwarded_tool_request(request)?
         } else {
@@ -561,6 +659,29 @@ impl SlopdMcp {
             )));
         }
         match name {
+            "start_new_agent" => {
+                return self
+                    .start_new_agent(request.arguments.as_ref(), supports_tasks)
+                    .await;
+            }
+            "fork_agent" => {
+                return self
+                    .fork_agent(request.arguments.as_ref(), supports_tasks)
+                    .await;
+            }
+            "message_existing_agent" => {
+                return self
+                    .message_existing_agent(request.arguments.as_ref(), supports_tasks)
+                    .await;
+            }
+            "ask_or_tell_agent" => {
+                return self
+                    .ask_agent(request.arguments.as_ref(), supports_tasks)
+                    .await;
+            }
+            _ => {}
+        }
+        let result = match name {
             "save_memory" | "get_memory" | "search_memories" | "delete_memory" => {
                 let memory = self.memory.as_ref().ok_or_else(|| {
                     McpError::internal_error("memory storage is not configured", None)
@@ -587,16 +708,9 @@ impl SlopdMcp {
             "fork_pane" => self.fork(request.arguments.as_ref()).await,
             "kill_pane" => self.kill(request.arguments.as_ref()).await,
             "read_transcript" => self.transcript(request.arguments.as_ref()).await,
-            "start_new_agent" => self.start_new_agent(request.arguments.as_ref()).await,
-            "fork_agent" => self.fork_agent(request.arguments.as_ref()).await,
-            "message_existing_agent" => {
-                self.message_existing_agent(request.arguments.as_ref())
-                    .await
-            }
             "close_agent" => self.close_agent(request.arguments.as_ref()).await,
             "list_closed_agents" => self.list_closed_agents(request.arguments.as_ref()).await,
             "recover_agent" => self.recover_agent(request.arguments.as_ref()).await,
-            "ask_or_tell_agent" => self.ask_agent(request.arguments.as_ref()).await,
             "get_agent_result" => self.get_agent_result(request.arguments.as_ref()).await,
             "read_agent_reply" => self.read_agent_reply(request.arguments.as_ref()).await,
             "configure_notifications" => {
@@ -617,7 +731,8 @@ impl SlopdMcp {
             "revive_pane" => self.revive(request.arguments.as_ref()).await,
             "create_pane" => self.run(request.arguments.as_ref()).await,
             name => Err(invalid_argument(format!("unknown tool {name}"))),
-        }
+        };
+        result.map(CallToolResponse::Complete)
     }
 
     async fn status(&self) -> Result<CallToolResult, McpError> {
@@ -1223,19 +1338,37 @@ impl SlopdMcp {
     async fn ask_agent(
         &self,
         arguments: Option<&Map<String, Value>>,
-    ) -> Result<CallToolResult, McpError> {
+        supports_tasks: bool,
+    ) -> Result<CallToolResponse, McpError> {
+        reject_unknown_arguments(
+            arguments,
+            "ask_or_tell_agent",
+            &[
+                "pane_id",
+                "tag",
+                "backend",
+                "account",
+                "model",
+                "effort",
+                "prompt",
+                "interrupt",
+                "new_agent",
+            ],
+        )?;
         let target = if optional_bool(arguments, "new_agent")?.unwrap_or(false) {
             AgentTarget::New
         } else {
             AgentTarget::Automatic
         };
-        self.agent_request(arguments, target, false).await
+        self.agent_request(arguments, target, false, supports_tasks)
+            .await
     }
 
     async fn start_new_agent(
         &self,
         arguments: Option<&Map<String, Value>>,
-    ) -> Result<CallToolResult, McpError> {
+        supports_tasks: bool,
+    ) -> Result<CallToolResponse, McpError> {
         if arguments.is_some_and(|arguments| {
             arguments.contains_key("pane_id") || arguments.contains_key("new_agent")
         }) {
@@ -1243,30 +1376,43 @@ impl SlopdMcp {
                 "start_new_agent does not accept pane_id or new_agent; it always creates exactly one new agent",
             ));
         }
+        reject_unknown_arguments(
+            arguments,
+            "start_new_agent",
+            &["backend", "account", "model", "effort", "prompt", "parallel"],
+        )?;
         let block_on_pending = !optional_bool(arguments, "parallel")?.unwrap_or(false);
-        self.agent_request(arguments, AgentTarget::New, block_on_pending)
+        self.agent_request(arguments, AgentTarget::New, block_on_pending, supports_tasks)
             .await
     }
 
     async fn fork_agent(
         &self,
         arguments: Option<&Map<String, Value>>,
-    ) -> Result<CallToolResult, McpError> {
+        supports_tasks: bool,
+    ) -> Result<CallToolResponse, McpError> {
+        reject_unknown_arguments(arguments, "fork_agent", &["pane_id", "prompt"])?;
         self.required_pane_id(arguments, "pane_id").await?;
-        self.agent_request(arguments, AgentTarget::Fork, false)
+        self.agent_request(arguments, AgentTarget::Fork, false, supports_tasks)
             .await
     }
 
     async fn message_existing_agent(
         &self,
         arguments: Option<&Map<String, Value>>,
-    ) -> Result<CallToolResult, McpError> {
+        supports_tasks: bool,
+    ) -> Result<CallToolResponse, McpError> {
         if arguments.is_some_and(|arguments| arguments.contains_key("new_agent")) {
             return Err(invalid_argument(
                 "message_existing_agent does not accept new_agent; it never creates an agent",
             ));
         }
-        self.agent_request(arguments, AgentTarget::Existing, false)
+        reject_unknown_arguments(
+            arguments,
+            "message_existing_agent",
+            &["pane_id", "tag", "backend", "account", "prompt", "interrupt"],
+        )?;
+        self.agent_request(arguments, AgentTarget::Existing, false, supports_tasks)
             .await
     }
 
@@ -1275,14 +1421,12 @@ impl SlopdMcp {
         arguments: Option<&Map<String, Value>>,
         target: AgentTarget,
         block_on_pending: bool,
-    ) -> Result<CallToolResult, McpError> {
+        supports_tasks: bool,
+    ) -> Result<CallToolResponse, McpError> {
         let prompt = required_string(arguments, "prompt")?;
         if prompt.trim().is_empty() {
-            return tool_error("prompt must not be empty");
+            return tool_error("prompt must not be empty").map(CallToolResponse::Complete);
         }
-        let wait_seconds = optional_u64(arguments, "wait_seconds")?
-            .unwrap_or(MAILBOX_DEFAULT_WAIT_SECONDS)
-            .min(300);
         let interrupt = optional_bool(arguments, "interrupt")?.unwrap_or(false);
         let explicit_pane_id = self.optional_pane_id(arguments, "pane_id").await?;
         pane_filters(arguments)?;
@@ -1315,6 +1459,11 @@ impl SlopdMcp {
             selector_key.clone(),
             dedupe_key,
         ));
+        if !matches!(target, AgentTarget::Fork | AgentTarget::New)
+            && let Some(pane_id) = explicit_pane_id.as_ref()
+        {
+            candidate.set_pane_id(pane_id.clone());
+        }
         let candidate_id = candidate.request_id.clone();
         let (entry, request_reused) = match self.mailbox.insert(candidate, block_on_pending) {
             MailboxInsert::Accepted(entry, request_reused) => (entry, request_reused),
@@ -1329,7 +1478,8 @@ impl SlopdMcp {
                     "status": "blocked_pending_agent",
                     "pane_id": pane_id,
                     "request_id": entry.request_id,
-                }));
+                }))
+                .map(CallToolResponse::Complete);
             }
         };
         debug_assert_eq!(request_reused, entry.request_id != candidate_id);
@@ -1355,12 +1505,15 @@ impl SlopdMcp {
             });
         }
 
-        wait_for_mailbox_entry(&entry, wait_seconds).await;
-        let mut result = entry.json();
-        if request_reused {
-            result["request_reused"] = json!(true);
+        if supports_tasks {
+            Ok(CallToolResponse::Task(CreateTaskResult::new(
+                entry.mcp_task(),
+            )))
+        } else {
+            entry
+                .tool_result(request_reused)
+                .map(CallToolResponse::Complete)
         }
-        ok_json(result)
     }
 
     async fn start_agent_request(
@@ -1663,11 +1816,9 @@ impl SlopdMcp {
         &self,
         arguments: Option<&Map<String, Value>>,
     ) -> Result<CallToolResult, McpError> {
+        reject_unknown_arguments(arguments, "get_agent_result", &["request_id", "pane_id"])?;
         let request_id = optional_string(arguments, "request_id");
         let pane_id = self.optional_pane_id(arguments, "pane_id").await?;
-        let wait_seconds = optional_u64(arguments, "wait_seconds")?
-            .unwrap_or(0)
-            .min(300);
 
         let entry = if let Some(request_id) = request_id {
             Some(self.mailbox.get(&request_id).ok_or_else(|| {
@@ -1684,8 +1835,7 @@ impl SlopdMcp {
         let Some(entry) = entry else {
             return ok_json(json!({ "status": "not_found" }));
         };
-        wait_for_mailbox_entry(&entry, wait_seconds).await;
-        ok_json(entry.json())
+        entry.tool_result(false)
     }
 
     /// The complete final reply of a request or of a pane's latest turn,
@@ -1711,6 +1861,7 @@ impl SlopdMcp {
                 MailboxState::Completed(reply) => (entry.pane_id(), "completed", Some(reply), None),
                 MailboxState::Pending => (entry.pane_id(), "pending", None, None),
                 MailboxState::Failed(error) => (entry.pane_id(), "failed", None, Some(error)),
+                MailboxState::Cancelled => (entry.pane_id(), "cancelled", None, None),
             }
         } else {
             let pane_id = pane_id.ok_or_else(|| {
@@ -2303,10 +2454,10 @@ impl ServerHandler for SlopdMcp {
     fn get_info(&self) -> ServerInfo {
         let instructions = match self.surface {
             ToolSurface::Simple => {
-                "Supervisor for slopd coding agents, each running in a tmux pane. start_new_agent starts an agent, fork_agent starts one from a copy of another agent's conversation, and message_existing_agent gives an existing agent more work; get_work_overview shows what each agent is doing. These three return a mailbox request after a short wait: completed with the reply, failed with the error, or pending while the agent keeps working. Follow up on a pending request with get_agent_result rather than sending the prompt again. read_agent_reply returns whole replies, close_agent closes an agent, and list_closed_agents and recover_agent reopen one."
+                "Supervisor for slopd coding agents, each running in a tmux pane or session provider. start_new_agent starts an agent, fork_agent starts one from a copy of another agent's conversation, and message_existing_agent gives an existing agent more work; get_work_overview shows what each agent is doing. Those three return right away with a pending request_id and subscribable resource (slopd://requests/<id>), or an MCP task handle when the client supports io.modelcontextprotocol/tasks. Subscribe to slopd://requests/<id> or slopd://events/agents for push updates, or follow up with get_agent_result rather than sending the prompt again. read_agent_reply returns whole replies, close_agent closes an agent, and list_closed_agents and recover_agent reopen one."
             }
             ToolSurface::Full => {
-                "Full slopctl-compatible control of slopd agent panes. start_new_agent, fork_agent, message_existing_agent, and ask_or_tell_agent (which picks or creates an agent and sends it a prompt in one call) return a mailbox request after a short wait: completed with the reply, failed with the error, or pending while the agent keeps working. Follow up on a pending request with get_agent_result rather than sending the prompt again. get_work_overview shows what each agent is doing, and list_closed_agents and recover_agent reopen a closed one. create_pane, send_prompt, wait_for_reply, list_dead_panes, and revive_pane are the low-level controls."
+                "Full slopctl-compatible control of slopd agent panes. start_new_agent, fork_agent, message_existing_agent, and ask_or_tell_agent (which picks or creates an agent and sends it a prompt in one call) return right away with a pending request_id and subscribable resource (slopd://requests/<id>), or an MCP task handle when the client supports io.modelcontextprotocol/tasks. Subscribe to slopd://requests/<id> or slopd://events/agents for push updates, or follow up with get_agent_result rather than sending the prompt again. get_work_overview shows what each agent is doing, and list_closed_agents and recover_agent reopen a closed one. create_pane, send_prompt, wait_for_reply, list_dead_panes, and revive_pane are the low-level controls."
             }
         };
         ServerInfo::new(
@@ -2314,10 +2465,11 @@ impl ServerHandler for SlopdMcp {
                 .enable_tools()
                 .enable_resources()
                 .enable_resources_subscribe()
+                .enable_tasks()
                 .build(),
         )
         .with_server_info(Implementation::new("slopd-mcp", env!("CARGO_PKG_VERSION")))
-        .with_instructions(format!("{instructions} Tools added after this conversation started are missing from your tool list: discover_tools lists them and dispatch_tool calls them. configure_notifications watches agents through an MCP resource; only a host that subscribes to it gets the updates, and a watch never starts a model turn. The memory tools keep facts the user asks to remember."))
+        .with_instructions(format!("{instructions} Tools added after this conversation started are missing from your tool list: discover_tools lists them and dispatch_tool calls them. configure_notifications creates filtered subscribable watch resources. The memory tools keep facts the user asks to remember."))
     }
 
     async fn list_tools(
@@ -2338,7 +2490,27 @@ impl ServerHandler for SlopdMcp {
         _request: Option<rmcp::model::PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, McpError> {
-        Ok(ListResourceTemplatesResult::with_all_items(Vec::new())
+        let templates = vec![
+            ResourceTemplate::new(
+                "slopd://requests/{request_id}",
+                "Agent request result",
+            )
+            .with_title("Agent request result")
+            .with_description(
+                "Status and final reply or error of an async agent request. Subscribe for notifications/resources/updated when it finishes.",
+            )
+            .with_mime_type("application/json"),
+            ResourceTemplate::new(
+                "slopd://notifications/{watch_id}",
+                "Agent notification watch",
+            )
+            .with_title("Agent notification watch")
+            .with_description(
+                "Events captured by a configure_notifications watch. Subscribe for notifications/resources/updated and deduplicate by sequence.",
+            )
+            .with_mime_type("application/json"),
+        ];
+        Ok(ListResourceTemplatesResult::with_all_items(templates)
             .with_ttl_ms(0)
             .with_cache_scope(CacheScope::Private))
     }
@@ -2477,9 +2649,43 @@ impl ServerHandler for SlopdMcp {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        self.dispatch(request, client_key(&context))
+        let supports_tasks = context
+            .client_capabilities()
+            .is_some_and(|caps| caps.supports_tasks());
+        self.dispatch(request, client_key(&context), supports_tasks)
             .await
-            .map(CallToolResponse::Complete)
+    }
+
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetTaskResult, McpError> {
+        let entry = self.mailbox.get(&request.task_id).ok_or_else(|| {
+            invalid_argument(format!("unknown task_id {:?}", request.task_id))
+        })?;
+        Ok(GetTaskResult::new(entry.detailed_task()?))
+    }
+
+    async fn cancel_task(
+        &self,
+        request: CancelTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        let entry = self.mailbox.get(&request.task_id).ok_or_else(|| {
+            invalid_argument(format!("unknown task_id {:?}", request.task_id))
+        })?;
+        if entry.finish(MailboxState::Cancelled)
+            && let Some(pane_id) = entry.pane_id()
+        {
+            let socket = self.socket.clone();
+            tokio::spawn(async move {
+                if let Ok(mut client) = connect(&socket).await {
+                    let _ = client.interrupt(pane_id).await;
+                }
+            });
+        }
+        Ok(())
     }
 }
 
@@ -2518,8 +2724,13 @@ async fn watch_request(
     let age = Duration::from_millis(unix_ms().saturating_sub(entry.created_at_unix_ms));
     let deadline = tokio::time::Instant::now() + MAILBOX_WORKER_TIMEOUT.saturating_sub(age);
     let mut tail = TranscriptTail::new(after_cursor);
+    let mut done_watch = entry.state.subscribe();
     let state = loop {
-        match wait_for_mailbox_reply(&socket, &pane_id, &entry.prompt, &mut tail, deadline).await {
+        let result = tokio::select! {
+            _ = wait_for_completion(done_watch.clone()) => return,
+            result = wait_for_mailbox_reply(&socket, &pane_id, &entry.prompt, &mut tail, deadline) => result,
+        };
+        match result {
             Ok(reply) => break MailboxState::Completed(reply),
             Err(ReplyWait::Failed(error)) => break MailboxState::Failed(error),
             Err(ReplyWait::Disconnected(error)) => {
@@ -2532,9 +2743,14 @@ async fn watch_request(
                     "request {} lost its slopd connection ({error}); reconnecting",
                     entry.request_id
                 );
-                tokio::time::sleep(MAILBOX_RECONNECT_DELAY).await;
+                tokio::select! {
+                    _ = wait_for_completion(done_watch.clone()) => return,
+                    _ = tokio::time::sleep(MAILBOX_RECONNECT_DELAY) => {}
+                }
             }
         }
+        // Refresh watch receiver before looping.
+        done_watch.borrow_and_update();
     };
     entry.finish(state);
 }
@@ -2756,17 +2972,6 @@ fn reply_record(record: libslop::Record) -> Option<libslop::Record> {
         return None;
     };
     Some(libslop::Record { payload, ..record })
-}
-
-async fn wait_for_mailbox_entry(entry: &MailboxEntry, wait_seconds: u64) {
-    if wait_seconds == 0 {
-        return;
-    }
-    let _ = tokio::time::timeout(
-        Duration::from_secs(wait_seconds),
-        wait_for_completion(entry.state.subscribe()),
-    )
-    .await;
 }
 
 async fn wait_for_completion(mut changes: watch::Receiver<MailboxState>) -> bool {
@@ -4190,6 +4395,29 @@ fn unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+/// Format Unix milliseconds as an RFC 3339 UTC timestamp (YYYY-MM-DDTHH:MM:SS.mmmZ).
+fn format_rfc3339_utc(unix_ms: u64) -> String {
+    let total_secs = unix_ms / 1000;
+    let millis = unix_ms % 1000;
+    let days = (total_secs / 86_400) as i64;
+    let secs_of_day = total_secs % 86_400;
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
 fn progress_record(record: &libslop::Record) -> bool {
@@ -5636,7 +5864,7 @@ mod tests {
         let handler = SlopdMcp::new("/unused.sock".into());
         let request: rmcp::model::CallToolRequestParams = serde_json::from_value(json!({
             "name": "dispatch_tool",
-            "arguments": {"name": "get_agent_result", "arguments": {"request_id": "literal $(text)", "wait_seconds": 0}},
+            "arguments": {"name": "get_agent_result", "arguments": {"request_id": "literal $(text)"}},
             "_meta": {"progressToken": "progress-1", "example.com/approval": {"ticket": "approved-context"}},
             "requestState": "opaque-state",
             "inputResponses": {}
@@ -5648,6 +5876,19 @@ mod tests {
         assert_eq!(
             serde_json::to_value(handler.forwarded_tool_request(request).unwrap()).unwrap(),
             expected
+        );
+    }
+
+    #[test]
+    fn format_rfc3339_utc_formats_epoch_and_modern_timestamps() {
+        assert_eq!(super::format_rfc3339_utc(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(
+            super::format_rfc3339_utc(1_764_600_000_123),
+            "2025-12-01T14:40:00.123Z"
+        );
+        assert_eq!(
+            super::format_rfc3339_utc(1_796_136_000_000),
+            "2026-12-01T14:40:00.000Z"
         );
     }
 

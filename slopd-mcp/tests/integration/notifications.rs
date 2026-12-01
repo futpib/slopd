@@ -84,6 +84,7 @@ pub(super) async fn modern(
     if let Some(name) = params
         .get("uri")
         .or_else(|| params.get("name"))
+        .or_else(|| params.get("taskId"))
         .and_then(Value::as_str)
     {
         request = request.header("Mcp-Name", name);
@@ -199,10 +200,12 @@ async fn configured_pane_notifications_cross_retries_and_reach_both_protocols() 
         session.as_deref(),
         313,
         "start_new_agent",
-        json!({"backend":"codex","account":"codex","prompt":"OTHER_PANE","wait_seconds":10}),
+        json!({"backend":"codex","account":"codex","prompt":"OTHER_PANE"}),
     )
     .await;
-    assert_eq!(tool_payload(&other)["status"], "completed");
+    let other_id = tool_payload(&other)["request_id"].as_str().unwrap().to_owned();
+    let other_done = wait_for_request_result(&client, addr, None, session.as_deref(), "/mcp/slopctl", &other_id).await;
+    assert_eq!(other_done["status"], "completed");
     modern_events.quiet().await;
     legacy_events.quiet().await;
 
@@ -273,8 +276,11 @@ async fn request_resources_and_filtered_watches_handle_completion_before_subscri
     let addr = start_mcp(env.socket_path(), None).await;
     let client = http_client();
     let (_, session) = initialize(&client, addr, None).await;
-    let result = call_tool(&client, addr, None, session.as_deref(), 320, "start_new_agent", json!({"backend":"codex","account":"codex","prompt":"NOTIFICATION_RESULT","wait_seconds":10})).await;
-    let result = tool_payload(&result);
+    let result = call_tool(&client, addr, None, session.as_deref(), 320, "start_new_agent", json!({"backend":"codex","account":"codex","prompt":"NOTIFICATION_RESULT"})).await;
+    let pending = tool_payload(&result);
+    assert_eq!(pending["status"], "pending");
+    let request_id = pending["request_id"].as_str().unwrap().to_owned();
+    let result = wait_for_request_result(&client, addr, None, session.as_deref(), "/mcp/slopctl", &request_id).await;
     assert_eq!(result["status"], "completed");
     let uri = &format!(
         "slopd://requests/{}",
@@ -337,17 +343,43 @@ async fn pending_request_notifies_only_after_its_final_reply() {
         session.as_deref(),
         340,
         "start_new_agent",
-        json!({"backend":"codex","account":"codex","prompt":"::mock active","wait_seconds":3}),
+        json!({"backend":"codex","account":"codex","prompt":"::mock active"}),
     )
     .await;
     let result = tool_payload(&result);
     assert_eq!(result["status"], "pending");
-    let uri = &format!(
-        "slopd://requests/{}",
-        result["request_id"].as_str().unwrap()
-    );
-    let mut events = subscribe_modern(&client, addr, uri).await;
+    let request_id = result["request_id"].as_str().unwrap().to_owned();
+    let uri = format!("slopd://requests/{request_id}");
+    assert_eq!(result["resource_uri"], uri);
+    let mut events = subscribe_modern(&client, addr, &uri).await;
     events.quiet().await;
+    // Wait until the new pane is allocated and busy running `::mock active`.
+    let pane_id = wait_for_request_pane(&client, addr, None, session.as_deref(), "/mcp/slopctl", &request_id).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let listed = call_tool(
+            &client,
+            addr,
+            None,
+            session.as_deref(),
+            349,
+            "list_panes",
+            json!({}),
+        )
+        .await;
+        let busy = tool_payload(&listed)["panes"]
+            .as_array()
+            .is_some_and(|panes| {
+                panes
+                    .iter()
+                    .any(|p| p["pane_id"] == pane_id && p["state"] == "busy")
+            });
+        if busy {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "pane {pane_id} never became busy: {listed}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     call_tool(
         &client,
         addr,
@@ -355,11 +387,11 @@ async fn pending_request_notifies_only_after_its_final_reply() {
         session.as_deref(),
         341,
         "send_prompt",
-        json!({"pane_id":result["pane_id"],"prompt":"NOTIFICATION_ASYNC_FINISH"}),
+        json!({"pane_id":pane_id,"prompt":"NOTIFICATION_ASYNC_FINISH"}),
     )
     .await;
-    events.updated(uri).await;
-    let value = read(&client, addr, uri).await;
+    events.updated(&uri).await;
+    let value = read(&client, addr, &uri).await;
     assert_eq!(value["status"], "completed");
     assert_eq!(value["reply"], "steered: NOTIFICATION_ASYNC_FINISH");
     events.quiet().await;
@@ -406,4 +438,173 @@ async fn notification_selection_is_explicit_and_watches_expire() {
     events.updated(uri).await;
     events.updated(uri).await;
     assert_eq!(read(&client, addr, uri).await["closed_reason"], "expired");
+}
+
+async fn modern_with_caps(
+    client: &reqwest::Client,
+    addr: SocketAddr,
+    id: u64,
+    method: &str,
+    mut params: Value,
+    client_capabilities: Value,
+) -> reqwest::Response {
+    params["_meta"] = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "tasks-test", "version": "1"},
+        "io.modelcontextprotocol/clientCapabilities": client_capabilities
+    });
+    let mut request = client.post(format!("http://{addr}/mcp"));
+    if let Some(name) = params
+        .get("uri")
+        .or_else(|| params.get("name"))
+        .or_else(|| params.get("taskId"))
+        .and_then(Value::as_str)
+    {
+        request = request.header("Mcp-Name", name);
+    }
+    request
+        .header("Accept", "application/json, text/event-stream")
+        .header("Mcp-Protocol-Version", "2026-07-28")
+        .header("Mcp-Method", method)
+        .json(&json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}))
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn mcp_tasks_extension_and_resource_templates_work_end_to_end() {
+    let (env, _daemon, _codex_home) =
+        spawn_codex_env().expect("tmux is required for tasks E2E");
+    let addr = start_mcp(env.socket_path(), None).await;
+    let client = http_client();
+
+    // server/discover advertises io.modelcontextprotocol/tasks.
+    let discover = read_rpc_message(
+        modern(&client, addr, 400, "server/discover", json!({})).await,
+    )
+    .await;
+    assert!(
+        discover["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/tasks"]
+            .is_object(),
+        "{discover}"
+    );
+
+    // resources/templates/list advertises request and notification templates.
+    let templates = read_rpc_message(
+        modern(&client, addr, 401, "resources/templates/list", json!({})).await,
+    )
+    .await;
+    let uris: Vec<&str> = templates["result"]["resourceTemplates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["uriTemplate"].as_str())
+        .collect();
+    assert!(uris.contains(&"slopd://requests/{request_id}"), "{templates}");
+    assert!(uris.contains(&"slopd://notifications/{watch_id}"), "{templates}");
+
+    let task_caps = json!({
+        "extensions": { "io.modelcontextprotocol/tasks": {} }
+    });
+
+    // Task-capable client receives CreateTaskResult immediately.
+    let created = read_rpc_message(
+        modern_with_caps(
+            &client,
+            addr,
+            402,
+            "tools/call",
+            json!({
+                "name": "start_new_agent",
+                "arguments": { "backend": "codex", "account": "codex", "prompt": "TASK_EXT_CANARY" }
+            }),
+            task_caps.clone(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(created["result"]["resultType"], "task", "{created}");
+    assert_eq!(created["result"]["status"], "working", "{created}");
+    let task_id = created["result"]["taskId"].as_str().unwrap().to_owned();
+    assert!(created["result"]["createdAt"].as_str().unwrap().ends_with('Z'));
+
+    // Client without tasks capability gets -32021 on tasks/get.
+    let forbidden = modern(&client, addr, 403, "tasks/get", json!({ "taskId": task_id }))
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(forbidden["error"]["code"], -32021, "{forbidden}");
+
+    // Poll tasks/get until completed.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let completed = loop {
+        let state = read_rpc_message(
+            modern_with_caps(
+                &client,
+                addr,
+                404,
+                "tasks/get",
+                json!({ "taskId": task_id }),
+                task_caps.clone(),
+            )
+            .await,
+        )
+        .await;
+        if state["result"]["status"] == "completed" {
+            break state;
+        }
+        assert!(std::time::Instant::now() < deadline, "task did not complete: {state}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(
+        completed["result"]["result"]["structuredContent"]["reply"],
+        "mock response: TASK_EXT_CANARY",
+        "{completed}"
+    );
+
+    // Start a long-running task and cancel it via tasks/cancel.
+    let slow = read_rpc_message(
+        modern_with_caps(
+            &client,
+            addr,
+            405,
+            "tools/call",
+            json!({
+                "name": "start_new_agent",
+                "arguments": { "backend": "codex", "account": "codex", "prompt": "::mock active", "parallel": true }
+            }),
+            task_caps.clone(),
+        )
+        .await,
+    )
+    .await;
+    let slow_id = slow["result"]["taskId"].as_str().unwrap().to_owned();
+    let cancel = read_rpc_message(
+        modern_with_caps(
+            &client,
+            addr,
+            406,
+            "tasks/cancel",
+            json!({ "taskId": slow_id }),
+            task_caps.clone(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(cancel["result"]["resultType"], "complete", "{cancel}");
+    let cancelled = read_rpc_message(
+        modern_with_caps(
+            &client,
+            addr,
+            407,
+            "tasks/get",
+            json!({ "taskId": slow_id }),
+            task_caps,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(cancelled["result"]["status"], "cancelled", "{cancelled}");
 }

@@ -50,6 +50,7 @@ pub(crate) enum StoredStatus {
     Pending,
     Completed,
     Failed,
+    Cancelled,
 }
 
 #[derive(Serialize, Deserialize)]
