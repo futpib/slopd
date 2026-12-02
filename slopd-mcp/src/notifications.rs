@@ -164,7 +164,10 @@ pub(crate) fn event_kind(record: &libslop::Record) -> Option<&'static str> {
             Some("failed")
         }
         ("slopd", "DetailedStateChange") => {
-            let detailed = record.payload.get("detailed_state").and_then(Value::as_str)?;
+            let detailed = record
+                .payload
+                .get("detailed_state")
+                .and_then(Value::as_str)?;
             let previous = record
                 .payload
                 .get("previous_detailed_state")
@@ -465,7 +468,8 @@ async fn run_agent_event_feed(socket: PathBuf, weak: std::sync::Weak<AgentEventF
                                     let Some(kind) = event_kind(&record) else {
                                         continue;
                                     };
-                                    let event = enrich_record(&socket, &mut cache, kind, &record).await;
+                                    let event =
+                                        enrich_record(&socket, &mut cache, kind, &record).await;
                                     push_event(&feed.state, event);
                                 }
                                 Ok(Some(libslopctl::SubscriptionItem::Subscribed)) => {}

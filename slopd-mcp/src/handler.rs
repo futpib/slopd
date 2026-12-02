@@ -427,7 +427,9 @@ impl MailboxEntry {
             value["request_reused"] = json!(true);
         }
         let mut result = ok_json(value)?;
-        result.content.push(ContentBlock::resource_link(self.resource()));
+        result
+            .content
+            .push(ContentBlock::resource_link(self.resource()));
         Ok(result)
     }
 
@@ -1411,11 +1413,18 @@ impl SlopdMcp {
         reject_unknown_arguments(
             arguments,
             "start_new_agent",
-            &["backend", "account", "model", "effort", "prompt", "parallel"],
+            &[
+                "backend", "account", "model", "effort", "prompt", "parallel",
+            ],
         )?;
         let block_on_pending = !optional_bool(arguments, "parallel")?.unwrap_or(false);
-        self.agent_request(arguments, AgentTarget::New, block_on_pending, supports_tasks)
-            .await
+        self.agent_request(
+            arguments,
+            AgentTarget::New,
+            block_on_pending,
+            supports_tasks,
+        )
+        .await
     }
 
     async fn fork_agent(
@@ -2708,9 +2717,10 @@ impl ServerHandler for SlopdMcp {
         request: GetTaskParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<GetTaskResult, McpError> {
-        let entry = self.mailbox.get(&request.task_id).ok_or_else(|| {
-            invalid_argument(format!("unknown task_id {:?}", request.task_id))
-        })?;
+        let entry = self
+            .mailbox
+            .get(&request.task_id)
+            .ok_or_else(|| invalid_argument(format!("unknown task_id {:?}", request.task_id)))?;
         Ok(GetTaskResult::new(entry.detailed_task()?))
     }
 
@@ -2719,9 +2729,10 @@ impl ServerHandler for SlopdMcp {
         request: CancelTaskParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<(), McpError> {
-        let entry = self.mailbox.get(&request.task_id).ok_or_else(|| {
-            invalid_argument(format!("unknown task_id {:?}", request.task_id))
-        })?;
+        let entry = self
+            .mailbox
+            .get(&request.task_id)
+            .ok_or_else(|| invalid_argument(format!("unknown task_id {:?}", request.task_id)))?;
         if entry.finish(MailboxState::Cancelled)
             && let Some(pane_id) = entry.pane_id()
         {

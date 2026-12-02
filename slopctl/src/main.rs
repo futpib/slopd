@@ -300,8 +300,7 @@ mod tests {
             "PostInvocation",
             "Stop",
         ] {
-            let value: serde_json::Value =
-                serde_json::from_str(agy_hook_response(event)).unwrap();
+            let value: serde_json::Value = serde_json::from_str(agy_hook_response(event)).unwrap();
             assert_eq!(value, serde_json::json!({}), "{event}");
         }
     }

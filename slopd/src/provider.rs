@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, btree_map::Entry};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -166,9 +166,9 @@ impl ProviderManager {
                 }
             }
             for (name, cfg) in desired {
-                if !active.contains_key(&name) {
-                    let handle = Arc::new(ProviderHandle::new(name.clone(), cfg));
-                    active.insert(name, Arc::clone(&handle));
+                if let Entry::Vacant(entry) = active.entry(name) {
+                    let handle = Arc::new(ProviderHandle::new(entry.key().clone(), cfg));
+                    entry.insert(Arc::clone(&handle));
                     to_start.push(handle);
                 }
             }
@@ -245,11 +245,19 @@ impl ProviderManager {
                     Some(conn) => conn,
                     None => {
                         debug!("provider {:?} not connected during ps", handle.name);
-                        return (handle.name.clone(), handle.config.default_tags.clone(), Vec::new());
+                        return (
+                            handle.name.clone(),
+                            handle.config.default_tags.clone(),
+                            Vec::new(),
+                        );
                     }
                 };
                 if !conn.capabilities.list {
-                    return (handle.name.clone(), handle.config.default_tags.clone(), Vec::new());
+                    return (
+                        handle.name.clone(),
+                        handle.config.default_tags.clone(),
+                        Vec::new(),
+                    );
                 }
                 match conn
                     .call::<ListSessionsResult>("sessions/list", json!({}), LIST_TIMEOUT)
@@ -262,7 +270,11 @@ impl ProviderManager {
                     ),
                     Err(err) => {
                         warn!("provider {:?} sessions/list failed: {}", handle.name, err);
-                        (handle.name.clone(), handle.config.default_tags.clone(), Vec::new())
+                        (
+                            handle.name.clone(),
+                            handle.config.default_tags.clone(),
+                            Vec::new(),
+                        )
                     }
                 }
             });
@@ -397,9 +409,7 @@ impl ProviderManager {
             return Err(format!("provider {:?} does not support start", provider));
         }
         let val = serde_json::to_value(params).map_err(|e| e.to_string())?;
-        let res: StartResult = conn
-            .call("sessions/start", val, LIFECYCLE_TIMEOUT)
-            .await?;
+        let res: StartResult = conn.call("sessions/start", val, LIFECYCLE_TIMEOUT).await?;
         if !is_valid_provider_session_id(&res.id) {
             return Err(format!(
                 "provider {:?} returned invalid session id {:?}",
@@ -444,11 +454,7 @@ impl ProviderManager {
         Ok((format_provider_pane_id(provider, &res.id), session_id))
     }
 
-    pub async fn list_closed_all(
-        &self,
-        limit: usize,
-        filter: &GraveyardFilter,
-    ) -> Vec<GraveEntry> {
+    pub async fn list_closed_all(&self, limit: usize, filter: &GraveyardFilter) -> Vec<GraveEntry> {
         let handles: Vec<Arc<ProviderHandle>> =
             self.providers.read().await.values().cloned().collect();
         if handles.is_empty() {
@@ -521,7 +527,7 @@ impl ProviderManager {
                 }));
             }
         }
-        entries.sort_by(|a, b| b.destroyed_at.cmp(&a.destroyed_at));
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.destroyed_at));
         entries
     }
 
@@ -809,8 +815,7 @@ where
         ));
     }
 
-    let initialized_notif =
-        JsonRpcNotification::new("notifications/initialized", json!({}));
+    let initialized_notif = JsonRpcNotification::new("notifications/initialized", json!({}));
     let notif_line = serde_json::to_string(&initialized_notif).map_err(|e| e.to_string())?;
     writer
         .write_all(notif_line.as_bytes())

@@ -320,7 +320,7 @@ impl ProviderSession {
                 None
             }
         });
-        let detailed_state = self.detailed_state.unwrap_or_else(|| match self.state {
+        let detailed_state = self.detailed_state.unwrap_or(match self.state {
             PaneState::BootingUp => PaneDetailedState::BootingUp,
             PaneState::Ready => PaneDetailedState::Ready,
             PaneState::Busy => PaneDetailedState::BusyProcessing,
@@ -351,7 +351,7 @@ impl ProviderSession {
             pane_id,
             created_at: self.created_at,
             last_active: self.last_active.max(self.created_at),
-            session_id: self.session_id.or_else(|| Some(self.id)),
+            session_id: self.session_id.or(Some(self.id)),
             parent_pane_id,
             tags,
             state,
@@ -479,11 +479,17 @@ fn default_closed_cause() -> String {
 }
 
 impl ProviderClosedEntry {
-    pub fn into_grave_entry(self, provider_name: &str, default_tags: &[String]) -> Option<GraveEntry> {
+    pub fn into_grave_entry(
+        self,
+        provider_name: &str,
+        default_tags: &[String],
+    ) -> Option<GraveEntry> {
         if !is_valid_provider_session_id(&self.grave_id) {
             return None;
         }
-        let pane = self.session.into_pane_info(provider_name, default_tags, &[])?;
+        let pane = self
+            .session
+            .into_pane_info(provider_name, default_tags, &[])?;
         Some(GraveEntry {
             grave_id: format_provider_pane_id(provider_name, &self.grave_id),
             tmux_boot_id: format!("provider:{provider_name}"),
@@ -667,7 +673,10 @@ mod tests {
         assert_eq!(pane.parent_pane_id.as_deref(), Some("vm:parent-vm"));
         assert_eq!(pane.account, "vm");
         assert_eq!(pane.state, PaneState::AwaitingInput);
-        assert_eq!(pane.detailed_state, PaneDetailedState::AwaitingInputElicitation);
+        assert_eq!(
+            pane.detailed_state,
+            PaneDetailedState::AwaitingInputElicitation
+        );
         assert_eq!(pane.tags, vec!["vm", "slopd-mcp", "extra"]);
     }
 

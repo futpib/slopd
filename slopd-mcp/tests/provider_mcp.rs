@@ -206,7 +206,10 @@ async fn post_mcp(
             }
         }
     }
-    panic!("no JSON-RPC message in MCP response: {}", String::from_utf8_lossy(&buf));
+    panic!(
+        "no JSON-RPC message in MCP response: {}",
+        String::from_utf8_lossy(&buf)
+    );
 }
 
 async fn call_tool(
@@ -347,10 +350,7 @@ provider = "vm"
         .expect("vm:aab-1428 missing from overview");
     assert_eq!(vm_pane["state"], "awaiting_input");
     assert!(
-        vm_pane["summary"]
-            .as_str()
-            .unwrap()
-            .contains("Supabase"),
+        vm_pane["summary"].as_str().unwrap().contains("Supabase"),
         "unexpected summary: {vm_pane}"
     );
 
@@ -411,7 +411,12 @@ provider = "vm"
     .await;
     let fork_id = fork_pending["request_id"].as_str().unwrap();
     let fork_res = wait_for_request(&http, addr, &session, fork_id).await;
-    assert!(fork_res["pane_id"].as_str().unwrap().starts_with("vm:aab-1428-fork-"));
+    assert!(
+        fork_res["pane_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("vm:aab-1428-fork-")
+    );
     assert_eq!(fork_res["status"], "completed");
 
     // close_agent -> list_closed_agents -> recover_agent.
@@ -471,7 +476,11 @@ provider = "vm"
         .send()
         .await
         .unwrap();
-    assert!(sse.status().is_success(), "subscribe status: {}", sse.status());
+    assert!(
+        sse.status().is_success(),
+        "subscribe status: {}",
+        sse.status()
+    );
     // Consume the initial acknowledgment frame.
     let ack_chunk = tokio::time::timeout(Duration::from_secs(5), sse.chunk())
         .await
@@ -499,10 +508,14 @@ provider = "vm"
     let mut buf = String::new();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if buf.contains("notifications/resources/updated") && buf.contains("slopd://events/agents") {
+        if buf.contains("notifications/resources/updated") && buf.contains("slopd://events/agents")
+        {
             break;
         }
-        assert!(Instant::now() < deadline, "did not receive provider notification: {buf}");
+        assert!(
+            Instant::now() < deadline,
+            "did not receive provider notification: {buf}"
+        );
         let chunk = tokio::time::timeout(Duration::from_secs(5), sse.chunk())
             .await
             .unwrap()
@@ -524,12 +537,8 @@ provider = "vm"
         }),
     )
     .await;
-    let feed: Value = serde_json::from_str(
-        read_resp["result"]["contents"][0]["text"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
+    let feed: Value =
+        serde_json::from_str(read_resp["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
     let provider_ev = feed["events"]
         .as_array()
         .unwrap()

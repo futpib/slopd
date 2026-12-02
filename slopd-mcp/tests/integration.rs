@@ -2030,12 +2030,34 @@ async fn natural_surface_returns_immediately_without_blocking() {
 
     // Removed wait_seconds is strictly rejected by the schema.
     for (id, name, args) in [
-        (15, "start_new_agent", json!({ "prompt": "hi", "wait_seconds": 5 })),
-        (16, "message_existing_agent", json!({ "prompt": "hi", "wait_seconds": 5 })),
-        (17, "fork_agent", json!({ "pane_id": "%1", "prompt": "hi", "wait_seconds": 5 })),
+        (
+            15,
+            "start_new_agent",
+            json!({ "prompt": "hi", "wait_seconds": 5 }),
+        ),
+        (
+            16,
+            "message_existing_agent",
+            json!({ "prompt": "hi", "wait_seconds": 5 }),
+        ),
+        (
+            17,
+            "fork_agent",
+            json!({ "pane_id": "%1", "prompt": "hi", "wait_seconds": 5 }),
+        ),
         (18, "get_agent_result", json!({ "wait_seconds": 5 })),
     ] {
-        let rejected = call_tool_at(&client, addr, None, session.as_deref(), "/mcp", id, name, args).await;
+        let rejected = call_tool_at(
+            &client,
+            addr,
+            None,
+            session.as_deref(),
+            "/mcp",
+            id,
+            name,
+            args,
+        )
+        .await;
         assert_eq!(rejected["error"]["code"], -32602, "{name} {rejected}");
     }
 
@@ -2052,7 +2074,10 @@ async fn natural_surface_returns_immediately_without_blocking() {
     )
     .await;
     let elapsed = before.elapsed();
-    assert!(elapsed < Duration::from_secs(2), "start_new_agent blocked for {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "start_new_agent blocked for {elapsed:?}"
+    );
     assert!(
         response["result"]["content"]
             .as_array()
@@ -2135,15 +2160,8 @@ async fn delivered_requests_resume_after_a_restart() {
     let addr = start_mcp_with_request_state(env.socket_path(), state.clone()).await;
     let client = http_client();
     let (_, session) = initialize_at(&client, addr, None, "/mcp").await;
-    let result = wait_for_request_result(
-        &client,
-        addr,
-        None,
-        session.as_deref(),
-        "/mcp",
-        "delivered",
-    )
-    .await;
+    let result =
+        wait_for_request_result(&client, addr, None, session.as_deref(), "/mcp", "delivered").await;
     assert_eq!(result["status"], "completed", "{result}");
     assert_eq!(
         result["reply"].as_str().map(str::trim_end),

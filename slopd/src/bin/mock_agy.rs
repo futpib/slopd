@@ -131,9 +131,7 @@ impl Agy {
             );
             return;
         }
-        if event == "PreToolUse"
-            && value.get("decision").and_then(Value::as_str) != Some("allow")
-        {
+        if event == "PreToolUse" && value.get("decision").and_then(Value::as_str) != Some("allow") {
             self.hook_error(
                 name,
                 event,

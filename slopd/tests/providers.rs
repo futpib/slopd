@@ -167,18 +167,16 @@ for line in sys.stdin:
 "#
 }
 
-async fn connect_client(env: &TestEnv) -> libslopctl::Client<tokio::net::unix::OwnedReadHalf, tokio::net::unix::OwnedWriteHalf> {
+async fn connect_client(
+    env: &TestEnv,
+) -> libslopctl::Client<tokio::net::unix::OwnedReadHalf, tokio::net::unix::OwnedWriteHalf> {
     let sock = env.runtime_dir.path().join("slopd/slopd.sock");
     let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
     let (r, w) = stream.into_split();
     libslopctl::Client::new(r, w)
 }
 
-async fn wait_for_pane(
-    env: &TestEnv,
-    pane_id: &str,
-    timeout: Duration,
-) -> libslop::PaneInfo {
+async fn wait_for_pane(env: &TestEnv, pane_id: &str, timeout: Duration) -> libslop::PaneInfo {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         let mut client = connect_client(env).await;
@@ -292,7 +290,9 @@ provider = "fake"
     };
     assert_eq!(ev.pane_id.as_deref(), Some("fake:worker-1"));
     assert_eq!(
-        ev.payload.get("last_assistant_message").and_then(Value::as_str),
+        ev.payload
+            .get("last_assistant_message")
+            .and_then(Value::as_str),
         Some("echo: hello vm")
     );
 
@@ -452,7 +452,10 @@ async fn unix_socket_provider_and_sighup_hot_reload() {
         .await
         .unwrap();
 
-    let mut f = std::fs::OpenOptions::new().append(true).open(&cfg_path).unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&cfg_path)
+        .unwrap();
     writeln!(
         f,
         "\n[providers.sock]\nsocket = {:?}\ndefault_tags = [\"slopd-mcp\"]\n",

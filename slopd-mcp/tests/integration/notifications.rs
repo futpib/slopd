@@ -203,8 +203,19 @@ async fn configured_pane_notifications_cross_retries_and_reach_both_protocols() 
         json!({"backend":"codex","account":"codex","prompt":"OTHER_PANE"}),
     )
     .await;
-    let other_id = tool_payload(&other)["request_id"].as_str().unwrap().to_owned();
-    let other_done = wait_for_request_result(&client, addr, None, session.as_deref(), "/mcp/slopctl", &other_id).await;
+    let other_id = tool_payload(&other)["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let other_done = wait_for_request_result(
+        &client,
+        addr,
+        None,
+        session.as_deref(),
+        "/mcp/slopctl",
+        &other_id,
+    )
+    .await;
     assert_eq!(other_done["status"], "completed");
     modern_events.quiet().await;
     legacy_events.quiet().await;
@@ -276,11 +287,28 @@ async fn request_resources_and_filtered_watches_handle_completion_before_subscri
     let addr = start_mcp(env.socket_path(), None).await;
     let client = http_client();
     let (_, session) = initialize(&client, addr, None).await;
-    let result = call_tool(&client, addr, None, session.as_deref(), 320, "start_new_agent", json!({"backend":"codex","account":"codex","prompt":"NOTIFICATION_RESULT"})).await;
+    let result = call_tool(
+        &client,
+        addr,
+        None,
+        session.as_deref(),
+        320,
+        "start_new_agent",
+        json!({"backend":"codex","account":"codex","prompt":"NOTIFICATION_RESULT"}),
+    )
+    .await;
     let pending = tool_payload(&result);
     assert_eq!(pending["status"], "pending");
     let request_id = pending["request_id"].as_str().unwrap().to_owned();
-    let result = wait_for_request_result(&client, addr, None, session.as_deref(), "/mcp/slopctl", &request_id).await;
+    let result = wait_for_request_result(
+        &client,
+        addr,
+        None,
+        session.as_deref(),
+        "/mcp/slopctl",
+        &request_id,
+    )
+    .await;
     assert_eq!(result["status"], "completed");
     let uri = &format!(
         "slopd://requests/{}",
@@ -361,7 +389,15 @@ async fn pending_request_notifies_only_after_its_final_reply() {
     let mut events = subscribe_modern(&client, addr, &uri).await;
     events.quiet().await;
     // Wait until the new pane is allocated and busy running `::mock active`.
-    let pane_id = wait_for_request_pane(&client, addr, None, session.as_deref(), "/mcp/slopctl", &request_id).await;
+    let pane_id = wait_for_request_pane(
+        &client,
+        addr,
+        None,
+        session.as_deref(),
+        "/mcp/slopctl",
+        &request_id,
+    )
+    .await;
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     loop {
         let listed = call_tool(
@@ -384,7 +420,10 @@ async fn pending_request_notifies_only_after_its_final_reply() {
         if busy {
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "pane {pane_id} never became busy: {listed}");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pane {pane_id} never became busy: {listed}"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     call_tool(
@@ -481,16 +520,13 @@ async fn modern_with_caps(
 
 #[tokio::test]
 async fn mcp_tasks_extension_and_resource_templates_work_end_to_end() {
-    let (env, _daemon, _codex_home) =
-        spawn_codex_env().expect("tmux is required for tasks E2E");
+    let (env, _daemon, _codex_home) = spawn_codex_env().expect("tmux is required for tasks E2E");
     let addr = start_mcp(env.socket_path(), None).await;
     let client = http_client();
 
     // server/discover advertises io.modelcontextprotocol/tasks.
-    let discover = read_rpc_message(
-        modern(&client, addr, 400, "server/discover", json!({})).await,
-    )
-    .await;
+    let discover =
+        read_rpc_message(modern(&client, addr, 400, "server/discover", json!({})).await).await;
     assert!(
         discover["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/tasks"]
             .is_object(),
@@ -498,18 +534,23 @@ async fn mcp_tasks_extension_and_resource_templates_work_end_to_end() {
     );
 
     // resources/templates/list advertises request and notification templates.
-    let templates = read_rpc_message(
-        modern(&client, addr, 401, "resources/templates/list", json!({})).await,
-    )
-    .await;
+    let templates =
+        read_rpc_message(modern(&client, addr, 401, "resources/templates/list", json!({})).await)
+            .await;
     let uris: Vec<&str> = templates["result"]["resourceTemplates"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(|t| t["uriTemplate"].as_str())
         .collect();
-    assert!(uris.contains(&"slopd://requests/{request_id}"), "{templates}");
-    assert!(uris.contains(&"slopd://notifications/{watch_id}"), "{templates}");
+    assert!(
+        uris.contains(&"slopd://requests/{request_id}"),
+        "{templates}"
+    );
+    assert!(
+        uris.contains(&"slopd://notifications/{watch_id}"),
+        "{templates}"
+    );
 
     let task_caps = json!({
         "extensions": { "io.modelcontextprotocol/tasks": {} }
@@ -534,14 +575,25 @@ async fn mcp_tasks_extension_and_resource_templates_work_end_to_end() {
     assert_eq!(created["result"]["resultType"], "task", "{created}");
     assert_eq!(created["result"]["status"], "working", "{created}");
     let task_id = created["result"]["taskId"].as_str().unwrap().to_owned();
-    assert!(created["result"]["createdAt"].as_str().unwrap().ends_with('Z'));
+    assert!(
+        created["result"]["createdAt"]
+            .as_str()
+            .unwrap()
+            .ends_with('Z')
+    );
 
     // Client without tasks capability gets -32021 on tasks/get.
-    let forbidden = modern(&client, addr, 403, "tasks/get", json!({ "taskId": task_id }))
-        .await
-        .json::<Value>()
-        .await
-        .unwrap();
+    let forbidden = modern(
+        &client,
+        addr,
+        403,
+        "tasks/get",
+        json!({ "taskId": task_id }),
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap();
     assert_eq!(forbidden["error"]["code"], -32021, "{forbidden}");
 
     // Poll tasks/get until completed.
@@ -562,7 +614,10 @@ async fn mcp_tasks_extension_and_resource_templates_work_end_to_end() {
         if state["result"]["status"] == "completed" {
             break state;
         }
-        assert!(std::time::Instant::now() < deadline, "task did not complete: {state}");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "task did not complete: {state}"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     assert_eq!(

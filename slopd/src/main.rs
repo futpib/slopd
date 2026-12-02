@@ -4202,53 +4202,55 @@ async fn handle_connection(
                 // Step 1: Subscribe to broadcast FIRST to avoid gaps.
                 let rx = event_tx.subscribe();
 
-                let (replay_records, file_end_offset) = if let Some((provider, ext_id)) =
-                    libslop::parse_provider_pane_id(&pane_id)
-                {
-                    let records = match providers.read_transcript(provider, ext_id, None, last_n).await {
-                        Ok(records) => records,
-                        Err(err) => {
-                            warn!("failed to read provider transcript for replay: {}", err);
-                            Vec::new()
-                        }
-                    };
-                    let max_cursor = records.iter().filter_map(|r| r.cursor).max().unwrap_or(0);
-                    (records, max_cursor)
-                } else {
-                    // Step 2: Read last N records from the transcript file on disk.
-                    let pane_state = panes.get(&pane_id);
-                    let transcript_path = pane_state
-                        .as_ref()
-                        .and_then(|state| state.transcript_path.lock().unwrap().clone());
-                    let backend = pane_state
-                        .map(|state| state.runtime().backend())
-                        .unwrap_or(libslop::Backend::Claude);
+                let (replay_records, file_end_offset) =
+                    if let Some((provider, ext_id)) = libslop::parse_provider_pane_id(&pane_id) {
+                        let records = match providers
+                            .read_transcript(provider, ext_id, None, last_n)
+                            .await
+                        {
+                            Ok(records) => records,
+                            Err(err) => {
+                                warn!("failed to read provider transcript for replay: {}", err);
+                                Vec::new()
+                            }
+                        };
+                        let max_cursor = records.iter().filter_map(|r| r.cursor).max().unwrap_or(0);
+                        (records, max_cursor)
+                    } else {
+                        // Step 2: Read last N records from the transcript file on disk.
+                        let pane_state = panes.get(&pane_id);
+                        let transcript_path = pane_state
+                            .as_ref()
+                            .and_then(|state| state.transcript_path.lock().unwrap().clone());
+                        let backend = pane_state
+                            .map(|state| state.runtime().backend())
+                            .unwrap_or(libslop::Backend::Claude);
 
-                    let (raw_records, file_len) = match transcript_path {
-                        Some(ref path) => {
-                            let path = std::path::PathBuf::from(path);
-                            match read_transcript_tail(&path, last_n, backend).await {
-                                Ok((records, file_len)) => (records, file_len),
-                                Err(e) => {
-                                    warn!("failed to read transcript for replay: {}", e);
-                                    (vec![], 0)
+                        let (raw_records, file_len) = match transcript_path {
+                            Some(ref path) => {
+                                let path = std::path::PathBuf::from(path);
+                                match read_transcript_tail(&path, last_n, backend).await {
+                                    Ok((records, file_len)) => (records, file_len),
+                                    Err(e) => {
+                                        warn!("failed to read transcript for replay: {}", e);
+                                        (vec![], 0)
+                                    }
                                 }
                             }
-                        }
-                        None => (vec![], 0),
+                            None => (vec![], 0),
+                        };
+                        let records = raw_records
+                            .into_iter()
+                            .map(|(cursor, event_type, payload)| libslop::Record {
+                                cursor: Some(cursor),
+                                source: "transcript".to_string(),
+                                event_type,
+                                pane_id: Some(pane_id.clone()),
+                                payload,
+                            })
+                            .collect();
+                        (records, file_len)
                     };
-                    let records = raw_records
-                        .into_iter()
-                        .map(|(cursor, event_type, payload)| libslop::Record {
-                            cursor: Some(cursor),
-                            source: "transcript".to_string(),
-                            event_type,
-                            pane_id: Some(pane_id.clone()),
-                            payload,
-                        })
-                        .collect();
-                    (records, file_len)
-                };
 
                 // Step 3: Send Subscribed confirmation.
                 if write_response(&writer, req.id, libslop::ResponseBody::Subscribed)
@@ -8056,7 +8058,7 @@ async fn handle_request(
                 Ok((mut entries, next_cursor)) => {
                     if !provider_entries.is_empty() {
                         entries.extend(provider_entries);
-                        entries.sort_by(|a, b| b.destroyed_at.cmp(&a.destroyed_at));
+                        entries.sort_by_key(|entry| std::cmp::Reverse(entry.destroyed_at));
                         if next_cursor.is_none() && entries.len() > limit {
                             entries.truncate(limit);
                         }
@@ -8071,9 +8073,8 @@ async fn handle_request(
         }
 
         libslop::RequestBody::Revive { target, boot, env } => {
-            if let Some((provider, ext_target)) = target
-                .as_deref()
-                .and_then(libslop::parse_provider_pane_id)
+            if let Some((provider, ext_target)) =
+                target.as_deref().and_then(libslop::parse_provider_pane_id)
             {
                 return match providers.recover(provider, ext_target, env).await {
                     Ok((pane_id, grave_id)) => libslop::ResponseBody::Revived { pane_id, grave_id },
