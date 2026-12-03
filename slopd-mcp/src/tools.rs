@@ -38,27 +38,27 @@ pub fn all() -> Vec<Tool> {
     let tools = vec![
         tool(
             "save_memory",
-            "Save a fact, preference, or project context the user asked to remember, under a namespace (default \"default\") and key. Saving an existing key replaces its content and tags; an identical save changes nothing. expected_revision guards against overwriting a newer entry. Every client of this server shares one store, so don't store credentials.",
+            "Remember a fact for later: save a preference, decision, or project context under a namespace (default \"default\") and key. Store, record, or update; replaces an existing key's content and tags, and expected_revision guards against overwriting newer entries. Shared store, so never save credentials.",
             memory_input_schema("save_memory"),
         ),
         tool(
             "get_memory",
-            "Get one memory by exact namespace and key; found is false when there is none.",
+            "Recall one saved memory by exact namespace and key. Get, fetch, or lookup a single entry; found is false when absent.",
             memory_input_schema("get_memory"),
         ),
         tool(
             "search_memories",
-            "Search memories: every word of query must appear, ignoring case, in the namespace, key, content, or tags. An empty query lists entries, newest revision first. namespace and tags narrow the results; follow next_offset for more.",
+            "Search saved memories by words, or list them. Find or query across namespaces: every query word must match the namespace, key, content, or tags, ignoring case; an empty query lists entries newest first, with optional namespace, tags, and pagination.",
             memory_input_schema("search_memories"),
         ),
         tool(
             "delete_memory",
-            "Delete one memory by exact namespace and key. expected_revision guards against deleting a newer entry; deleted is false when it was already gone.",
+            "Forget one saved memory: delete, remove, or erase it by exact namespace and key. expected_revision guards against deleting a newer entry; deleted is false when already absent.",
             memory_input_schema("delete_memory"),
         ),
         tool(
             "configure_notifications",
-            "Watch agents for finished turns (completed), terminal failures (failed), input/permission prompts (awaiting_input), or pane exits (closed): one request_id, a list of pane_ids, or all_agents. Defaults to completed and failed for one hour. Returns a subscribable watch resource. Stop a watch with watch_id and enabled=false.",
+            "Get pushed alerts when agents finish, fail, ask for input, or exit. Subscribe or watch for finished turns (completed), terminal failures (failed), permission or question prompts (awaiting_input), or exits (closed), scoped to a request_id, pane_ids, or all_agents. Stop a watch with watch_id and enabled=false.",
             json!({
                 "type": "object",
                 "properties": {
@@ -75,7 +75,7 @@ pub fn all() -> Vec<Tool> {
         ),
         tool(
             "switch_tmux_focus",
-            "Focus a window (window_id), a pane and its window (pane_id), or a pane after checking it is in the given window (both), within slopd's tmux session. Takes stable IDs, not names or indexes, and changes nothing but focus.",
+            "Bring a pane or window to the front of slopd's tmux screen: focus, select, show, or switch the view to a window_id or pane_id in its terminal multiplexer. Takes stable IDs, not names or indexes, and changes focus only.",
             json!({
                 "type": "object",
                 "properties": {
@@ -93,12 +93,12 @@ pub fn all() -> Vec<Tool> {
         ),
         tool(
             "get_work_overview",
-            "Show the live agents, one line each: title (current task), state, and a one-sentence summary. changed marks what is new since this client's last overview; closed_since_last lists agents gone. detail=true (the default for one pane_id) adds request and reply excerpts, with surrounding messages via context_before and context_after. Use it to find which agent the user means.",
+            "Status of every agent right now: a live overview of what each running agent, session, and worker VM is doing, with title, state, progress, and a one-sentence summary, plus changed and recently gone markers. Check agent status here. detail=true (default for one pane_id) adds excerpts and context_before/context_after.",
             overview_schema(),
         ),
         tool(
             "start_new_agent",
-            "Start a new, independent agent with prompt as its first task. Returns right away with a pending request_id and subscribable resource (slopd://requests/<id>), or an MCP task handle when supported. Follow up with get_agent_result or read_agent_reply. While another request is pending, needs parallel=true. Omit backend, account, model, and effort for defaults.",
+            "Start a new coding agent on a task: launch, spawn, or create a brand-new independent agent or worker VM (account \"vm\") with prompt as its first task. Returns immediately with a pending request_id and subscribable resource (slopd://requests/<id>). Pass parallel=true alongside another pending request; omit backend, account, model, and effort for defaults.",
             json!({
                 "type": "object",
                 "properties": {
@@ -115,7 +115,7 @@ pub fn all() -> Vec<Tool> {
         ),
         tool(
             "fork_agent",
-            "Start a new agent from a copy of the conversation of the agent in pane_id and send it prompt. The source agent receives nothing. The fork runs the source's backend and account in its working directory. Returns right away with a pending request like start_new_agent; its pane_id is the fork once ready.",
+            "Fork an agent's conversation into a new agent: clone, branch, or duplicate the conversation in pane_id into an independent copy and send it prompt. The source receives nothing; the copy keeps its backend, account, and working directory and returns immediately with a pending request.",
             json!({
                 "type": "object",
                 "properties": {
@@ -145,12 +145,12 @@ pub fn all() -> Vec<Tool> {
         ),
         tool(
             "close_agent",
-            "Close the live agent in pane_id, one pane per call.",
+            "Close a live agent by pane_id, one pane per call: kill, stop, terminate, shut down, or end a running agent session or worker VM.",
             pane_schema(),
         ),
         tool(
             "list_closed_agents",
-            "List closed agents that can be reopened, newest first, one per conversation, with grave_id, the pane_id it had, title, and when and how it closed. Agents whose conversation is open again are left out.",
+            "List closed agents that can be reopened: recently stopped, dead, archived, or sleeping agents in the graveyard, newest first, one per conversation, with grave_id, prior pane_id, title, time, and cause. Omits conversations already open again.",
             json!({
                 "type": "object",
                 "properties": {
@@ -162,7 +162,7 @@ pub fn all() -> Vec<Tool> {
         ),
         tool(
             "recover_agent",
-            "Reopen a closed agent with its whole conversation in a new pane, and return that pane_id. Pass grave_id from list_closed_agents, or the pane_id it had. It resumes on its own backend, account, and working directory and is sent no prompt. If the conversation is already open, returns that pane with already_open=true. Waits up to 30 seconds for the agent to start.",
+            "Reopen a closed agent with its full conversation: recover, revive, resume, restore, or wake a closed, stopped, or sleeping agent pane by grave_id or prior pane_id. Resumes on its own backend, account, and working directory with no prompt; returns already_open=true if live. Waits up to 30 seconds for startup.",
             json!({
                 "type": "object",
                 "properties": {
@@ -328,12 +328,12 @@ pub fn all() -> Vec<Tool> {
         ),
         tool(
             "discover_tools",
-            "Return the current definitions of every tool on this endpoint. A tool added after this conversation started is missing from your tool list; call it through dispatch_tool.",
+            "List current tools and full schemas, including ones added after this chat started; use when a tool or parameter seems missing. Your own tool list was fixed when the conversation began; this discovers and inspects every tool definition this endpoint has now.",
             empty_schema(),
         ),
         tool(
             "dispatch_tool",
-            "Call a tool from discover_tools by its exact name, with an arguments object matching its inputSchema, and return its result unchanged. It cannot call discover_tools or dispatch_tool.",
+            "Call any current tool by exact name, even one missing from your tool list or with parameters your copy lacks; use when a tool or parameter seems missing. Dispatches or invokes it with a JSON arguments object and returns its result unchanged. It cannot call itself or the tool-listing tool.",
             json!({
                 "type": "object",
                 "properties": {
