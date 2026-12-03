@@ -8,7 +8,7 @@ use slopd_mcp::{ServeConfig, default_allowed_hosts, serve};
 use tokio::net::TcpListener;
 
 const MOCK_PROVIDER: &str = r#"#!/usr/bin/env python3
-import json, sys
+import json, os, sys
 
 sessions = {
     "aab-1428": {
@@ -48,6 +48,13 @@ for line in sys.stdin:
         continue
     method = msg.get("method")
     params = msg.get("params") or {}
+    log_path = os.environ.get("MOCK_LOG")
+    if log_path:
+        with open(log_path, "a") as log:
+            log.write(json.dumps(msg) + "\n")
+    if params.get("options") == {"reject": True}:
+        emit({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "provider rejected options"}})
+        continue
     if method == "initialize":
         emit({"jsonrpc": "2.0", "id": mid, "result": {
             "protocolVersion": "1",
@@ -92,6 +99,8 @@ for line in sys.stdin:
             "id": sid, "source": "hook", "event_type": "Stop",
             "payload": {"last_assistant_message": reply},
         }})
+    elif method == "sessions/interrupt":
+        emit({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}})
     elif method == "sessions/tag":
         sid = params["id"]
         tag = params["tag"]
@@ -169,8 +178,18 @@ async fn post_mcp(
     session: Option<&str>,
     body: Value,
 ) -> (Option<String>, Value) {
+    post_mcp_at(client, addr, session, body, "/mcp").await
+}
+
+async fn post_mcp_at(
+    client: &reqwest::Client,
+    addr: SocketAddr,
+    session: Option<&str>,
+    body: Value,
+    path: &str,
+) -> (Option<String>, Value) {
     let mut req = client
-        .post(format!("http://{addr}/mcp"))
+        .post(format!("http://{addr}{path}"))
         .header("Content-Type", "application/json")
         .header("Accept", "application/json, text/event-stream")
         .json(&body);
@@ -292,6 +311,7 @@ socket = {tmux:?}
 
 [providers.vm]
 command = ["python3", {script:?}]
+env = {{ MOCK_LOG = {log:?} }}
 
 [accounts.vm]
 backend = "claude"
@@ -300,6 +320,7 @@ provider = "vm"
         claude = scratch_claude.to_str().unwrap(),
         tmux = env.tmux.socket.to_str().unwrap(),
         script = script.to_str().unwrap(),
+        log = env.config_dir.path().join("provider-calls.jsonl"),
     );
     std::fs::write(env.config_dir.path().join("slopd/config.toml"), cfg).unwrap();
 
@@ -373,7 +394,7 @@ provider = "vm"
         &session,
         4,
         "message_existing_agent",
-        json!({ "pane_id": "vm:aab-1428", "prompt": "Use the fallback query" }),
+        json!({ "pane_id": "vm:aab-1428", "prompt": "Use the fallback query", "provider_options": "send-options" }),
     )
     .await;
     assert_eq!(msg_pending["pane_id"], "vm:aab-1428");
@@ -390,7 +411,7 @@ provider = "vm"
         &session,
         5,
         "start_new_agent",
-        json!({ "account": "vm", "prompt": "Investigate DEE-99" }),
+        json!({ "account": "vm", "prompt": "Investigate DEE-99", "provider_options": {"custom": [1, null, true]} }),
     )
     .await;
     let start_id = start_pending["request_id"].as_str().unwrap();
@@ -406,7 +427,7 @@ provider = "vm"
         &session,
         6,
         "fork_agent",
-        json!({ "pane_id": "vm:aab-1428", "prompt": "Try alt fix" }),
+        json!({ "pane_id": "vm:aab-1428", "prompt": "Try alt fix", "provider_options": ["fork", 2] }),
     )
     .await;
     let fork_id = fork_pending["request_id"].as_str().unwrap();
@@ -426,7 +447,7 @@ provider = "vm"
         &session,
         7,
         "close_agent",
-        json!({ "pane_id": "vm:aab-1428" }),
+        json!({ "pane_id": "vm:aab-1428", "provider_options": false }),
     )
     .await;
     assert_eq!(close_res["closed"], true);
@@ -447,11 +468,211 @@ provider = "vm"
         &session,
         9,
         "recover_agent",
-        json!({ "pane_id": "vm:aab-1428" }),
+        json!({ "pane_id": "vm:aab-1428", "provider_options": null }),
     )
     .await;
     assert_eq!(recovered["pane_id"], "vm:aab-1428");
     assert_eq!(recovered["already_open"], false);
+
+    // Options affect deduplication even when the prompt is unchanged.
+    let different = call_tool(&http, addr, &session, 10, "message_existing_agent",
+        json!({"pane_id": "vm:aab-1428", "prompt": "Use the fallback query", "provider_options": 99})).await;
+    assert_ne!(different["request_id"], msg_pending["request_id"]);
+    let different_result = wait_for_request(
+        &http,
+        addr,
+        &session,
+        different["request_id"].as_str().unwrap(),
+    )
+    .await;
+    assert_eq!(different_result["status"], "completed");
+    let repeated = call_tool(&http, addr, &session, 11, "message_existing_agent",
+        json!({"pane_id": "vm:aab-1428", "prompt": "Use the fallback query", "provider_options": 99})).await;
+    assert_eq!(repeated["request_id"], different["request_id"]);
+
+    // Validation remains the provider's job and its error reaches the caller.
+    let rejected = call_tool(&http, addr, &session, 12, "message_existing_agent",
+        json!({"pane_id": "vm:aab-1428", "prompt": "reject options", "provider_options": {"reject": true}})).await;
+    let failed = wait_for_request(
+        &http,
+        addr,
+        &session,
+        rejected["request_id"].as_str().unwrap(),
+    )
+    .await;
+    assert_eq!(failed["status"], "failed");
+    assert!(
+        failed.to_string().contains("provider rejected options"),
+        "{failed}"
+    );
+
+    let calls: Vec<Value> =
+        std::fs::read_to_string(env.config_dir.path().join("provider-calls.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+    let mutations: Vec<_> = calls
+        .iter()
+        .filter(|call| {
+            matches!(
+                call["method"].as_str(),
+                Some(
+                    "sessions/start"
+                        | "sessions/fork"
+                        | "sessions/send"
+                        | "sessions/close"
+                        | "sessions/recover"
+                )
+            )
+        })
+        .collect();
+    let expected = [
+        ("sessions/send", Some(json!("send-options"))),
+        ("sessions/start", Some(json!({"custom": [1, null, true]}))),
+        ("sessions/send", None),
+        ("sessions/fork", Some(json!(["fork", 2]))),
+        ("sessions/send", None),
+        ("sessions/close", Some(json!(false))),
+        ("sessions/recover", Some(Value::Null)),
+        ("sessions/send", Some(json!(99))),
+        ("sessions/send", Some(json!({"reject": true}))),
+    ];
+    assert_eq!(mutations.len(), expected.len(), "{mutations:?}");
+    for (call, (method, options)) in mutations.iter().zip(expected) {
+        assert_eq!(call["method"], method);
+        assert_eq!(call["params"].get("options"), options.as_ref());
+    }
+    assert!(
+        !calls
+            .iter()
+            .any(|call| call["method"] == "options/validate")
+    );
+
+    // The full MCP surface carries the same payload through all six operations.
+    let (full_session, _) = post_mcp_at(
+        &http,
+        addr,
+        None,
+        json!({
+            "jsonrpc": "2.0", "id": 20, "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                "clientInfo": {"name": "provider-options-full", "version": "1"}}
+        }),
+        "/mcp/slopctl",
+    )
+    .await;
+    let full_session = full_session.unwrap();
+    let full_operations = [
+        (
+            "create_pane",
+            json!({"account": "vm"}),
+            "sessions/start",
+            json!({"nested": [null, true]}),
+        ),
+        (
+            "fork_pane",
+            json!({"pane_id": "vm:aab-1428"}),
+            "sessions/fork",
+            json!(["full-fork"]),
+        ),
+        (
+            "send_prompt",
+            json!({"pane_id": "vm:aab-1428", "prompt": "full send"}),
+            "sessions/send",
+            json!("full-send"),
+        ),
+        (
+            "interrupt_pane",
+            json!({"pane_id": "vm:aab-1428"}),
+            "sessions/interrupt",
+            Value::Null,
+        ),
+        (
+            "kill_pane",
+            json!({"pane_id": "vm:aab-1428"}),
+            "sessions/close",
+            json!(false),
+        ),
+        (
+            "revive_pane",
+            json!({"target": "vm:aab-1428"}),
+            "sessions/recover",
+            json!(123),
+        ),
+    ];
+    for (name, args, _, options) in &full_operations {
+        let mut args = args.clone();
+        args["provider_options"] = options.clone();
+        let (_, result) = post_mcp_at(
+            &http,
+            addr,
+            Some(&full_session),
+            json!({
+                "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+                "params": {"name": name, "arguments": args}
+            }),
+            "/mcp/slopctl",
+        )
+        .await;
+        assert!(result.get("error").is_none(), "{result}");
+        assert_ne!(result["result"]["isError"], true, "{result}");
+    }
+
+    // Automatic selection applies options to start on creation, then send on reuse.
+    for (prompt, options) in [
+        ("auto start", json!({"auto": true})),
+        ("auto reuse", json!([false])),
+    ] {
+        let (_, result) = post_mcp_at(&http, addr, Some(&full_session), json!({
+            "jsonrpc": "2.0", "id": 22, "method": "tools/call",
+            "params": {"name": "ask_or_tell_agent", "arguments": {
+                "account": "vm", "tag": "options-automatic", "prompt": prompt, "provider_options": options
+            }}
+        }), "/mcp/slopctl").await;
+        let request_id = result["result"]["structuredContent"]["request_id"]
+            .as_str()
+            .unwrap();
+        let completed = wait_for_request(&http, addr, &session, request_id).await;
+        assert_eq!(completed["status"], "completed", "{completed}");
+    }
+    let later_calls: Vec<Value> =
+        std::fs::read_to_string(env.config_dir.path().join("provider-calls.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .skip(calls.len())
+            .collect();
+    let later_mutations: Vec<_> = later_calls
+        .iter()
+        .filter(|call| {
+            matches!(
+                call["method"].as_str(),
+                Some(
+                    "sessions/start"
+                        | "sessions/fork"
+                        | "sessions/send"
+                        | "sessions/interrupt"
+                        | "sessions/close"
+                        | "sessions/recover"
+                )
+            )
+        })
+        .collect();
+    assert_eq!(later_mutations.len(), full_operations.len() + 3);
+    for (call, (_, _, method, options)) in later_mutations.iter().zip(&full_operations) {
+        assert_eq!(call["method"], *method);
+        assert_eq!(call["params"].get("options"), Some(options));
+    }
+    assert_eq!(later_mutations[6]["method"], "sessions/start");
+    assert_eq!(
+        later_mutations[6]["params"]["options"],
+        json!({"auto": true})
+    );
+    assert_eq!(later_mutations[7]["method"], "sessions/send");
+    assert!(later_mutations[7]["params"].get("options").is_none());
+    assert_eq!(later_mutations[8]["method"], "sessions/send");
+    assert_eq!(later_mutations[8]["params"]["options"], json!([false]));
 
     // Subscribe to slopd://events/agents and verify provider-emitted Stop and awaiting_input
     // events arrive as native MCP notifications/resources/updated.

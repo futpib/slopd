@@ -1083,11 +1083,12 @@ impl SlopdMcp {
             Some(self.slopd_result(result).await?)
         };
         let result = client
-            .fork(
+            .fork_with_options(
                 source_pane_id,
                 spawn.start_directory,
                 spawn.env,
                 spawn.extra_args,
+                provider_options(arguments),
             )
             .await;
         let (pane_id, session_id) = self.slopd_result(result).await?;
@@ -1116,7 +1117,9 @@ impl SlopdMcp {
     ) -> Result<CallToolResult, McpError> {
         let pane_id = self.required_pane_id(arguments, "pane_id").await?;
         let mut client = connect(&self.socket).await?;
-        let result = client.kill(pane_id).await;
+        let result = client
+            .kill_with_options(pane_id, provider_options(arguments))
+            .await;
         let pane_id = self.slopd_result(result).await?;
         ok_json(json!({ "pane_id": pane_id }))
     }
@@ -1127,7 +1130,9 @@ impl SlopdMcp {
     ) -> Result<CallToolResult, McpError> {
         let pane_id = self.required_pane_id(arguments, "pane_id").await?;
         let mut client = connect(&self.socket).await?;
-        let result = client.kill(pane_id).await;
+        let result = client
+            .kill_with_options(pane_id, provider_options(arguments))
+            .await;
         let pane_id = self.slopd_result(result).await?;
         ok_json(json!({ "pane_id": pane_id, "closed": true }))
     }
@@ -1215,7 +1220,11 @@ impl SlopdMcp {
         &self,
         arguments: Option<&Map<String, Value>>,
     ) -> Result<CallToolResult, McpError> {
-        reject_unknown_arguments(arguments, "recover_agent", &["grave_id", "pane_id"])?;
+        reject_unknown_arguments(
+            arguments,
+            "recover_agent",
+            &["grave_id", "pane_id", "provider_options"],
+        )?;
         let grave_id = optional_text(arguments, "grave_id")?;
         let pane_id = optional_text(arguments, "pane_id")?;
         if let Some(pane_id) = &pane_id
@@ -1273,7 +1282,12 @@ impl SlopdMcp {
         let result = client.subscribe(ready_event_filters()).await;
         let mut subscription = self.slopd_result(result).await?;
         let result = client
-            .revive(Some(grave.grave_id.clone()), None, Vec::new())
+            .revive_with_options(
+                Some(grave.grave_id.clone()),
+                None,
+                Vec::new(),
+                provider_options(arguments),
+            )
             .await;
         let (new_pane_id, _) = self.slopd_result(result).await?;
         let result = client.tag(new_pane_id.clone(), MCP_PANE_TAG.into()).await;
@@ -1387,6 +1401,7 @@ impl SlopdMcp {
                 "prompt",
                 "interrupt",
                 "new_agent",
+                "provider_options",
             ],
         )?;
         let target = if optional_bool(arguments, "new_agent")?.unwrap_or(false) {
@@ -1414,7 +1429,13 @@ impl SlopdMcp {
             arguments,
             "start_new_agent",
             &[
-                "backend", "account", "model", "effort", "prompt", "parallel",
+                "backend",
+                "account",
+                "model",
+                "effort",
+                "prompt",
+                "parallel",
+                "provider_options",
             ],
         )?;
         let block_on_pending = !optional_bool(arguments, "parallel")?.unwrap_or(false);
@@ -1432,7 +1453,11 @@ impl SlopdMcp {
         arguments: Option<&Map<String, Value>>,
         supports_tasks: bool,
     ) -> Result<CallToolResponse, McpError> {
-        reject_unknown_arguments(arguments, "fork_agent", &["pane_id", "prompt"])?;
+        reject_unknown_arguments(
+            arguments,
+            "fork_agent",
+            &["pane_id", "prompt", "provider_options"],
+        )?;
         self.required_pane_id(arguments, "pane_id").await?;
         self.agent_request(arguments, AgentTarget::Fork, false, supports_tasks)
             .await
@@ -1461,6 +1486,7 @@ impl SlopdMcp {
                 "interrupt",
                 "model",
                 "effort",
+                "provider_options",
             ],
         )?;
         self.agent_request(arguments, AgentTarget::Existing, false, supports_tasks)
@@ -1504,10 +1530,16 @@ impl SlopdMcp {
             self.validate_provider_account_backend(arguments).await?;
         }
         let selector_key = agent_selector_key(arguments, explicit_pane_id.as_deref());
-        let dedupe_key = format!(
+        let mut dedupe_key = format!(
             "{selector_key}\ntarget={}\ninterrupt={interrupt}\nmodel={model:?}\neffort={effort:?}\nprompt={prompt}",
             target.key()
         );
+        if let Some(options) = provider_options(arguments) {
+            dedupe_key.push_str(&format!(
+                "\nprovider_options={:016x}",
+                text_hash(&options.to_string())
+            ));
+        }
         let candidate = Arc::new(self.mailbox.entry(
             prompt.clone(),
             selector_key.clone(),
@@ -1579,7 +1611,7 @@ impl SlopdMcp {
         entry: Arc<MailboxEntry>,
         interrupt: bool,
     ) -> Result<(), McpError> {
-        let pane_id = self
+        let (pane_id, created) = self
             .resolve_agent_pane(arguments, explicit_pane_id, target, selector_key, &entry)
             .await?;
         entry.set_pane_id(pane_id.clone());
@@ -1592,7 +1624,17 @@ impl SlopdMcp {
             .filter_map(|record| record.cursor)
             .max();
         let result = client
-            .send_prompt(pane_id.clone(), entry.prompt.clone(), 60, interrupt)
+            .send_prompt_with_options(
+                pane_id.clone(),
+                entry.prompt.clone(),
+                60,
+                interrupt,
+                if created {
+                    None
+                } else {
+                    provider_options(arguments)
+                },
+            )
             .await;
         self.slopd_result(result).await?;
         entry.set_delivered(after_cursor);
@@ -1645,19 +1687,25 @@ impl SlopdMcp {
         target: AgentTarget,
         selector_key: &str,
         entry: &MailboxEntry,
-    ) -> Result<String, McpError> {
+    ) -> Result<(String, bool), McpError> {
         if matches!(target, AgentTarget::Fork) {
             let source = explicit_pane_id
                 .ok_or_else(|| invalid_argument("fork_agent requires the source pane_id"))?;
             let _guard = self.spawn_lock.lock().await;
-            return self.fork_agent_pane(source, entry).await;
+            return self
+                .fork_agent_pane(source, entry, provider_options(arguments))
+                .await
+                .map(|id| (id, true));
         }
         if let Some(pane_id) = explicit_pane_id {
-            return Ok(pane_id);
+            return Ok((pane_id, false));
         }
         if matches!(target, AgentTarget::New) {
             let _guard = self.spawn_lock.lock().await;
-            return self.create_agent_pane(arguments, Some(entry)).await;
+            return self
+                .create_agent_pane(arguments, Some(entry), provider_options(arguments))
+                .await
+                .map(|id| (id, true));
         }
         let existing = if matches!(target, AgentTarget::Existing) {
             self.find_existing_agent_pane(arguments).await?
@@ -1665,7 +1713,7 @@ impl SlopdMcp {
             self.find_agent_pane(arguments).await?
         };
         if let Some(pane_id) = existing {
-            return Ok(pane_id);
+            return Ok((pane_id, false));
         }
         if matches!(target, AgentTarget::Existing) {
             if let Some(previous) = self
@@ -1689,7 +1737,7 @@ impl SlopdMcp {
         }
         let _guard = self.spawn_lock.lock().await;
         if let Some(pane_id) = self.find_agent_pane(arguments).await? {
-            return Ok(pane_id);
+            return Ok((pane_id, false));
         }
         if let Some(previous) = self
             .mailbox
@@ -1706,7 +1754,9 @@ impl SlopdMcp {
                 "{target} is no longer running, so no follow-up was sent and no new pane was created; set new_agent=true only when the user explicitly asks for a new agent"
             )));
         }
-        self.create_agent_pane(arguments, Some(entry)).await
+        self.create_agent_pane(arguments, Some(entry), provider_options(arguments))
+            .await
+            .map(|id| (id, true))
     }
 
     async fn resolve_send_pane(
@@ -1720,7 +1770,7 @@ impl SlopdMcp {
         if let Some(pane_id) = self.find_agent_pane(arguments).await? {
             return Ok(pane_id);
         }
-        self.create_agent_pane(arguments, None).await
+        self.create_agent_pane(arguments, None, None).await
     }
 
     async fn find_agent_pane(
@@ -1820,6 +1870,7 @@ impl SlopdMcp {
         &self,
         arguments: Option<&Map<String, Value>>,
         entry: Option<&MailboxEntry>,
+        options: Option<Value>,
     ) -> Result<String, McpError> {
         let mut account = optional_string(arguments, "account");
         let backend = match optional_string(arguments, "backend") {
@@ -1838,7 +1889,15 @@ impl SlopdMcp {
         let result = client.subscribe(ready_event_filters()).await;
         let mut subscription = self.slopd_result(result).await?;
         let result = client
-            .run(None, extra_args, None, Vec::new(), account, backend)
+            .run_with_options(
+                None,
+                extra_args,
+                None,
+                Vec::new(),
+                account,
+                backend,
+                options,
+            )
             .await;
         let pane_id = self.slopd_result(result).await?;
         if let Some(entry) = entry {
@@ -1866,12 +1925,13 @@ impl SlopdMcp {
         &self,
         source: String,
         entry: &MailboxEntry,
+        options: Option<Value>,
     ) -> Result<String, McpError> {
         let mut client = connect(&self.socket).await?;
         let result = client.subscribe(ready_event_filters()).await;
         let mut subscription = self.slopd_result(result).await?;
         let result = client
-            .fork(source.clone(), None, Vec::new(), Vec::new())
+            .fork_with_options(source.clone(), None, Vec::new(), Vec::new(), options)
             .await;
         let (pane_id, _session_id) = self.slopd_result(result).await?;
         entry.set_pane_id(pane_id.clone());
@@ -2040,7 +2100,13 @@ impl SlopdMcp {
         let mut client = connect(&self.socket).await?;
         let pane_ids = if let Some(pane_id) = pane_id {
             let result = client
-                .send_prompt(pane_id, prompt, timeout, interrupt)
+                .send_prompt_with_options(
+                    pane_id,
+                    prompt,
+                    timeout,
+                    interrupt,
+                    provider_options(arguments),
+                )
                 .await;
             vec![self.slopd_result(result).await?]
         } else {
@@ -2048,7 +2114,13 @@ impl SlopdMcp {
                 libslopctl::SelectMode::One => {
                     let pane_id = self.resolve_send_pane(arguments).await?;
                     let result = client
-                        .send_prompt(pane_id, prompt, timeout, interrupt)
+                        .send_prompt_with_options(
+                            pane_id,
+                            prompt,
+                            timeout,
+                            interrupt,
+                            provider_options(arguments),
+                        )
                         .await;
                     vec![self.slopd_result(result).await?]
                 }
@@ -2061,12 +2133,25 @@ impl SlopdMcp {
                     if matches.is_empty() {
                         let pane_id = self.resolve_send_pane(arguments).await?;
                         let result = client
-                            .send_prompt(pane_id, prompt, timeout, interrupt)
+                            .send_prompt_with_options(
+                                pane_id,
+                                prompt,
+                                timeout,
+                                interrupt,
+                                provider_options(arguments),
+                            )
                             .await;
                         vec![self.slopd_result(result).await?]
                     } else {
                         let result = client
-                            .send_filtered(&filters, &prompt, &select, timeout, interrupt)
+                            .send_filtered_with_options(
+                                &filters,
+                                &prompt,
+                                &select,
+                                timeout,
+                                interrupt,
+                                provider_options(arguments),
+                            )
                             .await;
                         self.slopd_result(result).await?
                     }
@@ -2158,7 +2243,9 @@ impl SlopdMcp {
     ) -> Result<CallToolResult, McpError> {
         let pane_id = self.required_pane_id(arguments, "pane_id").await?;
         let mut client = connect(&self.socket).await?;
-        let result = client.interrupt(pane_id).await;
+        let result = client
+            .interrupt_with_options(pane_id, provider_options(arguments))
+            .await;
         let pane_id = self.slopd_result(result).await?;
         ok_json(json!({ "pane_id": pane_id }))
     }
@@ -2396,7 +2483,9 @@ impl SlopdMcp {
         let boot = optional_i32(arguments, "boot")?;
         let env = environment(arguments)?;
         let mut client = connect(&self.socket).await?;
-        let result = client.revive(target, boot, env).await;
+        let result = client
+            .revive_with_options(target, boot, env, provider_options(arguments))
+            .await;
         let (pane_id, grave_id) = self.slopd_result(result).await?;
         let result = client.tag(pane_id.clone(), MCP_PANE_TAG.into()).await;
         self.slopd_result(result).await?;
@@ -2427,13 +2516,14 @@ impl SlopdMcp {
             Some(self.slopd_result(result).await?)
         };
         let result = client
-            .run(
+            .run_with_options(
                 parent_pane_id,
                 spawn.extra_args,
                 spawn.start_directory,
                 spawn.env,
                 account,
                 backend,
+                provider_options(arguments),
             )
             .await;
         let pane_id = self.slopd_result(result).await?;
@@ -3673,6 +3763,12 @@ fn overview_brief(
         complete,
         failed: snapshot.failure.is_some(),
     }
+}
+
+fn provider_options(arguments: Option<&Map<String, Value>>) -> Option<Value> {
+    arguments
+        .and_then(|arguments| arguments.get("provider_options"))
+        .cloned()
 }
 
 fn text_hash(text: &str) -> u64 {

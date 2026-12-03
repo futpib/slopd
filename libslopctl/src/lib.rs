@@ -52,6 +52,10 @@ impl From<serde_json::Error> for Error {
     }
 }
 
+fn parse_provider_options(value: &str) -> Result<serde_json::Value, serde_json::Error> {
+    serde_json::from_str(value)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum SelectMode {
     /// Require exactly one matching pane; error otherwise.
@@ -87,6 +91,9 @@ pub enum CommonCommand {
     },
     /// Open a new agent pane in the slopd tmux session.
     Run {
+        /// JSON passed unchanged to the session provider for this operation.
+        #[arg(long, value_name = "JSON", value_parser = parse_provider_options)]
+        provider_options: Option<serde_json::Value>,
         /// Working directory for the new pane. A relative path (e.g. `.`) is
         /// resolved against slopctl's current directory (local slopctl only; over
         /// a remote connection a relative path is rejected, since the
@@ -149,6 +156,9 @@ pub enum CommonCommand {
     /// pane keeps running, untouched. The fork inherits the source's account,
     /// backend, and (by default) working directory.
     Fork {
+        /// JSON passed unchanged to the session provider for this operation.
+        #[arg(long, value_name = "JSON", value_parser = parse_provider_options)]
+        provider_options: Option<serde_json::Value>,
         /// Tmux pane ID to fork from (e.g. %42). Defaults to $TMUX_PANE for
         /// local slopctl if omitted.
         pane_id: Option<String>,
@@ -181,11 +191,17 @@ pub enum CommonCommand {
     },
     /// Terminate a managed agent pane.
     Kill {
+        /// JSON passed unchanged to the session provider for this operation.
+        #[arg(long, value_name = "JSON", value_parser = parse_provider_options)]
+        provider_options: Option<serde_json::Value>,
         /// Tmux pane ID (e.g. %42).
         pane_id: String,
     },
     /// Type a prompt into pane(s) and wait for UserPromptSubmit confirmation.
     Send {
+        /// JSON passed unchanged to the session provider for this operation.
+        #[arg(long, value_name = "JSON", value_parser = parse_provider_options)]
+        provider_options: Option<serde_json::Value>,
         /// Tmux pane ID (e.g. %42) or filter (e.g. tag=worker).
         pane_id: String,
         /// Prompt text to send.
@@ -205,6 +221,9 @@ pub enum CommonCommand {
     },
     /// Send Ctrl+C, Ctrl+D, and Escape to interrupt a running agent.
     Interrupt {
+        /// JSON passed unchanged to the session provider for this operation.
+        #[arg(long, value_name = "JSON", value_parser = parse_provider_options)]
+        provider_options: Option<serde_json::Value>,
         /// Tmux pane ID (e.g. %42).
         pane_id: String,
     },
@@ -336,6 +355,9 @@ pub enum CommonCommand {
     },
     /// Resume a pane retained in the lifecycle graveyard.
     Revive {
+        /// JSON passed unchanged to the session provider for this operation.
+        #[arg(long, value_name = "JSON", value_parser = parse_provider_options)]
+        provider_options: Option<serde_json::Value>,
         /// Grave id (or unique prefix), old pane id (e.g. %21), or omit for
         /// the newest not-yet-revived entry.
         target: Option<String>,
@@ -1002,8 +1024,23 @@ impl<R: tokio::io::AsyncRead + Unpin + Send + 'static, W: tokio::io::AsyncWrite 
         boot: Option<i32>,
         env: Vec<(String, String)>,
     ) -> Result<(String, String), Error> {
+        self.revive_with_options(target, boot, env, None).await
+    }
+
+    pub async fn revive_with_options(
+        &mut self,
+        target: Option<String>,
+        boot: Option<i32>,
+        env: Vec<(String, String)>,
+        provider_options: Option<serde_json::Value>,
+    ) -> Result<(String, String), Error> {
         match self
-            .request(libslop::RequestBody::Revive { target, boot, env })
+            .request(libslop::RequestBody::Revive {
+                target,
+                boot,
+                env,
+                provider_options,
+            })
             .await?
         {
             libslop::ResponseBody::Revived { pane_id, grave_id } => Ok((pane_id, grave_id)),
@@ -1020,8 +1057,32 @@ impl<R: tokio::io::AsyncRead + Unpin + Send + 'static, W: tokio::io::AsyncWrite 
         account: Option<String>,
         backend: Option<libslop::Backend>,
     ) -> Result<String, Error> {
+        self.run_with_options(
+            parent_pane_id,
+            extra_args,
+            start_directory,
+            env,
+            account,
+            backend,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)] // mirrors the Run request fields
+    pub async fn run_with_options(
+        &mut self,
+        parent_pane_id: Option<String>,
+        extra_args: Vec<String>,
+        start_directory: Option<PathBuf>,
+        env: Vec<(String, String)>,
+        account: Option<String>,
+        backend: Option<libslop::Backend>,
+        provider_options: Option<serde_json::Value>,
+    ) -> Result<String, Error> {
         match self
             .request(libslop::RequestBody::Run {
+                provider_options,
                 parent_pane_id,
                 extra_args,
                 start_directory,
@@ -1049,6 +1110,25 @@ impl<R: tokio::io::AsyncRead + Unpin + Send + 'static, W: tokio::io::AsyncWrite 
             .await
     }
 
+    pub async fn fork_with_options(
+        &mut self,
+        pane_id: String,
+        start_directory: Option<PathBuf>,
+        env: Vec<(String, String)>,
+        extra_args: Vec<String>,
+        provider_options: Option<serde_json::Value>,
+    ) -> Result<(String, String), Error> {
+        self.fork_to_account_with_options(
+            pane_id,
+            start_directory,
+            env,
+            extra_args,
+            None,
+            provider_options,
+        )
+        .await
+    }
+
     /// Fork native history into another account of the same backend.
     pub async fn fork_to_account(
         &mut self,
@@ -1058,8 +1138,22 @@ impl<R: tokio::io::AsyncRead + Unpin + Send + 'static, W: tokio::io::AsyncWrite 
         extra_args: Vec<String>,
         account: Option<String>,
     ) -> Result<(String, String), Error> {
+        self.fork_to_account_with_options(pane_id, start_directory, env, extra_args, account, None)
+            .await
+    }
+
+    pub async fn fork_to_account_with_options(
+        &mut self,
+        pane_id: String,
+        start_directory: Option<PathBuf>,
+        env: Vec<(String, String)>,
+        extra_args: Vec<String>,
+        account: Option<String>,
+        provider_options: Option<serde_json::Value>,
+    ) -> Result<(String, String), Error> {
         match self
             .request(libslop::RequestBody::Fork {
+                provider_options,
                 account,
                 caller: self
                     .fork_caller
@@ -1102,7 +1196,21 @@ impl<R: tokio::io::AsyncRead + Unpin + Send + 'static, W: tokio::io::AsyncWrite 
     }
 
     pub async fn kill(&mut self, pane_id: String) -> Result<String, Error> {
-        match self.request(libslop::RequestBody::Kill { pane_id }).await? {
+        self.kill_with_options(pane_id, None).await
+    }
+
+    pub async fn kill_with_options(
+        &mut self,
+        pane_id: String,
+        provider_options: Option<serde_json::Value>,
+    ) -> Result<String, Error> {
+        match self
+            .request(libslop::RequestBody::Kill {
+                pane_id,
+                provider_options,
+            })
+            .await?
+        {
             libslop::ResponseBody::Kill { pane_id } => Ok(pane_id),
             other => Err(Error::UnexpectedResponse(format!("{:?}", other))),
         }
@@ -1115,12 +1223,25 @@ impl<R: tokio::io::AsyncRead + Unpin + Send + 'static, W: tokio::io::AsyncWrite 
         timeout_secs: u64,
         interrupt: bool,
     ) -> Result<String, Error> {
+        self.send_prompt_with_options(pane_id, prompt, timeout_secs, interrupt, None)
+            .await
+    }
+
+    pub async fn send_prompt_with_options(
+        &mut self,
+        pane_id: String,
+        prompt: String,
+        timeout_secs: u64,
+        interrupt: bool,
+        provider_options: Option<serde_json::Value>,
+    ) -> Result<String, Error> {
         // Send waits for slopd's server-side timeout plus a margin.
         let client_timeout =
             std::time::Duration::from_secs(timeout_secs + Self::REQUEST_TIMEOUT_SECS);
         match self
             .request_with_timeout(
                 libslop::RequestBody::Send {
+                    provider_options,
                     pane_id,
                     prompt,
                     timeout_secs,
@@ -1136,8 +1257,19 @@ impl<R: tokio::io::AsyncRead + Unpin + Send + 'static, W: tokio::io::AsyncWrite 
     }
 
     pub async fn interrupt(&mut self, pane_id: String) -> Result<String, Error> {
+        self.interrupt_with_options(pane_id, None).await
+    }
+
+    pub async fn interrupt_with_options(
+        &mut self,
+        pane_id: String,
+        provider_options: Option<serde_json::Value>,
+    ) -> Result<String, Error> {
         match self
-            .request(libslop::RequestBody::Interrupt { pane_id })
+            .request(libslop::RequestBody::Interrupt {
+                pane_id,
+                provider_options,
+            })
             .await?
         {
             libslop::ResponseBody::Interrupted { pane_id } => Ok(pane_id),
@@ -1307,6 +1439,19 @@ impl<R: tokio::io::AsyncRead + Unpin + Send + 'static, W: tokio::io::AsyncWrite 
         timeout_secs: u64,
         interrupt: bool,
     ) -> Result<Vec<String>, Error> {
+        self.send_filtered_with_options(filters, prompt, select, timeout_secs, interrupt, None)
+            .await
+    }
+
+    pub async fn send_filtered_with_options(
+        &mut self,
+        filters: &[(String, String)],
+        prompt: &str,
+        select: &SelectMode,
+        timeout_secs: u64,
+        interrupt: bool,
+        provider_options: Option<serde_json::Value>,
+    ) -> Result<Vec<String>, Error> {
         let all_panes = self.ps().await?;
         let matched = apply_filters(all_panes, filters);
 
@@ -1361,6 +1506,7 @@ impl<R: tokio::io::AsyncRead + Unpin + Send + 'static, W: tokio::io::AsyncWrite 
             let mut out = Vec::new();
             for pane_id in target_pane_ids {
                 let body = libslop::RequestBody::Send {
+                    provider_options: provider_options.clone(),
                     pane_id: pane_id.clone(),
                     prompt: prompt.to_string(),
                     timeout_secs,
@@ -1390,6 +1536,7 @@ impl<R: tokio::io::AsyncRead + Unpin + Send + 'static, W: tokio::io::AsyncWrite 
         for pane_id in &target_pane_ids {
             let id = self.alloc_id();
             let body = libslop::RequestBody::Send {
+                provider_options: provider_options.clone(),
                 pane_id: pane_id.clone(),
                 prompt: prompt.to_string(),
                 timeout_secs,
@@ -2068,6 +2215,7 @@ pub async fn execute_run<R, W>(
     backend: Option<libslop::Backend>,
     no_wait: bool,
     ready_timeout_secs: u64,
+    provider_options: Option<serde_json::Value>,
 ) -> Result<(), Error>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -2075,13 +2223,14 @@ where
 {
     if no_wait {
         let pane_id = client
-            .run(
+            .run_with_options(
                 parent_pane_id,
                 extra_args,
                 start_directory,
                 env,
                 account,
                 backend,
+                provider_options,
             )
             .await?;
         println!("{}", pane_id);
@@ -2091,13 +2240,14 @@ where
     let mut subscription = client.subscribe(ready_event_filters()).await?;
 
     let pane_id = client
-        .run(
+        .run_with_options(
             parent_pane_id,
             extra_args,
             start_directory,
             env,
             account,
             backend,
+            provider_options,
         )
         .await?;
 
@@ -2224,6 +2374,7 @@ async fn wait_pane_ready(
 /// Fork counterpart of `execute_run`: subscribe, ask slopd to fork the source
 /// pane, then wait for the new pane to become ready. Mirrors `execute_run`'s
 /// readiness/`no_wait` semantics exactly (shared `wait_pane_ready`).
+#[allow(clippy::too_many_arguments)] // mirrors the fork CLI flags
 pub async fn execute_fork<R, W>(
     client: &mut Client<R, W>,
     source_pane_id: String,
@@ -2232,6 +2383,7 @@ pub async fn execute_fork<R, W>(
     extra_args: Vec<String>,
     no_wait: bool,
     ready_timeout_secs: u64,
+    provider_options: Option<serde_json::Value>,
 ) -> Result<(), Error>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -2239,7 +2391,13 @@ where
 {
     if no_wait {
         let (pane_id, _session_id) = client
-            .fork(source_pane_id, start_directory, env, extra_args)
+            .fork_with_options(
+                source_pane_id,
+                start_directory,
+                env,
+                extra_args,
+                provider_options,
+            )
             .await?;
         println!("{}", pane_id);
         return Ok(());
@@ -2248,7 +2406,13 @@ where
     let mut subscription = client.subscribe(ready_event_filters()).await?;
 
     let (pane_id, _session_id) = client
-        .fork(source_pane_id, start_directory, env, extra_args)
+        .fork_with_options(
+            source_pane_id,
+            start_directory,
+            env,
+            extra_args,
+            provider_options,
+        )
         .await?;
 
     wait_pane_ready(&mut subscription, pane_id, ready_timeout_secs).await
@@ -2264,13 +2428,20 @@ pub async fn execute_fork_interactive<R, W>(
     env: Vec<(String, String)>,
     extra_args: Vec<String>,
     viewer: &InteractiveRun,
+    provider_options: Option<serde_json::Value>,
 ) -> Result<(), Error>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: tokio::io::AsyncWrite + Unpin,
 {
     let (pane_id, _session_id) = client
-        .fork(source_pane_id, start_directory, env, extra_args)
+        .fork_with_options(
+            source_pane_id,
+            start_directory,
+            env,
+            extra_args,
+            provider_options,
+        )
         .await?;
     let mut vars: Vec<(&str, &str)> = viewer
         .vars
@@ -2295,19 +2466,21 @@ pub async fn execute_run_interactive<R, W>(
     account: Option<String>,
     backend: Option<libslop::Backend>,
     viewer: &InteractiveRun,
+    provider_options: Option<serde_json::Value>,
 ) -> Result<(), Error>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: tokio::io::AsyncWrite + Unpin,
 {
     let pane_id = client
-        .run(
+        .run_with_options(
             parent_pane_id,
             extra_args,
             start_directory,
             env,
             account,
             backend,
+            provider_options,
         )
         .await?;
     // Pre-resolved vars (socket, session, …) plus the now-known pane id.
@@ -2386,13 +2559,21 @@ where
             select,
             timeout,
             interrupt,
+            provider_options,
         } = command
     {
         let mut all_filters = vec![pane_id];
         all_filters.extend(filters);
         let parsed = parse_filters(all_filters)?;
         let pane_ids = client
-            .send_filtered(&parsed, &prompt, &select, timeout, interrupt)
+            .send_filtered_with_options(
+                &parsed,
+                &prompt,
+                &select,
+                timeout,
+                interrupt,
+                provider_options,
+            )
             .await?;
         for id in pane_ids {
             println!("{}", id);
@@ -2456,6 +2637,7 @@ where
             }
         }
         CommonCommand::Run {
+            provider_options,
             extra_args,
             start_directory,
             envs,
@@ -2509,6 +2691,7 @@ where
                     account,
                     backend,
                     viewer,
+                    provider_options,
                 )
                 .await?;
             } else {
@@ -2522,11 +2705,13 @@ where
                     backend,
                     no_wait,
                     ready_timeout,
+                    provider_options,
                 )
                 .await?;
             }
         }
         CommonCommand::Fork {
+            provider_options,
             pane_id,
             start_directory,
             envs,
@@ -2557,8 +2742,16 @@ where
                         "`fork --interactive` is not supported for remote endpoints".to_string(),
                     ));
                 };
-                execute_fork_interactive(client, pane_id, start_directory, env, extra_args, viewer)
-                    .await?;
+                execute_fork_interactive(
+                    client,
+                    pane_id,
+                    start_directory,
+                    env,
+                    extra_args,
+                    viewer,
+                    provider_options,
+                )
+                .await?;
             } else {
                 execute_fork(
                     client,
@@ -2568,12 +2761,16 @@ where
                     extra_args,
                     no_wait,
                     ready_timeout,
+                    provider_options,
                 )
                 .await?;
             }
         }
-        CommonCommand::Kill { pane_id } => {
-            let pane_id = client.kill(pane_id).await?;
+        CommonCommand::Kill {
+            pane_id,
+            provider_options,
+        } => {
+            let pane_id = client.kill_with_options(pane_id, provider_options).await?;
             println!("{}", pane_id);
         }
         CommonCommand::Send {
@@ -2581,15 +2778,21 @@ where
             prompt,
             timeout,
             interrupt,
+            provider_options,
             ..
         } => {
             let pane_id = client
-                .send_prompt(pane_id, prompt, timeout, interrupt)
+                .send_prompt_with_options(pane_id, prompt, timeout, interrupt, provider_options)
                 .await?;
             println!("{}", pane_id);
         }
-        CommonCommand::Interrupt { pane_id } => {
-            let pane_id = client.interrupt(pane_id).await?;
+        CommonCommand::Interrupt {
+            pane_id,
+            provider_options,
+        } => {
+            let pane_id = client
+                .interrupt_with_options(pane_id, provider_options)
+                .await?;
             println!("{}", pane_id);
         }
         CommonCommand::Tag { pane_id, tag } => {
@@ -2682,13 +2885,16 @@ where
             }
         }
         CommonCommand::Revive {
+            provider_options,
             target,
             boot,
             envs,
             env_files,
         } => {
             let env = build_cli_env(&env_files, &envs)?;
-            let (pane_id, _grave_id) = client.revive(target, boot, env).await?;
+            let (pane_id, _grave_id) = client
+                .revive_with_options(target, boot, env, provider_options)
+                .await?;
             println!("{}", pane_id);
         }
     }
@@ -2870,6 +3076,7 @@ mod tests {
             local: false,
         };
         let run = CommonCommand::Run {
+            provider_options: None,
             start_directory: Some(std::path::PathBuf::from(".")),
             envs: vec![],
             env_files: vec![],

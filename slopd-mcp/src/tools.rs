@@ -348,7 +348,26 @@ pub fn all() -> Vec<Tool> {
     tools
 }
 
-fn tool(name: &'static str, description: &'static str, input_schema: Value) -> Tool {
+fn tool(name: &'static str, description: &'static str, mut input_schema: Value) -> Tool {
+    if matches!(
+        name,
+        "start_new_agent"
+            | "fork_agent"
+            | "message_existing_agent"
+            | "close_agent"
+            | "recover_agent"
+            | "ask_or_tell_agent"
+            | "create_pane"
+            | "fork_pane"
+            | "send_prompt"
+            | "interrupt_pane"
+            | "kill_pane"
+            | "revive_pane"
+    ) {
+        input_schema["properties"]["provider_options"] = json!({
+            "description": "Optional provider-defined JSON passed unchanged as options for this operation. The provider validates or ignores it; local panes ignore it. On start/fork tools it applies to creation only, not the initial prompt. ask_or_tell_agent applies it to start if creating, otherwise send."
+        });
+    }
     let (title, read_only, destructive, idempotent) = metadata(name);
     Tool::new(name, description, schema(input_schema))
         .with_title(title)

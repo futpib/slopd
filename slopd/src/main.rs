@@ -5851,9 +5851,12 @@ async fn handle_request(
             }
         }
 
-        libslop::RequestBody::Kill { pane_id } => {
+        libslop::RequestBody::Kill {
+            provider_options,
+            pane_id,
+        } => {
             if let Some((provider, ext_id)) = libslop::parse_provider_pane_id(&pane_id) {
-                return match providers.close(provider, ext_id).await {
+                return match providers.close(provider, ext_id, provider_options).await {
                     Ok(()) => libslop::ResponseBody::Kill { pane_id },
                     Err(message) => libslop::ResponseBody::Error { message },
                 };
@@ -6294,6 +6297,7 @@ async fn handle_request(
         }
 
         libslop::RequestBody::Fork {
+            provider_options,
             pane_id,
             account,
             caller,
@@ -6304,7 +6308,15 @@ async fn handle_request(
             if let Some((provider, ext_id)) = libslop::parse_provider_pane_id(&pane_id) {
                 let working_dir = start_directory.map(|p| p.display().to_string());
                 return match providers
-                    .fork(provider, ext_id, account, working_dir, extra_args, env)
+                    .fork(
+                        provider,
+                        ext_id,
+                        account,
+                        working_dir,
+                        extra_args,
+                        env,
+                        provider_options,
+                    )
                     .await
                 {
                     Ok((pane_id, session_id)) => libslop::ResponseBody::Forked {
@@ -6495,6 +6507,7 @@ async fn handle_request(
                 None
             };
             let run = libslop::RequestBody::Run {
+                provider_options: None,
                 parent_pane_id: Some(pane_id.clone()),
                 extra_args: fork_args,
                 start_directory,
@@ -6530,6 +6543,7 @@ async fn handle_request(
         }
 
         libslop::RequestBody::Run {
+            provider_options,
             parent_pane_id,
             extra_args,
             start_directory,
@@ -6608,6 +6622,7 @@ async fn handle_request(
             };
             if let Some(provider_name) = resolved.provider.as_deref() {
                 let start_params = libslop::provider::StartParams {
+                    options: provider_options,
                     account: resolved.name,
                     backend: resolved.backend,
                     parent_id: parent_pane_id,
@@ -7209,6 +7224,7 @@ async fn handle_request(
         }
 
         libslop::RequestBody::Send {
+            provider_options,
             pane_id,
             prompt,
             timeout_secs,
@@ -7216,7 +7232,14 @@ async fn handle_request(
         } => {
             if let Some((provider, ext_id)) = libslop::parse_provider_pane_id(&pane_id) {
                 return match providers
-                    .send(provider, ext_id, prompt, timeout_secs, interrupt)
+                    .send(
+                        provider,
+                        ext_id,
+                        prompt,
+                        timeout_secs,
+                        interrupt,
+                        provider_options,
+                    )
                     .await
                 {
                     Ok(()) => libslop::ResponseBody::Sent { pane_id },
@@ -7682,9 +7705,15 @@ async fn handle_request(
             }
         }
 
-        libslop::RequestBody::Interrupt { pane_id } => {
+        libslop::RequestBody::Interrupt {
+            provider_options,
+            pane_id,
+        } => {
             if let Some((provider, ext_id)) = libslop::parse_provider_pane_id(&pane_id) {
-                return match providers.interrupt(provider, ext_id).await {
+                return match providers
+                    .interrupt(provider, ext_id, provider_options)
+                    .await
+                {
                     Ok(()) => libslop::ResponseBody::Interrupted { pane_id },
                     Err(message) => libslop::ResponseBody::Error { message },
                 };
@@ -8089,11 +8118,19 @@ async fn handle_request(
             }
         }
 
-        libslop::RequestBody::Revive { target, boot, env } => {
+        libslop::RequestBody::Revive {
+            provider_options,
+            target,
+            boot,
+            env,
+        } => {
             if let Some((provider, ext_target)) =
                 target.as_deref().and_then(libslop::parse_provider_pane_id)
             {
-                return match providers.recover(provider, ext_target, env).await {
+                return match providers
+                    .recover(provider, ext_target, env, provider_options)
+                    .await
+                {
                     Ok((pane_id, grave_id)) => libslop::ResponseBody::Revived { pane_id, grave_id },
                     Err(message) => libslop::ResponseBody::Error { message },
                 };

@@ -882,7 +882,7 @@ async fn natural_surface_separates_new_and_existing_agents() {
             .as_object()
             .unwrap()
             .len(),
-        1
+        2
     );
 
     let hidden = call_tool_at(

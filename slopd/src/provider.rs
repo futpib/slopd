@@ -344,6 +344,7 @@ impl ProviderManager {
         prompt: String,
         timeout_secs: u64,
         interrupt: bool,
+        options: Option<Value>,
     ) -> Result<(), String> {
         let handle = self.get_handle(provider).await?;
         let conn = handle.active_connection().await?;
@@ -354,6 +355,7 @@ impl ProviderManager {
             ));
         }
         let params = serde_json::to_value(SendParams {
+            options,
             id: id.to_string(),
             prompt,
             timeout_secs,
@@ -370,7 +372,12 @@ impl ProviderManager {
         Ok(())
     }
 
-    pub async fn interrupt(&self, provider: &str, id: &str) -> Result<(), String> {
+    pub async fn interrupt(
+        &self,
+        provider: &str,
+        id: &str,
+        options: Option<Value>,
+    ) -> Result<(), String> {
         let handle = self.get_handle(provider).await?;
         let conn = handle.active_connection().await?;
         if !conn.capabilities.interrupt {
@@ -379,22 +386,33 @@ impl ProviderManager {
                 provider
             ));
         }
-        let params = serde_json::to_value(InterruptParams { id: id.to_string() })
-            .map_err(|e| e.to_string())?;
+        let params = serde_json::to_value(InterruptParams {
+            options,
+            id: id.to_string(),
+        })
+        .map_err(|e| e.to_string())?;
         let _: Value = conn
             .call("sessions/interrupt", params, MUTATE_TIMEOUT)
             .await?;
         Ok(())
     }
 
-    pub async fn close(&self, provider: &str, id: &str) -> Result<(), String> {
+    pub async fn close(
+        &self,
+        provider: &str,
+        id: &str,
+        options: Option<Value>,
+    ) -> Result<(), String> {
         let handle = self.get_handle(provider).await?;
         let conn = handle.active_connection().await?;
         if !conn.capabilities.close {
             return Err(format!("provider {:?} does not support close", provider));
         }
-        let params =
-            serde_json::to_value(CloseParams { id: id.to_string() }).map_err(|e| e.to_string())?;
+        let params = serde_json::to_value(CloseParams {
+            options,
+            id: id.to_string(),
+        })
+        .map_err(|e| e.to_string())?;
         let _: Value = conn.call("sessions/close", params, MUTATE_TIMEOUT).await?;
         let full_id = format_provider_pane_id(provider, id);
         self.added_tags.write().await.remove(&full_id);
@@ -419,6 +437,7 @@ impl ProviderManager {
         Ok(format_provider_pane_id(provider, &res.id))
     }
 
+    #[allow(clippy::too_many_arguments)] // mirrors the provider fork parameters
     pub async fn fork(
         &self,
         provider: &str,
@@ -427,6 +446,7 @@ impl ProviderManager {
         working_dir: Option<String>,
         extra_args: Vec<String>,
         env: Vec<(String, String)>,
+        options: Option<Value>,
     ) -> Result<(String, String), String> {
         let handle = self.get_handle(provider).await?;
         let conn = handle.active_connection().await?;
@@ -434,6 +454,7 @@ impl ProviderManager {
             return Err(format!("provider {:?} does not support fork", provider));
         }
         let params = serde_json::to_value(ForkParams {
+            options,
             id: id.to_string(),
             account,
             working_dir,
@@ -536,6 +557,7 @@ impl ProviderManager {
         provider: &str,
         target: &str,
         env: Vec<(String, String)>,
+        options: Option<Value>,
     ) -> Result<(String, String), String> {
         let handle = self.get_handle(provider).await?;
         let conn = handle.active_connection().await?;
@@ -543,6 +565,7 @@ impl ProviderManager {
             return Err(format!("provider {:?} does not support recover", provider));
         }
         let params = serde_json::to_value(RecoverParams {
+            options,
             target: target.to_string(),
             env,
         })

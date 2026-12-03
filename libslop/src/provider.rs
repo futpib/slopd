@@ -395,6 +395,13 @@ pub struct TranscriptResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SendParams {
+    /// Provider-defined JSON, forwarded without interpretation by slopd.
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_present_json",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub options: Option<Value>,
     pub id: String,
     pub prompt: String,
     pub timeout_secs: u64,
@@ -404,11 +411,25 @@ pub struct SendParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InterruptParams {
+    /// Provider-defined JSON, forwarded without interpretation by slopd.
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_present_json",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub options: Option<Value>,
     pub id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloseParams {
+    /// Provider-defined JSON, forwarded without interpretation by slopd.
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_present_json",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub options: Option<Value>,
     pub id: String,
 }
 
@@ -422,6 +443,13 @@ pub struct TagParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StartParams {
+    /// Provider-defined JSON, forwarded without interpretation by slopd.
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_present_json",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub options: Option<Value>,
     pub account: String,
     pub backend: Backend,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -441,6 +469,13 @@ pub struct StartResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ForkParams {
+    /// Provider-defined JSON, forwarded without interpretation by slopd.
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_present_json",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub options: Option<Value>,
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
@@ -512,6 +547,13 @@ pub struct ListClosedResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecoverParams {
+    /// Provider-defined JSON, forwarded without interpretation by slopd.
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_present_json",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub options: Option<Value>,
     pub target: String,
     #[serde(default)]
     pub env: Vec<(String, String)>,

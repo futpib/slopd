@@ -51,6 +51,13 @@ for line in sys.stdin:
     params = msg.get("params") or {}
     if mid is None:
         continue
+    log_path = os.environ.get("MOCK_LOG")
+    if log_path:
+        with open(log_path, "a") as log:
+            log.write(json.dumps(msg) + "\n")
+    if params.get("options") == {"reject": True}:
+        emit({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "provider rejected options"}})
+        continue
     if method == "initialize":
         caps = {
             "list": True,
@@ -212,7 +219,7 @@ socket = {tmux:?}
 [providers.fake]
 command = ["python3", {script:?}]
 default_tags = ["slopd-mcp"]
-env = {{ MOCK_MODE = "full" }}
+env = {{ MOCK_MODE = "full", MOCK_LOG = {log:?} }}
 
 [providers.readonly]
 command = ["python3", {script:?}]
@@ -225,6 +232,7 @@ provider = "fake"
         claude = fake_claude_dir.to_str().unwrap(),
         tmux = env.tmux.socket.to_str().unwrap(),
         script = script_path.to_str().unwrap(),
+        log = env.config_dir.path().join("provider-calls.jsonl"),
     );
     std::fs::write(env.config_dir.path().join("slopd/config.toml"), cfg).unwrap();
 
@@ -347,6 +355,143 @@ provider = "fake"
 
     let back = wait_for_pane(&env, "fake:worker-1", Duration::from_secs(3)).await;
     assert_eq!(back.pane_id, "fake:worker-1");
+
+    // CLI accepts any JSON shape and forwards it to the corresponding RPC.
+    let operations = [
+        (
+            vec!["run", "--account", "fake", "--no-wait"],
+            "sessions/start",
+            json!({"arbitrary": [1, null, {"nested": true}]}),
+        ),
+        (
+            vec!["fork", "fake:worker-1", "--no-wait"],
+            "sessions/fork",
+            json!(["custom", 7]),
+        ),
+        (
+            vec!["send", "fake:worker-1", "with options"],
+            "sessions/send",
+            json!("opaque"),
+        ),
+        (
+            vec!["interrupt", "fake:worker-1"],
+            "sessions/interrupt",
+            Value::Null,
+        ),
+        (
+            vec!["kill", "fake:worker-1"],
+            "sessions/close",
+            json!(false),
+        ),
+        (
+            vec!["revive", "fake:worker-1"],
+            "sessions/recover",
+            json!(42),
+        ),
+    ];
+    for (args, _, options) in &operations {
+        let options = options.to_string();
+        let mut args = args.clone();
+        args.extend(["--provider-options", options.as_str()]);
+        let output = env.slopctl_raw(&args);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let invalid = env.slopctl_raw(&[
+        "send",
+        "fake:worker-1",
+        "invalid",
+        "--provider-options",
+        "{invalid",
+    ]);
+    assert!(!invalid.status.success());
+
+    // Fan-out works in both direct and subscription-multiplexed client modes.
+    client
+        .tag("fake:worker-1".into(), "options-test".into())
+        .await
+        .unwrap();
+    let filters = vec![("tag".into(), "options-test".into())];
+    let direct = client
+        .send_filtered_with_options(
+            &filters,
+            "direct",
+            &libslopctl::SelectMode::All,
+            10,
+            false,
+            Some(Value::Null),
+        )
+        .await
+        .unwrap();
+    let multiplexed = sub_client
+        .send_filtered_with_options(
+            &filters,
+            "multiplexed",
+            &libslopctl::SelectMode::All,
+            10,
+            false,
+            Some(json!(true)),
+        )
+        .await
+        .unwrap();
+
+    assert!(!direct.is_empty());
+    assert_eq!(direct.len(), multiplexed.len());
+
+    let rejected = client
+        .send_prompt_with_options(
+            "fake:worker-1".into(),
+            "reject".into(),
+            10,
+            false,
+            Some(json!({"reject": true})),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        rejected.to_string().contains("provider rejected options"),
+        "{rejected}"
+    );
+
+    let calls: Vec<Value> =
+        std::fs::read_to_string(env.config_dir.path().join("provider-calls.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+    let with_options: Vec<_> = calls
+        .iter()
+        .filter(|call| call["params"].get("options").is_some())
+        .collect();
+    assert_eq!(
+        with_options.len(),
+        operations.len() + direct.len() + multiplexed.len() + 1
+    );
+    for (call, (_, method, options)) in with_options.iter().zip(&operations) {
+        assert_eq!(call["method"], *method);
+        assert_eq!(call["params"]["options"], *options);
+        // Calls made through the old API still omit the field entirely.
+        assert!(
+            calls
+                .iter()
+                .any(|old| old["method"] == *method && old["params"].get("options").is_none())
+        );
+    }
+    for call in &with_options[6..6 + direct.len()] {
+        assert_eq!(call["params"].get("options"), Some(&Value::Null));
+    }
+    for call in &with_options[6 + direct.len()..with_options.len() - 1] {
+        assert_eq!(call["params"]["options"], true);
+    }
+    assert!(
+        !calls
+            .iter()
+            .any(|call| call["method"] == "options/validate")
+    );
 
     kill_slopd(slopd);
 }

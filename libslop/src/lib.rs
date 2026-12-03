@@ -12,6 +12,14 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+/// Preserve an explicit JSON null while allowing the field to be omitted.
+fn deserialize_present_json<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
 pub fn verbosity_to_level(verbosity: u8) -> tracing::Level {
     match verbosity {
         0 => tracing::Level::WARN,
@@ -3527,6 +3535,13 @@ pub enum RequestBody {
         exclude: Vec<String>,
     },
     Run {
+        /// Opaque options for this provider operation; ignored for local panes.
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present_json",
+            skip_serializing_if = "Option::is_none"
+        )]
+        provider_options: Option<serde_json::Value>,
         parent_pane_id: Option<String>,
         extra_args: Vec<String>,
         start_directory: Option<PathBuf>,
@@ -3559,6 +3574,13 @@ pub enum RequestBody {
     /// --session-id <new>`; for opencode it calls the source server's
     /// `POST /session/:id/fork` and spawns a pane bound to the returned id.
     Fork {
+        /// Opaque options for this provider operation; ignored for local panes.
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present_json",
+            skip_serializing_if = "Option::is_none"
+        )]
+        provider_options: Option<serde_json::Value>,
         /// The pane to fork from.
         pane_id: String,
         /// Destination account. Cross-account forks retain the source backend.
@@ -3580,6 +3602,13 @@ pub enum RequestBody {
         extra_args: Vec<String>,
     },
     Kill {
+        /// Opaque options for this provider operation; ignored for local panes.
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present_json",
+            skip_serializing_if = "Option::is_none"
+        )]
+        provider_options: Option<serde_json::Value>,
         pane_id: String,
     },
     Hook {
@@ -3598,6 +3627,13 @@ pub enum RequestBody {
         pane_id: Option<String>,
     },
     Send {
+        /// Opaque options for this provider operation; ignored for local panes.
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present_json",
+            skip_serializing_if = "Option::is_none"
+        )]
+        provider_options: Option<serde_json::Value>,
         pane_id: String,
         prompt: String,
         timeout_secs: u64,
@@ -3605,6 +3641,13 @@ pub enum RequestBody {
     },
     /// Send Ctrl+C, Ctrl+D, and Escape to a pane to interrupt a running agent.
     Interrupt {
+        /// Opaque options for this provider operation; ignored for local panes.
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present_json",
+            skip_serializing_if = "Option::is_none"
+        )]
+        provider_options: Option<serde_json::Value>,
         pane_id: String,
     },
     /// Subscribe to a stream of lifecycle events (hook + slopd). An empty filters vec matches all.
@@ -3690,6 +3733,13 @@ pub enum RequestBody {
     /// ids across tmux session generations. `env` is applied only if a new pane
     /// must be spawned.
     Revive {
+        /// Opaque options for this provider operation; ignored for local panes.
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present_json",
+            skip_serializing_if = "Option::is_none"
+        )]
+        provider_options: Option<serde_json::Value>,
         #[serde(default)]
         target: Option<String>,
         #[serde(default)]

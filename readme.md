@@ -691,6 +691,29 @@ Commands that operate on daemon state communicate over its Unix socket. Global
 `--config PATH` selects the control socket and local client settings from a
 specific slopd config; `--socket PATH` overrides its socket for one invocation.
 
+Provider-backed `run`, `fork`, `send`, `interrupt`, `kill`, and `revive` operations
+accept `--provider-options JSON`. The corresponding MCP tools accept
+`provider_options`; Rust clients can use the `_with_options` methods. For example,
+if your provider understands a `region` option:
+
+```sh
+slopctl run --account remote --provider-options '{"region":"eu"}'
+```
+
+The payload can be any JSON value, including arrays, scalars, and explicit
+`null`. slopd forwards it unchanged as `params.options` on `sessions/start`,
+`sessions/fork`, `sessions/send`, `sessions/interrupt`, `sessions/close`, or
+`sessions/recover`. The provider decides whether to validate or ignore it and
+returns any validation error through the usual operation response. There is no
+options schema, capability negotiation, or separate validation call. Omitting
+the payload omits `options` from the provider request. Local panes ignore it.
+
+Options apply only to the requested operation and are not saved for subsequent
+operations or replayed on recovery. MCP start/fork tools apply them to creation,
+not the initial prompt. `ask_or_tell_agent` applies them to start when it creates
+an agent, otherwise to send. `send_prompt` applies them to send, including when
+it first needs to create a pane.
+
 ### `slopctl info [--json]`
 
 Print the slopctl version and commit, selected slopd config and control-socket
