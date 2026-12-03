@@ -135,6 +135,7 @@ impl AccountHealth {
                 backend: account.backend,
                 config_dir: account.config_dir,
                 mcp: account.mcp,
+                provider: account.provider,
             });
         }
         Err(format!(

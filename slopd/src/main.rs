@@ -6562,6 +6562,23 @@ async fn handle_request(
             let resolved = match config.resolve_account(requested_account.as_deref()) {
                 Ok(mut resolved) => {
                     let account_backend = resolved.backend;
+                    // Provider-backed accounts (such as worker VMs, which only run Claude)
+                    // cannot switch backends via `--backend`; fail clearly instead of
+                    // spawning a VM under a mismatched backend.
+                    if let Some(provider_name) = resolved.provider.as_deref()
+                        && let Some(requested_backend) = backend
+                        && requested_backend != account_backend
+                    {
+                        return libslop::ResponseBody::Error {
+                            message: format!(
+                                "account {:?} (provider {:?}) only supports backend {}, not {}",
+                                resolved.name,
+                                provider_name,
+                                account_backend.canonical_executable(),
+                                requested_backend.canonical_executable(),
+                            ),
+                        };
+                    }
                     // `--backend` override is authoritative: flip the backend and
                     // recompute the executable — keep it if it already matches or is
                     // a custom path, else swap a conflicting recognized name to the

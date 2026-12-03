@@ -1500,6 +1500,9 @@ impl SlopdMcp {
             // Reject an effort the backend would ignore before accepting work.
             self.launch_args(arguments).await?;
         }
+        if matches!(target, AgentTarget::New) {
+            self.validate_provider_account_backend(arguments).await?;
+        }
         let selector_key = agent_selector_key(arguments, explicit_pane_id.as_deref());
         let dedupe_key = format!(
             "{selector_key}\ntarget={}\ninterrupt={interrupt}\nmodel={model:?}\neffort={effort:?}\nprompt={prompt}",
@@ -1763,6 +1766,26 @@ impl SlopdMcp {
             args.extend(effort_args(backend, &effort).map_err(invalid_argument)?);
         }
         Ok(args)
+    }
+
+    /// Reject contradictory `account` + `backend` pairs on provider-backed accounts
+    /// (for example `account="vm"` with `backend="agy"`) up front before queueing work.
+    async fn validate_provider_account_backend(
+        &self,
+        arguments: Option<&Map<String, Value>>,
+    ) -> Result<(), McpError> {
+        let Some(account_name) = optional_string(arguments, "account") else {
+            return Ok(());
+        };
+        let Some(backend_name) = optional_string(arguments, "backend") else {
+            return Ok(());
+        };
+        let requested_backend = parse_backend(&backend_name).map_err(invalid_argument)?;
+        let mut client = connect(&self.socket).await?;
+        let result = client.accounts().await;
+        let accounts = self.slopd_result(result).await?;
+        check_provider_account_backend(&accounts, &account_name, requested_backend)
+            .map_err(invalid_argument)
     }
 
     /// The backend a new pane will run: the explicit backend, else the named
@@ -4690,6 +4713,28 @@ fn agent_selector_key(arguments: Option<&Map<String, Value>>, pane_id: Option<&s
     .to_string()
 }
 
+/// Reject contradictory `account` + `backend` pairs on provider-backed accounts
+/// (such as `account="vm"` with `backend="agy"`, since worker VMs only run Claude).
+fn check_provider_account_backend(
+    accounts: &[libslop::AccountInfo],
+    account_name: &str,
+    requested_backend: libslop::Backend,
+) -> Result<(), String> {
+    if let Some(info) = accounts.iter().find(|info| info.name == account_name)
+        && let Some(provider_name) = info.provider.as_deref()
+        && info.backend != requested_backend
+    {
+        return Err(format!(
+            "account {:?} (provider {:?}) only supports backend {}, not {}",
+            info.name,
+            provider_name,
+            info.backend.canonical_executable(),
+            requested_backend.canonical_executable(),
+        ));
+    }
+    Ok(())
+}
+
 /// The account a new pane of `backend` runs under when no account is named:
 /// the backend's `[default_accounts]` entry; else the default account when it
 /// already runs that backend; else the account named after the backend, else
@@ -5379,6 +5424,7 @@ mod tests {
             config_dir: None,
             is_default,
             backend_default: false,
+            provider: None,
         };
         let accounts = [
             account("claude", Claude, true),
@@ -5409,6 +5455,41 @@ mod tests {
             Some("claude-roman")
         );
         assert_eq!(account_for_backend(&accounts, Agy), None);
+    }
+
+    #[test]
+    fn provider_account_rejects_mismatched_backend() {
+        use libslop::Backend::{Agy, Claude};
+        let accounts = [
+            libslop::AccountInfo {
+                mcp: true,
+                name: "vm".into(),
+                backend: Claude,
+                config_dir: None,
+                is_default: false,
+                backend_default: false,
+                provider: Some("vm".into()),
+            },
+            libslop::AccountInfo {
+                mcp: true,
+                name: "claude-roman.geints.c".into(),
+                backend: Claude,
+                config_dir: None,
+                is_default: true,
+                backend_default: true,
+                provider: None,
+            },
+        ];
+        let err = super::check_provider_account_backend(&accounts, "vm", Agy).unwrap_err();
+        assert!(
+            err.contains("only supports backend claude, not agy"),
+            "got: {err}"
+        );
+        assert!(super::check_provider_account_backend(&accounts, "vm", Claude).is_ok());
+        // Local non-provider accounts keep existing --backend override semantics.
+        assert!(
+            super::check_provider_account_backend(&accounts, "claude-roman.geints.c", Agy).is_ok()
+        );
     }
 
     #[test]

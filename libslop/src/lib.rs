@@ -1459,6 +1459,7 @@ mod tests {
                 config_dir: None,
                 is_default: true,
                 backend_default: false,
+                provider: None,
             }]
         );
     }
@@ -1489,6 +1490,7 @@ mod tests {
                     config_dir: None,
                     is_default: false,
                     backend_default: false,
+                    provider: None,
                 },
                 AccountInfo {
                     mcp: true,
@@ -1497,6 +1499,7 @@ mod tests {
                     config_dir: Some(PathBuf::from("/explicit-default")),
                     is_default: false,
                     backend_default: false,
+                    provider: None,
                 },
                 AccountInfo {
                     mcp: true,
@@ -1505,9 +1508,27 @@ mod tests {
                     config_dir: Some(home_dir().join("work")),
                     is_default: true,
                     backend_default: false,
+                    provider: None,
                 },
             ]
         );
+    }
+
+    #[test]
+    fn list_accounts_exposes_provider_on_provider_accounts() {
+        let cfg = config_from_toml(
+            r#"
+            [providers.vm]
+            command = ["node", "/tmp/vm-provider.mjs"]
+            [accounts.vm]
+            backend = "claude"
+            provider = "vm"
+        "#,
+        );
+        let accounts = cfg.list_accounts().unwrap();
+        let vm = accounts.iter().find(|a| a.name == "vm").unwrap();
+        assert_eq!(vm.backend, Backend::Claude);
+        assert_eq!(vm.provider.as_deref(), Some("vm"));
     }
 
     #[test]
@@ -2464,6 +2485,10 @@ pub struct AccountInfo {
     /// account (`[default_accounts]`).
     #[serde(default)]
     pub backend_default: bool,
+    /// Backing session provider name when this account runs through a plugin
+    /// in `[providers.<name>]` instead of local tmux (for example `"vm"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
 }
 
 fn mcp_enabled_by_default() -> bool {
@@ -3070,6 +3095,7 @@ impl SlopdConfig {
                     name: resolved.name,
                     backend: resolved.backend,
                     config_dir: resolved.config_dir,
+                    provider: resolved.provider,
                 })
             })
             .collect()
