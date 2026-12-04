@@ -3037,6 +3037,7 @@ fn record_pane_death(
                 .unwrap_or_else(|| libslop::DEFAULT_ACCOUNT.to_string()),
             backend: identity.backend,
             pane_title: identity.title.clone(),
+            provider_attributes: None,
         });
     pane.created_at = identity.created_at.unwrap_or(pane.created_at);
     pane.session_id = identity.session_id.clone().or(pane.session_id);
@@ -4706,6 +4707,7 @@ async fn list_panes(
             account,
             backend,
             pane_title: raw.title,
+            provider_attributes: None,
         });
     }
     // managed_panes is a DashSet, so its iteration order is hash-arbitrary and

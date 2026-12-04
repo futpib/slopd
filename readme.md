@@ -717,6 +717,27 @@ not the initial prompt. `ask_or_tell_agent` applies them to start when it create
 an agent, otherwise to send. `send_prompt` applies them to send, including when
 it first needs to create a pane.
 
+Providers can return an optional `provider_attributes` field on session records
+in `sessions/list` and `sessions/list_closed`. For example:
+
+```json
+{
+  "id": "session-123",
+  "provider_attributes": {
+    "remote_url": "https://example.com/session/123"
+  }
+}
+```
+
+Attributes can be any JSON value, including arrays, scalars, and explicit `null`.
+slopd forwards them unchanged in `slopctl ps --json`, closed-session records,
+and MCP session listings, overviews, recovery responses, and enriched agent
+events. The provider defines their meaning; slopd does not validate their
+contents or use them to control sessions. Keys stay nested under
+`provider_attributes`, separate from slopd's identity and state fields. Omission
+stays omitted, including for local panes. Unlike `provider_options`, attributes
+describe a session and are not sent as operation arguments or replayed on recovery.
+
 ### `slopctl info [--json]`
 
 Print the slopctl version and commit, selected slopd config and control-socket

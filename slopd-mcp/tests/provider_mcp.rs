@@ -23,6 +23,7 @@ sessions = {
         "account": "vm",
         "backend": "claude",
         "title": "vm: AAB-1428 missing cover",
+        "provider_attributes": {"remote_url": "custom:session-123", "state": "provider-defined", "nested": [None, True, 42]},
     }
 }
 closed = {}
@@ -370,6 +371,19 @@ provider = "vm"
         .find(|p| p["pane_id"] == "vm:aab-1428")
         .expect("vm:aab-1428 missing from overview");
     assert_eq!(vm_pane["state"], "awaiting_input");
+    let attributes = json!({"remote_url": "custom:session-123", "state": "provider-defined", "nested": [null, true, 42]});
+    assert_eq!(vm_pane["provider_attributes"], attributes);
+    let detailed = call_tool(
+        &http,
+        addr,
+        &session,
+        23,
+        "get_work_overview",
+        json!({"pane_id": "vm:aab-1428", "detail": true}),
+    )
+    .await;
+    assert_eq!(detailed["panes"][0]["provider_attributes"], attributes);
+    assert_eq!(detailed["panes"][0]["state"], "awaiting_input");
     assert!(
         vm_pane["summary"].as_str().unwrap().contains("Supabase"),
         "unexpected summary: {vm_pane}"
@@ -419,6 +433,20 @@ provider = "vm"
     assert_eq!(start_res["pane_id"], "vm:started-2");
     assert_eq!(start_res["status"], "completed");
     assert_eq!(start_res["reply"], "Handled: Investigate DEE-99");
+    let started_overview = call_tool(
+        &http,
+        addr,
+        &session,
+        24,
+        "get_work_overview",
+        json!({"pane_id": "vm:started-2"}),
+    )
+    .await;
+    assert!(
+        started_overview["panes"][0]
+            .get("provider_attributes")
+            .is_none()
+    );
 
     // fork_agent forks vm:aab-1428 and sends prompt.
     let fork_pending = call_tool(
@@ -453,6 +481,7 @@ provider = "vm"
     assert_eq!(close_res["closed"], true);
 
     let closed = call_tool(&http, addr, &session, 8, "list_closed_agents", json!({})).await;
+    assert_eq!(closed["agents"][0]["provider_attributes"], attributes);
     assert!(
         closed["agents"]
             .as_array()
@@ -473,6 +502,7 @@ provider = "vm"
     .await;
     assert_eq!(recovered["pane_id"], "vm:aab-1428");
     assert_eq!(recovered["already_open"], false);
+    assert_eq!(recovered["provider_attributes"], attributes);
 
     // Options affect deduplication even when the prompt is unchanged.
     let different = call_tool(&http, addr, &session, 10, "message_existing_agent",
@@ -563,6 +593,32 @@ provider = "vm"
     )
     .await;
     let full_session = full_session.unwrap();
+    for raw in [false, true] {
+        let (_, listed) = post_mcp_at(
+            &http,
+            addr,
+            Some(&full_session),
+            json!({
+                "jsonrpc": "2.0", "id": 25, "method": "tools/call",
+                "params": {"name": "list_panes", "arguments": {"raw": raw}}
+            }),
+            "/mcp/slopctl",
+        )
+        .await;
+        let panes = listed["result"]["structuredContent"]["panes"]
+            .as_array()
+            .unwrap();
+        let pane = panes
+            .iter()
+            .find(|p| p["pane_id"] == "vm:aab-1428")
+            .unwrap();
+        assert_eq!(pane["provider_attributes"], attributes);
+        let started = panes
+            .iter()
+            .find(|p| p["pane_id"] == "vm:started-2")
+            .unwrap();
+        assert!(started.get("provider_attributes").is_none());
+    }
     let full_operations = [
         (
             "create_pane",

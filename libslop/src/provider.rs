@@ -293,6 +293,13 @@ pub struct ProviderSession {
     pub backend: Backend,
     #[serde(default)]
     pub title: Option<String>,
+    /// Opaque session attributes supplied by the provider. Any JSON value is valid.
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_present_json",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub provider_attributes: Option<Value>,
 }
 
 fn default_pane_state() -> PaneState {
@@ -361,6 +368,7 @@ impl ProviderSession {
             account: self.account.unwrap_or_else(|| provider_name.to_string()),
             backend: self.backend,
             pane_title,
+            provider_attributes: self.provider_attributes,
         })
     }
 }
@@ -707,6 +715,7 @@ mod tests {
             account: None,
             backend: Backend::Claude,
             title: Some("vm: AAB-1428".into()),
+            provider_attributes: None,
         };
         let pane = session
             .into_pane_info("vm", &["slopd-mcp".into()], &["extra".into(), "vm".into()])
@@ -720,6 +729,38 @@ mod tests {
             PaneDetailedState::AwaitingInputElicitation
         );
         assert_eq!(pane.tags, vec!["vm", "slopd-mcp", "extra"]);
+    }
+
+    #[test]
+    fn session_attributes_preserve_any_json_value_and_omission() {
+        for attributes in [
+            None,
+            Some(Value::Null),
+            Some(
+                serde_json::json!({"remote_url": "custom:session", "state": "custom", "nested": [true, null, 42]}),
+            ),
+            Some(serde_json::json!(["custom", 7])),
+            Some(serde_json::json!("opaque")),
+            Some(serde_json::json!(false)),
+            Some(serde_json::json!(17.5)),
+        ] {
+            let mut wire = serde_json::json!({"id": "worker-1"});
+            if let Some(attributes) = &attributes {
+                wire["provider_attributes"] = attributes.clone();
+            }
+            let session: ProviderSession = serde_json::from_value(wire).unwrap();
+            assert_eq!(session.provider_attributes, attributes);
+            let serialized = serde_json::to_value(&session).unwrap();
+            assert_eq!(serialized.get("provider_attributes"), attributes.as_ref());
+
+            let pane = session.into_pane_info("example", &[], &[]).unwrap();
+            assert_eq!(pane.pane_id, "example:worker-1");
+            assert_eq!(pane.state, PaneState::Ready);
+            let serialized = serde_json::to_value(&pane).unwrap();
+            assert_eq!(serialized.get("provider_attributes"), attributes.as_ref());
+            let decoded: PaneInfo = serde_json::from_value(serialized).unwrap();
+            assert_eq!(decoded, pane);
+        }
     }
 
     #[test]

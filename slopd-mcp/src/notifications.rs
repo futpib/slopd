@@ -278,6 +278,9 @@ impl EventContextCache {
             event["tags"] = json!(pane.tags);
             event["backend"] = json!(pane.backend);
             event["account"] = json!(pane.account);
+            if let Some(attributes) = &pane.provider_attributes {
+                event["provider_attributes"] = attributes.clone();
+            }
         }
         match kind {
             "completed" => {
@@ -538,6 +541,29 @@ pub(crate) async fn enrich_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn events_preserve_live_and_cached_provider_attributes() {
+        let record = libslop::Record {
+            cursor: None,
+            source: "hook".into(),
+            event_type: "Stop".into(),
+            pane_id: Some("example:worker-1".into()),
+            payload: json!({}),
+        };
+        for attributes in [Some(json!(["custom", null])), Some(Value::Null), None] {
+            let mut session: libslop::provider::ProviderSession =
+                serde_json::from_value(json!({"id": "worker-1"})).unwrap();
+            session.provider_attributes = attributes.clone();
+            let pane = session.into_pane_info("example", &[], &[]).unwrap();
+            let mut cache = EventContextCache::default();
+            let live = cache.enrich("completed", &record, Some(&pane), None);
+            assert_eq!(live.get("provider_attributes"), attributes.as_ref());
+            cache.update_panes(vec![pane]);
+            let cached = cache.enrich("closed", &record, None, None);
+            assert_eq!(cached.get("provider_attributes"), attributes.as_ref());
+        }
+    }
 
     #[test]
     fn scheduled_and_unclassified_failures_are_not_terminal() {

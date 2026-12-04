@@ -26,6 +26,7 @@ sessions = {
         "account": "fake",
         "backend": "claude",
         "title": "Remote worker 1",
+        "provider_attributes": None,
     }
 }
 closed = {}
@@ -244,11 +245,21 @@ provider = "fake"
     assert_eq!(pane.backend, Backend::Claude);
     assert_eq!(pane.state, PaneState::Ready);
     assert_eq!(pane.pane_title.as_deref(), Some("Remote worker 1"));
+    assert_eq!(pane.provider_attributes, Some(Value::Null));
     assert!(pane.tags.contains(&"remote".to_string()));
     assert!(pane.tags.contains(&"slopd-mcp".to_string()));
 
     let ro_pane = wait_for_pane(&env, "readonly:worker-1", Duration::from_secs(5)).await;
     assert_eq!(ro_pane.pane_id, "readonly:worker-1");
+
+    let output = env.slopctl(&["ps", "--json"]);
+    assert!(output.status.success(), "{:?}", output);
+    let panes: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    let listed = panes
+        .iter()
+        .find(|pane| pane["pane_id"] == "fake:worker-1")
+        .unwrap();
+    assert_eq!(listed.get("provider_attributes"), Some(&Value::Null));
 
     let mut client = connect_client(&env).await;
 
@@ -326,6 +337,14 @@ provider = "fake"
         .await
         .unwrap();
     assert_eq!(started, "fake:worker-2");
+    let started_pane = wait_for_pane(&env, &started, Duration::from_secs(3)).await;
+    assert_eq!(started_pane.provider_attributes, None);
+    assert!(
+        serde_json::to_value(started_pane)
+            .unwrap()
+            .get("provider_attributes")
+            .is_none()
+    );
 
     let (forked_pane, forked_sess) = client
         .fork("fake:worker-1".into(), None, vec![], vec![])
@@ -345,6 +364,7 @@ provider = "fake"
         .find(|g| g.grave_id == "fake:worker-1")
         .expect("closed provider session missing from graveyard");
     assert_eq!(grave.pane.pane_id, "fake:worker-1");
+    assert_eq!(grave.pane.provider_attributes, Some(Value::Null));
 
     let (revived_pane, revived_grave) = client
         .revive(Some("fake:worker-1".into()), None, vec![])
@@ -355,6 +375,7 @@ provider = "fake"
 
     let back = wait_for_pane(&env, "fake:worker-1", Duration::from_secs(3)).await;
     assert_eq!(back.pane_id, "fake:worker-1");
+    assert_eq!(back.provider_attributes, Some(Value::Null));
 
     // CLI accepts any JSON shape and forwards it to the corresponding RPC.
     let operations = [

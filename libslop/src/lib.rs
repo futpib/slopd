@@ -4023,6 +4023,14 @@ pub struct PaneInfo {
     /// informative title. Purely descriptive: slopd never keys off it.
     #[serde(default)]
     pub pane_title: Option<String>,
+    /// Opaque provider-supplied session attributes, forwarded without interpretation.
+    /// Local panes omit this field. An explicit JSON null is distinct from omission.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_json",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub provider_attributes: Option<serde_json::Value>,
 }
 
 /// A durable pane-death record from slopd's lifecycle journal.

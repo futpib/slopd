@@ -3187,6 +3187,7 @@ mod tests {
             account: account.into(),
             backend,
             pane_title: None,
+            provider_attributes: None,
         }
     }
 
@@ -3276,6 +3277,7 @@ mod tests {
             account: libslop::DEFAULT_ACCOUNT.to_string(),
             backend: libslop::Backend::Claude,
             pane_title: None,
+            provider_attributes: None,
         }
     }
 

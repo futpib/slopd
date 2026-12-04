@@ -1009,7 +1009,7 @@ impl SlopdMcp {
         let mut overview = Vec::with_capacity(panes.len());
         for (pane, loaded) in panes.iter().zip(loaded) {
             let brief = overview_brief(pane, &loaded.records, loaded.reached_start);
-            let record = if detail {
+            let mut record = if detail {
                 let mut record = overview_pane(
                     pane,
                     &loaded.records,
@@ -1029,6 +1029,7 @@ impl SlopdMcp {
                     "summary": brief.summary,
                 })
             };
+            add_provider_attributes(&mut record, pane);
             overview.push(record);
             briefs.push(brief);
         }
@@ -3360,7 +3361,7 @@ fn current_state_record(pane: &libslop::PaneInfo) -> libslop::Record {
 }
 
 fn compact_pane(pane: &libslop::PaneInfo) -> Value {
-    json!({
+    let mut record = json!({
         "pane_id": pane.pane_id,
         "backend": pane.backend,
         "account": pane.account,
@@ -3370,7 +3371,15 @@ fn compact_pane(pane: &libslop::PaneInfo) -> Value {
         "title": pane.pane_title,
         "working_dir": pane.working_dir,
         "parent_pane_id": pane.parent_pane_id,
-    })
+    });
+    add_provider_attributes(&mut record, pane);
+    record
+}
+
+fn add_provider_attributes(record: &mut Value, pane: &libslop::PaneInfo) {
+    if let Some(attributes) = &pane.provider_attributes {
+        record["provider_attributes"] = attributes.clone();
+    }
 }
 
 fn pane_state_counts(panes: &[libslop::PaneInfo]) -> Value {
@@ -4186,7 +4195,7 @@ fn preferred_existing_pane_id(panes: Vec<libslop::PaneInfo>, recent: &[String]) 
 }
 
 fn compact_grave(entry: &libslop::GraveEntry) -> Value {
-    json!({
+    let mut record = json!({
         "grave_id": entry.grave_id,
         "destroyed_at": entry.destroyed_at,
         "cause": entry.cause,
@@ -4197,11 +4206,13 @@ fn compact_grave(entry: &libslop::GraveEntry) -> Value {
         "working_dir": entry.pane.working_dir,
         "revived_at": entry.revived_at,
         "revived_as": entry.revived_as,
-    })
+    });
+    add_provider_attributes(&mut record, &entry.pane);
+    record
 }
 
 fn closed_agent(entry: &libslop::GraveEntry, now_secs: u64) -> Value {
-    json!({
+    let mut record = json!({
         "grave_id": entry.grave_id,
         "pane_id": entry.pane.pane_id,
         "title": entry.pane.pane_title,
@@ -4211,7 +4222,9 @@ fn closed_agent(entry: &libslop::GraveEntry, now_secs: u64) -> Value {
         "closed_at_unix_ms": entry.destroyed_at.saturating_mul(1000),
         "closed_ago": elapsed_phrase(now_secs.saturating_sub(entry.destroyed_at)),
         "cause": entry.cause,
-    })
+    });
+    add_provider_attributes(&mut record, &entry.pane);
+    record
 }
 
 /// Every query term occurs in the title or working directory, ignoring case.
@@ -4309,7 +4322,7 @@ fn recovered_agent(
         .clone()
         .or_else(|| grave.pane.pane_title.clone());
     let pane_id = &live.pane_id;
-    json!({
+    let mut record = json!({
         "pane_id": pane_id,
         "recovered_from_pane_id": grave.pane.pane_id,
         "grave_id": grave.grave_id,
@@ -4320,7 +4333,9 @@ fn recovered_agent(
         "already_open": already_open,
         "ready": ready,
         "state": live.state,
-    })
+    });
+    add_provider_attributes(&mut record, live);
+    record
 }
 
 struct ReplySnapshot {
@@ -5683,6 +5698,7 @@ mod tests {
             account: "codex".into(),
             backend: libslop::Backend::Codex,
             pane_title: None,
+            provider_attributes: None,
         };
 
         let overview = overview_pane(&pane, &records, 1, 1, None);
@@ -5835,6 +5851,7 @@ mod tests {
             account: "codex".into(),
             backend: libslop::Backend::Codex,
             pane_title: None,
+            provider_attributes: None,
         };
 
         let overview = overview_pane(&pane, &records, 0, 0, None);
@@ -5857,7 +5874,7 @@ mod tests {
             .collect::<BTreeSet<_>>();
         assert_eq!(schema["additionalProperties"], false);
         // A detailed pane gets pane_title and summary added by overview(),
-        // and changed only when something changed.
+        // changed only when something changed, and optional provider attributes.
         let mut detailed = emitted
             .iter()
             .map(|key| key.to_string())
@@ -5866,6 +5883,7 @@ mod tests {
             "pane_title".to_string(),
             "summary".to_string(),
             "changed".to_string(),
+            "provider_attributes".to_string(),
         ]);
         assert_eq!(detailed, listed.iter().map(|key| key.to_string()).collect());
         assert!(required.iter().all(|key| detailed.contains(key)));
@@ -5908,6 +5926,7 @@ mod tests {
             account: "claude".into(),
             backend: libslop::Backend::Claude,
             pane_title: title.map(str::to_string),
+            provider_attributes: None,
         }
     }
 
@@ -6154,6 +6173,7 @@ mod tests {
             account: "codex".into(),
             backend: libslop::Backend::Codex,
             pane_title: None,
+            provider_attributes: None,
         };
         let panes = || {
             vec![
@@ -6373,6 +6393,7 @@ mod tests {
                 account: "default".into(),
                 backend: libslop::Backend::Claude,
                 pane_title: Some("Quest focal distance".into()),
+                provider_attributes: None,
             },
             revived_at: None,
             revived_as: None,
@@ -6385,7 +6406,7 @@ mod tests {
 
     /// Clients that validate structured content reject a whole result when an
     /// item carries a field its schema does not list, so a closed agent emits
-    /// exactly the fields closed_agent_schema lists and requires.
+    /// the required fields plus any optional provider attributes.
     #[test]
     fn closed_agents_emit_exactly_the_schema_fields() {
         let entry = closed_agent(&grave("g1", "%170", Some("s1"), 1_000), 1_090);
@@ -6397,8 +6418,11 @@ mod tests {
             .map(|key| key.as_str().unwrap().to_string())
             .collect::<BTreeSet<_>>();
         assert_eq!(schema["additionalProperties"], false);
-        assert_eq!(keys(&entry), keys(&schema["properties"]));
+        let mut possible = keys(&entry);
+        possible.insert("provider_attributes".into());
+        assert_eq!(possible, keys(&schema["properties"]));
         assert_eq!(keys(&entry), required);
+        assert!(entry.get("provider_attributes").is_none());
         assert_eq!(entry["pane_id"], "%170");
         assert_eq!(entry["closed_at_unix_ms"], 1_000_000);
         assert_eq!(entry["closed_ago"], "1 minute ago");
@@ -6410,6 +6434,7 @@ mod tests {
         let grave = grave("g1", "%170", Some("s1"), 1_000);
         let mut live = grave.pane.clone();
         live.pane_id = "%175".into();
+        live.provider_attributes = Some(json!(["opaque", null]));
         let recovered = recovered_agent(&grave, &live, false, true);
         let tool = crate::tools::all()
             .into_iter()
@@ -6421,9 +6446,16 @@ mod tests {
         assert_eq!(recovered["recovered_from_pane_id"], "%170");
         assert_eq!(recovered["already_open"], false);
         assert_eq!(recovered["ready"], true);
+        assert_eq!(recovered["provider_attributes"], json!(["opaque", null]));
         let open = recovered_agent(&grave, &live, true, true);
         assert_eq!(open["pane_id"], "%175");
         assert_eq!(open["already_open"], true);
+        live.provider_attributes = None;
+        assert!(
+            recovered_agent(&grave, &live, false, true)
+                .get("provider_attributes")
+                .is_none()
+        );
     }
 
     #[test]

@@ -516,6 +516,7 @@ fn output_schema(name: &str) -> Value {
             "more": { "type": "boolean", "description": "More recoverable agents exist beyond limit." }
         }),
         "recover_agent" => json!({
+            "provider_attributes": provider_attributes_schema(),
             "pane_id": { "type": "string", "pattern": PANE_ID_PATTERN, "description": "The live pane now holding the agent." },
             "recovered_from_pane_id": { "type": "string", "pattern": PANE_ID_PATTERN, "description": "The pane_id the agent had before it closed." },
             "grave_id": { "type": "string" },
@@ -654,10 +655,15 @@ fn mailbox_result_properties() -> Value {
     })
 }
 
+fn provider_attributes_schema() -> Value {
+    json!({ "description": "Opaque provider-supplied session attributes. Any JSON value; absent when the provider supplies none." })
+}
+
 fn compact_pane_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
+            "provider_attributes": provider_attributes_schema(),
             "pane_id": pane_id_schema(),
             "backend": backend_schema(),
             "account": { "type": "string" },
@@ -681,6 +687,7 @@ pub(crate) fn closed_agent_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
+            "provider_attributes": provider_attributes_schema(),
             "grave_id": { "type": "string", "description": "Reopens the agent with recover_agent." },
             "pane_id": { "type": "string", "pattern": PANE_ID_PATTERN, "description": "The pane_id the agent had; that pane is gone." },
             "title": { "type": ["string", "null"] },
@@ -700,6 +707,7 @@ pub(crate) fn overview_pane_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
+            "provider_attributes": provider_attributes_schema(),
             "pane_id": pane_id_schema(),
             "backend": backend_schema(),
             "account": { "type": "string" },

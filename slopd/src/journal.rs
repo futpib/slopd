@@ -941,6 +941,7 @@ mod tests {
             account: libslop::DEFAULT_ACCOUNT.to_string(),
             backend: libslop::Backend::Claude,
             pane_title: Some("test".to_string()),
+            provider_attributes: None,
         }
     }
 
