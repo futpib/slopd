@@ -79,6 +79,10 @@ struct Cli {
     #[arg(long, value_name = "NAME")]
     account_pool: Option<String>,
 
+    /// Tag each created or recovered pane (repeatable).
+    #[arg(long = "tag", value_name = "TAG", value_parser = libslopctl::parse_tag)]
+    tags: Vec<String>,
+
     /// Underlying CLI backend used for newly-created panes.
     #[arg(long, value_enum)]
     backend: Option<Backend>,
@@ -209,6 +213,7 @@ async fn main() {
 
     let adapter = Adapter::new(adapter::Config {
         transport,
+        tags: cli.tags.clone(),
         account: cli.account.clone(),
         account_pool: cli.account_pool.clone(),
         backend: cli.backend.map(Into::into),

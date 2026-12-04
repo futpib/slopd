@@ -94,10 +94,11 @@ class _GraveyardPageState extends State<GraveyardPage>
   }
 
   Future<void> revive(GraveEntry entry) async {
+    final tags = TextEditingController();
     final environment = TextEditingController();
     final files = TextEditingController();
     String? validation;
-    final values = await showDialog<(List<String>, List<String>)>(
+    final values = await showDialog<(List<String>, List<String>, List<String>)>(
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, setDialogState) => AlertDialog(
@@ -106,6 +107,17 @@ class _GraveyardPageState extends State<GraveyardPage>
             mainAxisSize: MainAxisSize.min,
             children: [
               Text(entry.pane.title),
+              const SizedBox(height: 16),
+              TextField(
+                controller: tags,
+                minLines: 1,
+                maxLines: 4,
+                autocorrect: false,
+                decoration: const InputDecoration(
+                  labelText: 'Additional tags (one per line)',
+                  helperText: 'Letters, numbers, underscore, and hyphen',
+                ),
+              ),
               const SizedBox(height: 16),
               TextField(
                 controller: environment,
@@ -143,6 +155,15 @@ class _GraveyardPageState extends State<GraveyardPage>
             ),
             FilledButton(
               onPressed: () {
+                final tagNames = nonEmptyLines(tags.text).toSet().toList();
+                if (tagNames.any(
+                  (tag) => !RegExp(r'^[A-Za-z0-9_-]+$').hasMatch(tag),
+                )) {
+                  setDialogState(
+                    () => validation = 'One or more tags are invalid.',
+                  );
+                  return;
+                }
                 final env = nonEmptyLines(environment.text);
                 if (env.any((value) => !value.contains('='))) {
                   setDialogState(
@@ -151,7 +172,11 @@ class _GraveyardPageState extends State<GraveyardPage>
                   );
                   return;
                 }
-                Navigator.pop(context, (env, nonEmptyLines(files.text)));
+                Navigator.pop(context, (
+                  env,
+                  nonEmptyLines(files.text),
+                  tagNames,
+                ));
               },
               child: const Text('Revive'),
             ),
@@ -159,6 +184,7 @@ class _GraveyardPageState extends State<GraveyardPage>
         ),
       ),
     );
+    tags.dispose();
     environment.dispose();
     files.dispose();
     if (values == null) return;
@@ -167,6 +193,7 @@ class _GraveyardPageState extends State<GraveyardPage>
       final result = await widget.api.command([
         'revive',
         entry.id,
+        for (final tag in values.$3) ...['--tag', tag],
         for (final value in values.$1) ...['--env', value],
         for (final value in values.$2) ...['--env-file', value],
       ], timeout: const Duration(seconds: 75));

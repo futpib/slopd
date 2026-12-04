@@ -13486,6 +13486,101 @@ fn manual_backup_and_restore_commands() {
 }
 
 #[test]
+fn creation_tags_survive_fork_revive_and_restore() {
+    use std::io::Write;
+    let Some((env, _home)) = backup_env("[backup]\nauto_backup = false\nauto_restore = false")
+    else {
+        return;
+    };
+    let slopd = env.spawn_slopd();
+    let invoke = |args: &[&str]| {
+        let out = env.slopctl_raw(args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let listed = || -> Vec<libslop::PaneInfo> {
+        serde_json::from_slice(&env.slopctl(&["ps", "--json"]).stdout).unwrap()
+    };
+    let source = invoke(&[
+        "run",
+        "--tag",
+        "project-a",
+        "--tag",
+        "worker",
+        "--tag",
+        "worker",
+    ]);
+    let src = listed().into_iter().find(|p| p.pane_id == source).unwrap();
+    assert_eq!(src.tags, vec!["project-a", "worker"]);
+    let child = invoke(&["fork", &source, "--tag", "review"]);
+    assert_eq!(
+        listed()
+            .into_iter()
+            .find(|p| p.pane_id == child)
+            .unwrap()
+            .tags,
+        vec!["review"]
+    );
+    assert_eq!(
+        listed()
+            .into_iter()
+            .find(|p| p.pane_id == source)
+            .unwrap()
+            .tags,
+        src.tags
+    );
+
+    // Wire clients must fail before any side effects, independently of clap validation.
+    for body in [
+        serde_json::json!({"type":"Run", "parent_pane_id":null, "extra_args":[], "tags":["bad tag"]}),
+        serde_json::json!({"type":"Fork", "pane_id":source, "tags":["bad tag"]}),
+        serde_json::json!({"type":"Revive", "tags":["bad tag"]}),
+        serde_json::json!({"type":"Restore", "tags":["bad tag"]}),
+    ] {
+        let mut stream = std::os::unix::net::UnixStream::connect(env.socket_path()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        writeln!(stream, "{}", serde_json::json!({"id":1,"body":body})).unwrap();
+        let mut reply = String::new();
+        std::io::BufReader::new(stream)
+            .read_line(&mut reply)
+            .unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["body"]["type"], "Error", "{reply}");
+        assert!(reply.to_string().contains("tag"), "{reply}");
+        assert_eq!(listed().len(), 2);
+    }
+
+    invoke(&["kill", &child]);
+    let revived = invoke(&["revive", &child, "--tag", "recovered"]);
+    let pane = listed().into_iter().find(|p| p.pane_id == revived).unwrap();
+    assert!(pane.tags.contains(&"review".into()));
+    assert!(pane.tags.contains(&"recovered".into()));
+    invoke(&["backup"]);
+    invoke(&["kill", &revived]);
+    invoke(&["restore", "--tag", "restored"]);
+    let panes = listed();
+    assert_eq!(panes.len(), 2);
+    let restored = panes
+        .iter()
+        .find(|p| p.session_id == pane.session_id)
+        .unwrap();
+    assert!(restored.tags.contains(&"review".into()));
+    assert!(restored.tags.contains(&"recovered".into()));
+    assert!(restored.tags.contains(&"restored".into()));
+    assert!(
+        !panes
+            .iter()
+            .find(|p| p.pane_id == source)
+            .unwrap()
+            .tags
+            .contains(&"restored".into())
+    );
+    kill_slopd(slopd);
+}
+
+#[test]
 fn graveyard_records_and_revives_a_killed_pane() {
     let Some((env, _home)) = backup_env("[backup]\nauto_backup = false") else {
         eprintln!("skipping: tmux not found");

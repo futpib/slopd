@@ -3,6 +3,7 @@ class LaunchOptions {
     this.directory = '',
     this.account = '',
     this.backend,
+    this.tags = const [],
     this.environment = const [],
     this.environmentFiles = const [],
     this.extraArguments = const [],
@@ -12,7 +13,7 @@ class LaunchOptions {
 
   final String directory, account;
   final String? backend;
-  final List<String> environment, environmentFiles, extraArguments;
+  final List<String> tags, environment, environmentFiles, extraArguments;
   final bool noWait;
   final int readyTimeout;
 
@@ -27,6 +28,7 @@ class LaunchOptions {
     if (directory.isNotEmpty) ...['--start-directory', directory],
     if (command == 'run' && account.isNotEmpty) ...['--account', account],
     if (command == 'run' && backend != null) ...['--backend', backend!],
+    for (final tag in tags) ...['--tag', tag],
     for (final value in environment) ...['--env', value],
     for (final value in environmentFiles) ...['--env-file', value],
     if (extraArguments.isNotEmpty) ...['--', ...extraArguments],

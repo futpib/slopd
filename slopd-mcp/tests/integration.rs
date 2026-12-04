@@ -9,6 +9,9 @@ use serde_json::{Value, json};
 use slopd_mcp::{ServeConfig, default_allowed_hosts, serve};
 use tokio::net::TcpListener;
 
+#[path = "integration/creation_tags.rs"]
+mod creation_tags;
+
 #[path = "integration/notifications.rs"]
 mod notifications;
 
@@ -1647,7 +1650,7 @@ async fn natural_surface_forks_an_agent_with_its_conversation() {
     let started = call(
         181,
         "start_new_agent",
-        json!({ "prompt": "FORK_SOURCE_CANARY" }),
+        json!({ "prompt": "FORK_SOURCE_CANARY", "tag": "project-a", "tags": ["worker"] }),
     )
     .await;
     let started = wait_for_request_result(
@@ -1665,7 +1668,7 @@ async fn natural_surface_forks_an_agent_with_its_conversation() {
     let forked = call(
         182,
         "fork_agent",
-        json!({ "pane_id": source, "prompt": "FORK_CHILD_CANARY" }),
+        json!({ "pane_id": source, "prompt": "FORK_CHILD_CANARY", "tags": ["review"] }),
     )
     .await;
     let forked = wait_for_request_result(
@@ -1690,7 +1693,7 @@ async fn natural_surface_forks_an_agent_with_its_conversation() {
     let repeated = call(
         183,
         "fork_agent",
-        json!({ "pane_id": source, "prompt": "FORK_CHILD_CANARY" }),
+        json!({ "pane_id": source, "prompt": "FORK_CHILD_CANARY", "tags": ["review"] }),
     )
     .await;
     let repeated = tool_payload(&repeated);
@@ -1705,6 +1708,7 @@ async fn natural_surface_forks_an_agent_with_its_conversation() {
     .await;
     let overview = tool_payload(&overview);
     let pane = &overview["panes"][0];
+    assert!(pane["tags"].as_array().unwrap().contains(&json!("review")));
     assert_eq!(pane["last_request_excerpt"], "FORK_CHILD_CANARY", "{pane}");
     assert_eq!(
         pane["context_before"],
@@ -1883,9 +1887,21 @@ async fn natural_surface_lists_and_recovers_closed_agents() {
     .await;
     assert_eq!(tool_payload(&full)["agents"], listed["agents"], "{full}");
 
-    let recovered = call(217, "recover_agent", json!({ "grave_id": grave_id })).await;
+    let recovered = call(
+        217,
+        "recover_agent",
+        json!({ "grave_id": grave_id, "tags": ["recovered"] }),
+    )
+    .await;
     let recovered = tool_payload(&recovered);
     let revived = recovered["pane_id"].as_str().unwrap().to_string();
+    let tagged = tool_payload(&call(231, "get_work_overview", json!({"pane_id": revived})).await);
+    assert!(
+        tagged["panes"][0]["tags"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("recovered"))
+    );
     assert_ne!(revived, source, "{recovered}");
     assert_eq!(recovered["recovered_from_pane_id"], source, "{recovered}");
     assert_eq!(recovered["grave_id"], grave_id, "{recovered}");
@@ -1925,7 +1941,11 @@ async fn natural_surface_lists_and_recovers_closed_agents() {
         json!({ "pane_id": revived }),
     )
     .await;
-    assert_eq!(tool_payload(&tags)["tags"], json!(["slopd-mcp"]), "{tags}");
+    assert_eq!(
+        tool_payload(&tags)["tags"],
+        json!(["recovered", "slopd-mcp"]),
+        "{tags}"
+    );
 
     let followed = call(
         223,

@@ -1084,17 +1084,16 @@ impl SlopdMcp {
             Some(self.slopd_result(result).await?)
         };
         let result = client
-            .fork_with_options(
+            .fork_with_tags(
                 source_pane_id,
                 spawn.start_directory,
                 spawn.env,
                 spawn.extra_args,
+                creation_tags(arguments)?,
                 provider_options(arguments),
             )
             .await;
         let (pane_id, session_id) = self.slopd_result(result).await?;
-        let result = client.tag(pane_id.clone(), MCP_PANE_TAG.into()).await;
-        self.slopd_result(result).await?;
         if let Some(subscription) = subscription.as_mut()
             && let Err(message) = wait_pane_ready(subscription, &pane_id, spawn.ready_timeout).await
         {
@@ -1224,8 +1223,9 @@ impl SlopdMcp {
         reject_unknown_arguments(
             arguments,
             "recover_agent",
-            &["grave_id", "pane_id", "provider_options"],
+            &["grave_id", "pane_id", "provider_options", "tag", "tags"],
         )?;
+        let tags = creation_tags(arguments)?;
         let grave_id = optional_text(arguments, "grave_id")?;
         let pane_id = optional_text(arguments, "pane_id")?;
         if let Some(pane_id) = &pane_id
@@ -1264,8 +1264,18 @@ impl SlopdMcp {
             .iter()
             .find(|pane| pane.session_id.as_deref() == Some(session_id))
         {
+            let mut live = live.clone();
+            if arguments.is_some_and(|args| args.contains_key("tag") || args.contains_key("tags")) {
+                for tag in &tags {
+                    if !live.tags.contains(tag) {
+                        let result = client.tag(live.pane_id.clone(), tag.clone()).await;
+                        self.slopd_result(result).await?;
+                        live.tags.push(tag.clone());
+                    }
+                }
+            }
             let ready = live.state != libslop::PaneState::BootingUp;
-            return ok_json(recovered_agent(target, live, true, ready));
+            return ok_json(recovered_agent(target, &live, true, ready));
         }
         // An older grave of this conversation may already be marked revived;
         // its newest unrevived grave is the one the daemon can resume.
@@ -1283,16 +1293,15 @@ impl SlopdMcp {
         let result = client.subscribe(ready_event_filters()).await;
         let mut subscription = self.slopd_result(result).await?;
         let result = client
-            .revive_with_options(
+            .revive_with_tags(
                 Some(grave.grave_id.clone()),
                 None,
                 Vec::new(),
+                tags,
                 provider_options(arguments),
             )
             .await;
         let (new_pane_id, _) = self.slopd_result(result).await?;
-        let result = client.tag(new_pane_id.clone(), MCP_PANE_TAG.into()).await;
-        self.slopd_result(result).await?;
         let waited =
             wait_pane_ready(&mut subscription, &new_pane_id, RECOVER_READY_TIMEOUT_SECS).await;
         let result = client.ps().await;
@@ -1403,6 +1412,7 @@ impl SlopdMcp {
                 "interrupt",
                 "new_agent",
                 "provider_options",
+                "tags",
             ],
         )?;
         let target = if optional_bool(arguments, "new_agent")?.unwrap_or(false) {
@@ -1430,6 +1440,7 @@ impl SlopdMcp {
             arguments,
             "start_new_agent",
             &[
+                "tag",
                 "backend",
                 "account",
                 "model",
@@ -1437,6 +1448,7 @@ impl SlopdMcp {
                 "prompt",
                 "parallel",
                 "provider_options",
+                "tags",
             ],
         )?;
         let block_on_pending = !optional_bool(arguments, "parallel")?.unwrap_or(false);
@@ -1457,7 +1469,7 @@ impl SlopdMcp {
         reject_unknown_arguments(
             arguments,
             "fork_agent",
-            &["pane_id", "prompt", "provider_options"],
+            &["pane_id", "prompt", "provider_options", "tag", "tags"],
         )?;
         self.required_pane_id(arguments, "pane_id").await?;
         self.agent_request(arguments, AgentTarget::Fork, false, supports_tasks)
@@ -1530,11 +1542,22 @@ impl SlopdMcp {
         if matches!(target, AgentTarget::New) {
             self.validate_provider_account_backend(arguments).await?;
         }
+        if arguments.is_some_and(|args| args.contains_key("tags"))
+            && !matches!(target, AgentTarget::New | AgentTarget::Fork)
+        {
+            return Err(invalid_argument(
+                "tags apply to creation; use new_agent=true or add_tag for an existing pane",
+            ));
+        }
+        let tags = creation_tags(arguments)?;
         let selector_key = agent_selector_key(arguments, explicit_pane_id.as_deref());
         let mut dedupe_key = format!(
             "{selector_key}\ntarget={}\ninterrupt={interrupt}\nmodel={model:?}\neffort={effort:?}\nprompt={prompt}",
             target.key()
         );
+        if !optional_string_array(arguments, "tags")?.is_empty() {
+            dedupe_key.push_str(&format!("\ntags={tags:?}"));
+        }
         if let Some(options) = provider_options(arguments) {
             dedupe_key.push_str(&format!(
                 "\nprovider_options={:016x}",
@@ -1694,7 +1717,12 @@ impl SlopdMcp {
                 .ok_or_else(|| invalid_argument("fork_agent requires the source pane_id"))?;
             let _guard = self.spawn_lock.lock().await;
             return self
-                .fork_agent_pane(source, entry, provider_options(arguments))
+                .fork_agent_pane(
+                    source,
+                    entry,
+                    creation_tags(arguments)?,
+                    provider_options(arguments),
+                )
                 .await
                 .map(|id| (id, true));
         }
@@ -1878,7 +1906,7 @@ impl SlopdMcp {
             Some(name) => Some(parse_backend(&name).map_err(invalid_argument)?),
             None => None,
         };
-        let extra_tag = optional_string(arguments, "tag");
+        let tags = creation_tags(arguments)?;
         let extra_args = self.launch_args(arguments).await?;
         let mut client = connect(&self.socket).await?;
         if account.is_none()
@@ -1890,25 +1918,20 @@ impl SlopdMcp {
         let result = client.subscribe(ready_event_filters()).await;
         let mut subscription = self.slopd_result(result).await?;
         let result = client
-            .run_with_options(
+            .run_with_tags(
                 None,
                 extra_args,
                 None,
                 Vec::new(),
                 account,
                 backend,
+                tags,
                 options,
             )
             .await;
         let pane_id = self.slopd_result(result).await?;
         if let Some(entry) = entry {
             entry.set_pane_id(pane_id.clone());
-        }
-        let result = client.tag(pane_id.clone(), MCP_PANE_TAG.into()).await;
-        self.slopd_result(result).await?;
-        if let Some(tag) = extra_tag.filter(|tag| tag != MCP_PANE_TAG) {
-            let result = client.tag(pane_id.clone(), tag).await;
-            self.slopd_result(result).await?;
         }
         if let Err(message) = wait_pane_ready(&mut subscription, &pane_id, 30).await {
             let _ = client.kill(pane_id.clone()).await;
@@ -1926,18 +1949,17 @@ impl SlopdMcp {
         &self,
         source: String,
         entry: &MailboxEntry,
+        tags: Vec<String>,
         options: Option<Value>,
     ) -> Result<String, McpError> {
         let mut client = connect(&self.socket).await?;
         let result = client.subscribe(ready_event_filters()).await;
         let mut subscription = self.slopd_result(result).await?;
         let result = client
-            .fork_with_options(source.clone(), None, Vec::new(), Vec::new(), options)
+            .fork_with_tags(source.clone(), None, Vec::new(), Vec::new(), tags, options)
             .await;
         let (pane_id, _session_id) = self.slopd_result(result).await?;
         entry.set_pane_id(pane_id.clone());
-        let result = client.tag(pane_id.clone(), MCP_PANE_TAG.into()).await;
-        self.slopd_result(result).await?;
         if let Err(message) = wait_pane_ready(&mut subscription, &pane_id, 30).await {
             let _ = client.kill(pane_id.clone()).await;
             return Err(internal_failure(format!(
@@ -2485,11 +2507,15 @@ impl SlopdMcp {
         let env = environment(arguments)?;
         let mut client = connect(&self.socket).await?;
         let result = client
-            .revive_with_options(target, boot, env, provider_options(arguments))
+            .revive_with_tags(
+                target,
+                boot,
+                env,
+                creation_tags(arguments)?,
+                provider_options(arguments),
+            )
             .await;
         let (pane_id, grave_id) = self.slopd_result(result).await?;
-        let result = client.tag(pane_id.clone(), MCP_PANE_TAG.into()).await;
-        self.slopd_result(result).await?;
         ok_json(json!({ "pane_id": pane_id, "grave_id": grave_id }))
     }
 
@@ -2517,19 +2543,18 @@ impl SlopdMcp {
             Some(self.slopd_result(result).await?)
         };
         let result = client
-            .run_with_options(
+            .run_with_tags(
                 parent_pane_id,
                 spawn.extra_args,
                 spawn.start_directory,
                 spawn.env,
                 account,
                 backend,
+                creation_tags(arguments)?,
                 provider_options(arguments),
             )
             .await;
         let pane_id = self.slopd_result(result).await?;
-        let result = client.tag(pane_id.clone(), MCP_PANE_TAG.into()).await;
-        self.slopd_result(result).await?;
         if let Some(subscription) = subscription.as_mut()
             && let Err(message) = wait_pane_ready(subscription, &pane_id, spawn.ready_timeout).await
         {
@@ -4812,6 +4837,23 @@ fn effort_args(backend: libslop::Backend, effort: &str) -> Result<Vec<String>, S
         ));
     }
     Ok(args)
+}
+
+fn creation_tags(arguments: Option<&Map<String, Value>>) -> Result<Vec<String>, McpError> {
+    let mut tags = optional_string_array(arguments, "tags")?;
+    if let Some(value) = arguments.and_then(|args| args.get("tag")) {
+        let tag = value
+            .as_str()
+            .ok_or_else(|| invalid_argument("tag must be a string"))?;
+        tags.push(tag.to_string());
+    }
+    for tag in &tags {
+        libslop::tag_option_name(tag).map_err(invalid_argument)?;
+    }
+    tags.push(MCP_PANE_TAG.into());
+    tags.sort();
+    tags.dedup();
+    Ok(tags)
 }
 
 fn agent_selector_key(arguments: Option<&Map<String, Value>>, pane_id: Option<&str>) -> String {

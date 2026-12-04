@@ -5785,6 +5785,39 @@ async fn send_interrupt_keys(
     Ok(())
 }
 
+/// Add creation tags using the same storage as the explicit Tag operation.
+async fn add_pane_tags(
+    config: &libslop::SlopdConfig,
+    panes: &PaneMap,
+    providers: &ProviderManager,
+    pane_id: &str,
+    tags: &[String],
+) -> Result<(), String> {
+    for tag in tags {
+        let result = if let Some((provider, id)) = libslop::parse_provider_pane_id(pane_id) {
+            providers.tag(provider, id, tag, false).await
+        } else {
+            let option = libslop::tag_option_name(tag)?;
+            match tmux_set_pane_option(config, pane_id, &option, "1").await {
+                Ok(status) if status.success() => {
+                    let state = panes.get_or_insert(pane_id);
+                    let mut identity = state.identity.lock().unwrap();
+                    if !identity.tags.contains(tag) {
+                        identity.tags.push(tag.clone());
+                    }
+                    Ok(())
+                }
+                Ok(status) => Err(format!("tmux exited with {status}")),
+                Err(error) => Err(error.to_string()),
+            }
+        };
+        result.map_err(|error| {
+            format!("pane {pane_id} exists but could not add tag {tag:?}: {error}")
+        })?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)] // wiring fn threading shared daemon state
 async fn handle_request(
     body: libslop::RequestBody,
@@ -5802,6 +5835,18 @@ async fn handle_request(
     leases: &LeaseRegistry,
     providers: &Arc<ProviderManager>,
 ) -> libslop::ResponseBody {
+    let tags = match &body {
+        libslop::RequestBody::Run { tags, .. }
+        | libslop::RequestBody::Fork { tags, .. }
+        | libslop::RequestBody::Revive { tags, .. }
+        | libslop::RequestBody::Restore { tags } => tags.as_slice(),
+        _ => &[],
+    };
+    for tag in tags {
+        if let Err(message) = libslop::tag_option_name(tag) {
+            return libslop::ResponseBody::Error { message };
+        }
+    }
     match body {
         libslop::RequestBody::SelectAccountPool {
             name,
@@ -6299,6 +6344,7 @@ async fn handle_request(
         }
 
         libslop::RequestBody::Fork {
+            tags,
             provider_options,
             pane_id,
             account,
@@ -6321,10 +6367,17 @@ async fn handle_request(
                     )
                     .await
                 {
-                    Ok((pane_id, session_id)) => libslop::ResponseBody::Forked {
-                        pane_id,
-                        session_id,
-                    },
+                    Ok((pane_id, session_id)) => {
+                        if let Err(message) =
+                            add_pane_tags(config, panes, providers, &pane_id, &tags).await
+                        {
+                            return libslop::ResponseBody::Error { message };
+                        }
+                        libslop::ResponseBody::Forked {
+                            pane_id,
+                            session_id,
+                        }
+                    }
                     Err(message) => libslop::ResponseBody::Error { message },
                 };
             }
@@ -6509,6 +6562,7 @@ async fn handle_request(
                 None
             };
             let run = libslop::RequestBody::Run {
+                tags,
                 provider_options: None,
                 parent_pane_id: Some(pane_id.clone()),
                 extra_args: fork_args,
@@ -6545,6 +6599,7 @@ async fn handle_request(
         }
 
         libslop::RequestBody::Run {
+            tags,
             provider_options,
             parent_pane_id,
             extra_args,
@@ -6633,7 +6688,14 @@ async fn handle_request(
                     env,
                 };
                 return match providers.start(provider_name, start_params).await {
-                    Ok(pane_id) => libslop::ResponseBody::Run { pane_id },
+                    Ok(pane_id) => {
+                        if let Err(message) =
+                            add_pane_tags(config, panes, providers, &pane_id, &tags).await
+                        {
+                            return libslop::ResponseBody::Error { message };
+                        }
+                        libslop::ResponseBody::Run { pane_id }
+                    }
                     Err(message) => libslop::ResponseBody::Error { message },
                 };
             }
@@ -7208,6 +7270,11 @@ async fn handle_request(
                                 pane_id, e
                             );
                         }
+                    }
+                    if let Err(message) =
+                        add_pane_tags(config, panes, providers, &pane_id, &tags).await
+                    {
+                        return libslop::ResponseBody::Error { message };
                     }
                     let _ = event_tx.send(libslop::Record {
                         source: "slopd".to_string(),
@@ -8056,7 +8123,7 @@ async fn handle_request(
             }
         }
 
-        libslop::RequestBody::Restore => {
+        libslop::RequestBody::Restore { tags } => {
             // Prefer the unresolved pre-reboot checkpoint. With no pending
             // generation, use the latest checkpoint so backup→kill→restore
             // retains its historical behavior.
@@ -8068,9 +8135,16 @@ async fn handle_request(
                     Err(message) => return libslop::ResponseBody::Error { message },
                 },
             };
-            let Some((source, manifest)) = source else {
+            let Some((source, mut manifest)) = source else {
                 return libslop::ResponseBody::Restored { restored: 0 };
             };
+            for pane in &mut manifest {
+                for tag in &tags {
+                    if !pane.tags.contains(tag) {
+                        pane.tags.push(tag.clone());
+                    }
+                }
+            }
             let restored = restore_panes(
                 config,
                 managed_panes,
@@ -8121,6 +8195,7 @@ async fn handle_request(
         }
 
         libslop::RequestBody::Revive {
+            tags,
             provider_options,
             target,
             boot,
@@ -8133,7 +8208,14 @@ async fn handle_request(
                     .recover(provider, ext_target, env, provider_options)
                     .await
                 {
-                    Ok((pane_id, grave_id)) => libslop::ResponseBody::Revived { pane_id, grave_id },
+                    Ok((pane_id, grave_id)) => {
+                        if let Err(message) =
+                            add_pane_tags(config, panes, providers, &pane_id, &tags).await
+                        {
+                            return libslop::ResponseBody::Error { message };
+                        }
+                        libslop::ResponseBody::Revived { pane_id, grave_id }
+                    }
                     Err(message) => libslop::ResponseBody::Error { message },
                 };
             }
@@ -8142,10 +8224,15 @@ async fn handle_request(
             {
                 return libslop::ResponseBody::Error { message };
             }
-            let grave = match lifecycle.select_grave(target.as_deref(), boot) {
+            let mut grave = match lifecycle.select_grave(target.as_deref(), boot) {
                 Ok(grave) => grave,
                 Err(message) => return libslop::ResponseBody::Error { message },
             };
+            for tag in &tags {
+                if !grave.pane.tags.contains(tag) {
+                    grave.pane.tags.push(tag.clone());
+                }
+            }
             let Some(session_id) = grave.pane.session_id.as_deref() else {
                 return libslop::ResponseBody::Error {
                     message: format!("grave {} has no resumable backend session", grave.grave_id),
@@ -8195,6 +8282,9 @@ async fn handle_request(
                     ),
                 };
             };
+            if let Err(message) = add_pane_tags(config, panes, providers, &pane_id, &tags).await {
+                return libslop::ResponseBody::Error { message };
+            }
             if let Err(message) = lifecycle.record_revived(&grave.grave_id, &pane_id) {
                 return libslop::ResponseBody::Error { message };
             }

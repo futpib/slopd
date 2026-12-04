@@ -5,7 +5,7 @@ connect to a normal SSH address or use `iroh-ssh` to reach that SSH service by
 Iroh Endpoint ID.
 
 The app lists, searches, filters, and sorts managed panes; starts and forks
-agents with readiness, environment, and argument controls; tails and paginates
+agents with readiness, tag, environment, and argument controls; tails and paginates
 transcripts; sends to one or filtered groups; manages tags; listens or waits for
 events; and exposes backup, restore, graveyard, and revive operations. Structured
 service information shows the daemon state, selected remote config/socket,
@@ -84,3 +84,17 @@ The manually triggered **Build Android APK** workflow requires the GitHub
 Actions secret `KEYSTORE_BASE64`. It uses the `release` alias and `android`
 passwords of the existing `iroh-ssh-android` release keystore. Keep this
 keystore for future releases so installed APKs can be updated.
+
+The creation-tag integration test drives the Android start, fork, revive, and
+restore dialogs over real SSH. Run it against an isolated daemon with a test
+backend that supports forking and recovery:
+
+```sh
+flutter test integration_test/creation_tags_test.dart -d emulator-5554 \
+  --dart-define-from-file=/path/to/fixture.json
+```
+
+The fixture file contains a `SLOPD_FIXTURE` string holding JSON with `host`,
+`port`, `user`, `key` (a disposable SSH private key), `executable` (slopctl), and
+`socket` (the isolated daemon socket). The daemon must have no managed panes;
+the test removes its panes afterward. Keep the fixture outside the repository.

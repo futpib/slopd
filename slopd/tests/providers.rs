@@ -326,18 +326,21 @@ provider = "fake"
     client.interrupt("fake:worker-1".into()).await.unwrap();
 
     let started = client
-        .run(
+        .run_with_tags(
             None,
             vec![],
             Some(PathBuf::from("/remote/proj")),
             vec![],
             Some("fake".into()),
             None,
+            vec!["start-tag".into()],
+            None,
         )
         .await
         .unwrap();
     assert_eq!(started, "fake:worker-2");
     let started_pane = wait_for_pane(&env, &started, Duration::from_secs(3)).await;
+    assert!(started_pane.tags.contains(&"start-tag".into()));
     assert_eq!(started_pane.provider_attributes, None);
     assert!(
         serde_json::to_value(started_pane)
@@ -347,11 +350,24 @@ provider = "fake"
     );
 
     let (forked_pane, forked_sess) = client
-        .fork("fake:worker-1".into(), None, vec![], vec![])
+        .fork_with_tags(
+            "fake:worker-1".into(),
+            None,
+            vec![],
+            vec![],
+            vec!["fork-tag".into()],
+            None,
+        )
         .await
         .unwrap();
     assert!(forked_pane.starts_with("fake:worker-1-fork-"));
     assert!(!forked_sess.is_empty());
+    assert!(
+        wait_for_pane(&env, &forked_pane, Duration::from_secs(3))
+            .await
+            .tags
+            .contains(&"fork-tag".into())
+    );
 
     // 6. Close -> appears in graveyard -> revive recovers it.
     client.kill("fake:worker-1".into()).await.unwrap();
@@ -367,7 +383,13 @@ provider = "fake"
     assert_eq!(grave.pane.provider_attributes, Some(Value::Null));
 
     let (revived_pane, revived_grave) = client
-        .revive(Some("fake:worker-1".into()), None, vec![])
+        .revive_with_tags(
+            Some("fake:worker-1".into()),
+            None,
+            vec![],
+            vec!["recover-tag".into()],
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(revived_pane, "fake:worker-1");
@@ -375,6 +397,7 @@ provider = "fake"
 
     let back = wait_for_pane(&env, "fake:worker-1", Duration::from_secs(3)).await;
     assert_eq!(back.pane_id, "fake:worker-1");
+    assert!(back.tags.contains(&"recover-tag".into()));
     assert_eq!(back.provider_attributes, Some(Value::Null));
 
     // CLI accepts any JSON shape and forwards it to the corresponding RPC.

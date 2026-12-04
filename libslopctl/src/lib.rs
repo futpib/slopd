@@ -91,6 +91,9 @@ pub enum CommonCommand {
     },
     /// Open a new agent pane in the slopd tmux session.
     Run {
+        /// Add a tag to the resulting pane (repeatable).
+        #[arg(long = "tag", value_name = "TAG", value_parser = parse_tag)]
+        tags: Vec<String>,
         /// JSON passed unchanged to the session provider for this operation.
         #[arg(long, value_name = "JSON", value_parser = parse_provider_options)]
         provider_options: Option<serde_json::Value>,
@@ -156,6 +159,9 @@ pub enum CommonCommand {
     /// pane keeps running, untouched. The fork inherits the source's account,
     /// backend, and (by default) working directory.
     Fork {
+        /// Add a tag to the resulting pane (repeatable).
+        #[arg(long = "tag", value_name = "TAG", value_parser = parse_tag)]
+        tags: Vec<String>,
         /// JSON passed unchanged to the session provider for this operation.
         #[arg(long, value_name = "JSON", value_parser = parse_provider_options)]
         provider_options: Option<serde_json::Value>,
@@ -340,7 +346,11 @@ pub enum CommonCommand {
     Backup,
     /// Re-spawn panes from the pending/latest checkpoint (`auto_restore` aside).
     /// Sessions already running are skipped, so this is safe on a live daemon.
-    Restore,
+    Restore {
+        /// Add a tag to each newly restored pane (repeatable).
+        #[arg(long = "tag", value_name = "TAG", value_parser = parse_tag)]
+        tags: Vec<String>,
+    },
     /// List panes retained in the lifecycle graveyard, newest first.
     Graveyard {
         /// Restrict to a tmux session generation: 0 is current, -1 previous.
@@ -355,6 +365,9 @@ pub enum CommonCommand {
     },
     /// Resume a pane retained in the lifecycle graveyard.
     Revive {
+        /// Add a tag to the resulting pane (repeatable).
+        #[arg(long = "tag", value_name = "TAG", value_parser = parse_tag)]
+        tags: Vec<String>,
         /// JSON passed unchanged to the session provider for this operation.
         #[arg(long, value_name = "JSON", value_parser = parse_provider_options)]
         provider_options: Option<serde_json::Value>,
@@ -402,6 +415,12 @@ pub struct InteractiveRun {
     pub command: Vec<String>,
     pub run_type: libslop::RunType,
     pub vars: Vec<(String, String)>,
+}
+
+/// Parse a tag using the daemon's tag-name rules.
+pub fn parse_tag(tag: &str) -> Result<String, String> {
+    libslop::tag_option_name(tag)?;
+    Ok(tag.to_string())
 }
 
 pub fn die(msg: &str) -> ! {
@@ -974,7 +993,11 @@ impl<R: tokio::io::AsyncRead + Unpin + Send + 'static, W: tokio::io::AsyncWrite 
     /// Restore panes from the pending/latest checkpoint; returns the number re-spawned
     /// (sessions already running are skipped and not counted).
     pub async fn restore(&mut self) -> Result<usize, Error> {
-        match self.request(libslop::RequestBody::Restore).await? {
+        self.restore_with_tags(Vec::new()).await
+    }
+
+    pub async fn restore_with_tags(&mut self, tags: Vec<String>) -> Result<usize, Error> {
+        match self.request(libslop::RequestBody::Restore { tags }).await? {
             libslop::ResponseBody::Restored { restored } => Ok(restored),
             other => Err(Error::UnexpectedResponse(format!("{:?}", other))),
         }
@@ -1034,8 +1057,21 @@ impl<R: tokio::io::AsyncRead + Unpin + Send + 'static, W: tokio::io::AsyncWrite 
         env: Vec<(String, String)>,
         provider_options: Option<serde_json::Value>,
     ) -> Result<(String, String), Error> {
+        self.revive_with_tags(target, boot, env, Vec::new(), provider_options)
+            .await
+    }
+
+    pub async fn revive_with_tags(
+        &mut self,
+        target: Option<String>,
+        boot: Option<i32>,
+        env: Vec<(String, String)>,
+        tags: Vec<String>,
+        provider_options: Option<serde_json::Value>,
+    ) -> Result<(String, String), Error> {
         match self
             .request(libslop::RequestBody::Revive {
+                tags,
                 target,
                 boot,
                 env,
@@ -1080,8 +1116,34 @@ impl<R: tokio::io::AsyncRead + Unpin + Send + 'static, W: tokio::io::AsyncWrite 
         backend: Option<libslop::Backend>,
         provider_options: Option<serde_json::Value>,
     ) -> Result<String, Error> {
+        self.run_with_tags(
+            parent_pane_id,
+            extra_args,
+            start_directory,
+            env,
+            account,
+            backend,
+            Vec::new(),
+            provider_options,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)] // mirrors the creation request fields
+    pub async fn run_with_tags(
+        &mut self,
+        parent_pane_id: Option<String>,
+        extra_args: Vec<String>,
+        start_directory: Option<PathBuf>,
+        env: Vec<(String, String)>,
+        account: Option<String>,
+        backend: Option<libslop::Backend>,
+        tags: Vec<String>,
+        provider_options: Option<serde_json::Value>,
+    ) -> Result<String, Error> {
         match self
             .request(libslop::RequestBody::Run {
+                tags,
                 provider_options,
                 parent_pane_id,
                 extra_args,
@@ -1129,6 +1191,27 @@ impl<R: tokio::io::AsyncRead + Unpin + Send + 'static, W: tokio::io::AsyncWrite 
         .await
     }
 
+    pub async fn fork_with_tags(
+        &mut self,
+        pane_id: String,
+        start_directory: Option<PathBuf>,
+        env: Vec<(String, String)>,
+        extra_args: Vec<String>,
+        tags: Vec<String>,
+        provider_options: Option<serde_json::Value>,
+    ) -> Result<(String, String), Error> {
+        self.fork_to_account_with_tags(
+            pane_id,
+            start_directory,
+            env,
+            extra_args,
+            None,
+            tags,
+            provider_options,
+        )
+        .await
+    }
+
     /// Fork native history into another account of the same backend.
     pub async fn fork_to_account(
         &mut self,
@@ -1151,8 +1234,32 @@ impl<R: tokio::io::AsyncRead + Unpin + Send + 'static, W: tokio::io::AsyncWrite 
         account: Option<String>,
         provider_options: Option<serde_json::Value>,
     ) -> Result<(String, String), Error> {
+        self.fork_to_account_with_tags(
+            pane_id,
+            start_directory,
+            env,
+            extra_args,
+            account,
+            Vec::new(),
+            provider_options,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)] // mirrors the creation request fields
+    pub async fn fork_to_account_with_tags(
+        &mut self,
+        pane_id: String,
+        start_directory: Option<PathBuf>,
+        env: Vec<(String, String)>,
+        extra_args: Vec<String>,
+        account: Option<String>,
+        tags: Vec<String>,
+        provider_options: Option<serde_json::Value>,
+    ) -> Result<(String, String), Error> {
         match self
             .request(libslop::RequestBody::Fork {
+                tags,
                 provider_options,
                 account,
                 caller: self
@@ -2215,6 +2322,7 @@ pub async fn execute_run<R, W>(
     backend: Option<libslop::Backend>,
     no_wait: bool,
     ready_timeout_secs: u64,
+    tags: Vec<String>,
     provider_options: Option<serde_json::Value>,
 ) -> Result<(), Error>
 where
@@ -2223,13 +2331,14 @@ where
 {
     if no_wait {
         let pane_id = client
-            .run_with_options(
+            .run_with_tags(
                 parent_pane_id,
                 extra_args,
                 start_directory,
                 env,
                 account,
                 backend,
+                tags,
                 provider_options,
             )
             .await?;
@@ -2240,13 +2349,14 @@ where
     let mut subscription = client.subscribe(ready_event_filters()).await?;
 
     let pane_id = client
-        .run_with_options(
+        .run_with_tags(
             parent_pane_id,
             extra_args,
             start_directory,
             env,
             account,
             backend,
+            tags,
             provider_options,
         )
         .await?;
@@ -2383,6 +2493,7 @@ pub async fn execute_fork<R, W>(
     extra_args: Vec<String>,
     no_wait: bool,
     ready_timeout_secs: u64,
+    tags: Vec<String>,
     provider_options: Option<serde_json::Value>,
 ) -> Result<(), Error>
 where
@@ -2391,11 +2502,12 @@ where
 {
     if no_wait {
         let (pane_id, _session_id) = client
-            .fork_with_options(
+            .fork_with_tags(
                 source_pane_id,
                 start_directory,
                 env,
                 extra_args,
+                tags,
                 provider_options,
             )
             .await?;
@@ -2406,11 +2518,12 @@ where
     let mut subscription = client.subscribe(ready_event_filters()).await?;
 
     let (pane_id, _session_id) = client
-        .fork_with_options(
+        .fork_with_tags(
             source_pane_id,
             start_directory,
             env,
             extra_args,
+            tags,
             provider_options,
         )
         .await?;
@@ -2421,6 +2534,7 @@ where
 /// Interactive counterpart of `execute_fork`, mirroring `execute_run_interactive`:
 /// fork without waiting for readiness, then hand off to the viewer command with
 /// its `{pane_id}` placeholder replaced by the new pane id.
+#[allow(clippy::too_many_arguments)] // mirrors the fork CLI flags
 pub async fn execute_fork_interactive<R, W>(
     client: &mut Client<R, W>,
     source_pane_id: String,
@@ -2428,6 +2542,7 @@ pub async fn execute_fork_interactive<R, W>(
     env: Vec<(String, String)>,
     extra_args: Vec<String>,
     viewer: &InteractiveRun,
+    tags: Vec<String>,
     provider_options: Option<serde_json::Value>,
 ) -> Result<(), Error>
 where
@@ -2435,11 +2550,12 @@ where
     W: tokio::io::AsyncWrite + Unpin,
 {
     let (pane_id, _session_id) = client
-        .fork_with_options(
+        .fork_with_tags(
             source_pane_id,
             start_directory,
             env,
             extra_args,
+            tags,
             provider_options,
         )
         .await?;
@@ -2466,6 +2582,7 @@ pub async fn execute_run_interactive<R, W>(
     account: Option<String>,
     backend: Option<libslop::Backend>,
     viewer: &InteractiveRun,
+    tags: Vec<String>,
     provider_options: Option<serde_json::Value>,
 ) -> Result<(), Error>
 where
@@ -2473,13 +2590,14 @@ where
     W: tokio::io::AsyncWrite + Unpin,
 {
     let pane_id = client
-        .run_with_options(
+        .run_with_tags(
             parent_pane_id,
             extra_args,
             start_directory,
             env,
             account,
             backend,
+            tags,
             provider_options,
         )
         .await?;
@@ -2637,6 +2755,7 @@ where
             }
         }
         CommonCommand::Run {
+            tags,
             provider_options,
             extra_args,
             start_directory,
@@ -2691,6 +2810,7 @@ where
                     account,
                     backend,
                     viewer,
+                    tags,
                     provider_options,
                 )
                 .await?;
@@ -2705,12 +2825,14 @@ where
                     backend,
                     no_wait,
                     ready_timeout,
+                    tags,
                     provider_options,
                 )
                 .await?;
             }
         }
         CommonCommand::Fork {
+            tags,
             provider_options,
             pane_id,
             start_directory,
@@ -2749,6 +2871,7 @@ where
                     env,
                     extra_args,
                     viewer,
+                    tags,
                     provider_options,
                 )
                 .await?;
@@ -2761,6 +2884,7 @@ where
                     extra_args,
                     no_wait,
                     ready_timeout,
+                    tags,
                     provider_options,
                 )
                 .await?;
@@ -2869,8 +2993,8 @@ where
             let count = client.backup().await?;
             println!("backed up {} pane(s)", count);
         }
-        CommonCommand::Restore => {
-            let restored = client.restore().await?;
+        CommonCommand::Restore { tags } => {
+            let restored = client.restore_with_tags(tags).await?;
             println!("restored {} pane(s)", restored);
         }
         CommonCommand::Graveyard { boot, limit, json } => {
@@ -2885,6 +3009,7 @@ where
             }
         }
         CommonCommand::Revive {
+            tags,
             provider_options,
             target,
             boot,
@@ -2893,7 +3018,7 @@ where
         } => {
             let env = build_cli_env(&env_files, &envs)?;
             let (pane_id, _grave_id) = client
-                .revive_with_options(target, boot, env, provider_options)
+                .revive_with_tags(target, boot, env, tags, provider_options)
                 .await?;
             println!("{}", pane_id);
         }
@@ -3076,6 +3201,7 @@ mod tests {
             local: false,
         };
         let run = CommonCommand::Run {
+            tags: Vec::new(),
             provider_options: None,
             start_directory: Some(std::path::PathBuf::from(".")),
             envs: vec![],

@@ -807,7 +807,7 @@ Output as a JSON array (one object per pane) instead of the default table:
 slopctl ps --json
 ```
 
-### `slopctl run [--backend KIND] [--no-wait] [-i] [--ready-timeout SECS] [-a NAME] [-c DIR] [-e KEY=VALUE]... [--env-file PATH]... [-- EXTRA_ARGS...]`
+### `slopctl run [--tag TAG]... [--backend KIND] [--no-wait] [-i] [--ready-timeout SECS] [-a NAME] [-c DIR] [-e KEY=VALUE]... [--env-file PATH]... [-- EXTRA_ARGS...]`
 
 Open a new agent pane in the slopd tmux session. Prints the new pane's ID on
 stdout. The window is created in the **background** (`tmux new-window -d`), so
@@ -884,7 +884,7 @@ interactive_type = "forking"
 
 `--interactive` attaches the local terminal to slopd's tmux session.
 
-### `slopctl fork [PANE_ID] [--no-wait] [-i] [--ready-timeout SECS] [-c DIR] [-e KEY=VALUE]... [--env-file PATH]... [-- EXTRA_ARGS...]`
+### `slopctl fork [--tag TAG]... [PANE_ID] [--no-wait] [-i] [--ready-timeout SECS] [-c DIR] [-e KEY=VALUE]... [--env-file PATH]... [-- EXTRA_ARGS...]`
 
 Open a new pane whose agent session **starts as a copy** of `PANE_ID`'s conversation and then diverges independently. The source pane keeps running, untouched — the two share history up to the fork point and nothing after it. The fork inherits the source's account, backend, and (by default) working directory. Prints the new pane id, and — like `run` — waits for it to become ready unless `--no-wait` is given.
 
@@ -999,7 +999,7 @@ slopctl backup
 # backed up 3 pane(s)
 ```
 
-### `slopctl restore`
+### `slopctl restore [--tag TAG]...`
 
 Re-spawn panes from the pending or latest checkpoint, regardless of `[backup]
 auto_restore`. Sessions already running are skipped, so this is safe against a
@@ -1027,7 +1027,7 @@ slopctl graveyard
 slopctl graveyard --boot -1 --json
 ```
 
-### `slopctl revive [GRAVE_ID|PANE_ID] [--boot N] [-e KEY=VALUE]... [--env-file PATH]...`
+### `slopctl revive [--tag TAG]... [GRAVE_ID|PANE_ID] [--boot N] [-e KEY=VALUE]... [--env-file PATH]...`
 
 Resume the backend session captured by a graveyard record and print its new tmux
 pane ID. A unique grave-ID prefix is accepted; with no target, the newest
@@ -1183,6 +1183,31 @@ Remove a tag from a pane.
 ```bash
 slopctl untag %1 prod
 ```
+
+### Tags at creation
+
+Creation and recovery commands accept repeatable `--tag TAG` flags:
+
+```sh
+slopctl run --tag project-a --tag worker
+slopctl fork %1 --tag project-a --tag review
+slopctl revive %1 --tag recovered
+slopctl restore --tag restored
+```
+
+Tags use ASCII letters, digits, underscores, and hyphens. Invalid names are
+rejected before launching anything. Duplicate tags have no additional effect.
+Run and fork apply the tags explicitly supplied; fork does not copy the source's
+tags. Revive retains saved tags and adds the supplied tags, including when the
+session is already open. Restore adds tags only to panes it newly restores;
+already-running sessions are skipped. Omitting tags preserves existing behavior.
+The Android start, fork, revive, and restore dialogs expose the same additions.
+
+The control protocol accepts an optional `tags` array on `Run`, `Fork`, `Revive`,
+and `Restore`. Rust clients can use `run_with_tags`, `fork_with_tags`,
+`fork_to_account_with_tags`, `revive_with_tags`, and `restore_with_tags`; existing
+client methods remain available. Provider panes use the existing provider tag
+capability and slopd tag overlay.
 
 ### `slopctl tags [PANE_ID]`
 
@@ -1792,6 +1817,12 @@ The adapter advertises and implements the vendor-neutral `_session/steering`
 extension. It routes steering text into the existing pane while the original
 ACP turn remains in flight, instead of opening a second session.
 
+Pass repeatable `slopd-acp --tag TAG` flags to tag every pane the adapter creates
+or recovers. ACP clients can also supply per-session tags on `session/new` and
+`session/resume` through `"_meta": {"slopd": {"tags": ["project-a", "worker"]}}`.
+These additions retain existing session tags and follow the session through
+recovery and account failover.
+
 Every adapter-created pane receives durable `acp` session and cwd tags. ACP
 session IDs have the form `slopd:<uuid>` and do not depend on tmux pane IDs. At
 startup, the adapter reconstructs its session catalog from tagged live panes
@@ -1860,6 +1891,13 @@ message blocks.
 ---
 
 ## MCP supervisor
+
+Agent creation and recovery tools accept `tags: ["project-a", "worker"]` and a
+single-tag shorthand `tag: "project-a"`. Both can be supplied and are combined.
+This applies to `start_new_agent`, `fork_agent`, `recover_agent`, `create_pane`,
+`fork_pane`, and `revive_pane`. `ask_or_tell_agent` accepts `tags` with
+`new_agent: true`; its existing `tag` parameter also remains a selection filter
+when choosing an agent. MCP ownership tags are retained alongside caller tags.
 
 `slopd-mcp` is a [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-03-26/basic/transports#streamable-http)
 [MCP](https://modelcontextprotocol.io) server. It is a **supervisor**, not a

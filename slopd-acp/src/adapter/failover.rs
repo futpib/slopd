@@ -94,7 +94,7 @@ impl Adapter {
         if tokio::time::Instant::now() >= deadline {
             return Err("turn timed out before account failover".into());
         }
-        let (cwd, start_directory, resumable) = {
+        let (cwd, start_directory, resumable, tags) = {
             let sessions = self.sessions.lock().await;
             let session = sessions
                 .get(session_id)
@@ -103,6 +103,7 @@ impl Adapter {
                 session.cwd.to_string_lossy().into_owned(),
                 session.start_directory.clone(),
                 session.system_prompt_delivered,
+                session.tags.clone(),
             )
         };
         // Cancels any scheduled retry on the depleted process before importing
@@ -121,19 +122,21 @@ impl Adapter {
         // the replacement can be explicitly cleaned up instead of orphaned.
         let (pane_id, native_id) = if resumable {
             let (pane, native) = client
-                .fork_to_account(
+                .fork_to_account_with_tags(
                     lease.pane_id.clone(),
                     Some(start_directory),
                     self.config.env.clone(),
                     self.config.extra_args.clone(),
                     Some(account.into()),
+                    tags.clone(),
+                    None,
                 )
                 .await
                 .map_err(|e| e.to_string())?;
             (pane, Some(native))
         } else {
             let started = self
-                .start_pane(start_directory, None, Some(account))
+                .start_pane(start_directory, None, Some(account), tags)
                 .await?;
             (started.pane_id, started.native_session_id)
         };

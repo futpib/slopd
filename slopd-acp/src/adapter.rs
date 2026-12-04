@@ -38,6 +38,7 @@ pub enum SystemPromptMode {
 
 #[derive(Clone)]
 pub struct Config {
+    pub tags: Vec<String>,
     pub transport: Transport,
     pub account: Option<String>,
     pub account_pool: Option<String>,
@@ -70,6 +71,7 @@ pub struct Adapter {
 }
 
 struct Session {
+    tags: Vec<String>,
     account: Option<String>,
     pane_id: Option<String>,
     grave_id: Option<String>,
@@ -130,6 +132,8 @@ struct InitializeParams {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SessionNewParams {
+    #[serde(default, rename = "_meta")]
+    meta: Value,
     cwd: String,
     #[serde(default)]
     mcp_servers: Vec<Value>,
@@ -153,6 +157,8 @@ struct SessionCancelParams {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SessionResumeParams {
+    #[serde(default, rename = "_meta")]
+    meta: Value,
     session_id: String,
     cwd: String,
     #[serde(default)]
@@ -293,6 +299,7 @@ impl Adapter {
                 .clone()
                 .unwrap_or_else(|| cwd.clone());
             recovered.entry(session_id).or_insert_with(|| Session {
+                tags: session_user_tags(&grave.pane.tags),
                 account: Some(grave.pane.account),
                 pane_id: None,
                 grave_id: Some(grave.grave_id),
@@ -356,6 +363,7 @@ impl Adapter {
             recovered.insert(
                 session_id,
                 Session {
+                    tags: session_user_tags(&pane.tags),
                     account: Some(pane.account),
                     pane_id: Some(pane.pane_id),
                     grave_id: None,
@@ -551,6 +559,7 @@ impl Adapter {
             sessions
                 .entry(session_id.clone())
                 .and_modify(|session| {
+                    session.tags = session_user_tags(&pane.tags);
                     session.pane_id = Some(pane.pane_id.clone());
                     session.grave_id = None;
                     session.backend = Some(pane.backend);
@@ -560,6 +569,7 @@ impl Adapter {
                     session.last_used = touched;
                 })
                 .or_insert_with(|| Session {
+                    tags: session_user_tags(&pane.tags),
                     account: Some(pane.account.clone()),
                     pane_id: Some(pane.pane_id.clone()),
                     grave_id: None,
@@ -784,6 +794,10 @@ impl Adapter {
                 return reject(sender, id, format!("session/new: invalid params: {error}")).await;
             }
         };
+        let tags = match session_request_tags(&params.meta, &self.config.tags) {
+            Ok(tags) => tags,
+            Err(error) => return reject(sender, id, error).await,
+        };
         if params.cwd.is_empty() || !Path::new(&params.cwd).is_absolute() {
             return reject(
                 sender,
@@ -838,7 +852,10 @@ impl Adapter {
         if let Err(error) = self.make_live_pane_room().await {
             return server_error(sender, id, format!("session/new: {error}")).await;
         }
-        let started = match self.start_pane(start_directory.clone(), None, None).await {
+        let started = match self
+            .start_pane(start_directory.clone(), None, None, tags.clone())
+            .await
+        {
             Ok(started) => started,
             Err(error) => return server_error(sender, id, error).await,
         };
@@ -859,6 +876,7 @@ impl Adapter {
         sessions.insert(
             session_id.clone(),
             Session {
+                tags,
                 account: Some(started.account),
                 pane_id: Some(started.pane_id),
                 grave_id: None,
@@ -892,6 +910,10 @@ impl Adapter {
                 .await;
             }
         };
+        let tags = match session_request_tags(&params.meta, &self.config.tags) {
+            Ok(tags) => tags,
+            Err(error) => return reject(sender, id, error).await,
+        };
         if let Err(error) =
             validate_session_cwd_and_mcp("session/resume", &params.cwd, &params.mcp_servers)
         {
@@ -919,7 +941,32 @@ impl Adapter {
         if let Err(error) = self.ensure_session_resident(&params.session_id).await {
             return server_error(sender, id, format!("session/resume: {error}")).await;
         }
+        let pane_id = self
+            .sessions
+            .lock()
+            .await
+            .get(&params.session_id)
+            .and_then(|session| session.pane_id.clone());
+        if let Some(pane_id) = pane_id {
+            let result = async {
+                let mut client = self.config.transport.connect().await?;
+                for tag in &tags {
+                    client
+                        .tag(pane_id.clone(), tag.clone())
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+                Ok::<(), String>(())
+            }
+            .await;
+            if let Err(error) = result {
+                return server_error(sender, id, error).await;
+            }
+        }
         if let Some(session) = self.sessions.lock().await.get_mut(&params.session_id) {
+            session.tags.extend(tags);
+            session.tags.sort();
+            session.tags.dedup();
             session.last_used = self.next_activity_id.fetch_add(1, Ordering::Relaxed);
             session.last_touched_at = unix_now();
         }
@@ -1510,7 +1557,11 @@ impl Adapter {
         start_directory: PathBuf,
         native_session_id: Option<&str>,
         account: Option<&str>,
+        mut tags: Vec<String>,
     ) -> Result<StartedPane, String> {
+        tags.extend(self.config.tags.clone());
+        tags.sort();
+        tags.dedup();
         let mut client = self.config.transport.connect().await?;
         let account = if let Some(account) = account {
             Some(account.to_string())
@@ -1540,13 +1591,15 @@ impl Adapter {
             .await
             .map_err(|error| error.to_string())?;
         let pane_id = client
-            .run(
+            .run_with_tags(
                 None,
                 launch_args(&self.config.extra_args, native_session_id),
                 Some(start_directory),
                 self.config.env.clone(),
                 account,
                 self.config.backend,
+                tags,
+                None,
             )
             .await
             .map_err(|error| error.to_string())?;
@@ -1614,10 +1667,21 @@ impl Adapter {
         })
     }
 
-    async fn revive_pane(&self, grave_id: &str) -> Result<StartedPane, String> {
+    async fn revive_pane(
+        &self,
+        grave_id: &str,
+        mut tags: Vec<String>,
+    ) -> Result<StartedPane, String> {
+        tags.extend(self.config.tags.clone());
         let mut client = self.config.transport.connect().await?;
         let (pane_id, _) = client
-            .revive(Some(grave_id.to_string()), None, self.config.env.clone())
+            .revive_with_tags(
+                Some(grave_id.to_string()),
+                None,
+                self.config.env.clone(),
+                tags,
+                None,
+            )
             .await
             .map_err(|error| error.to_string())?;
         drop(client);
@@ -1798,6 +1862,7 @@ impl Adapter {
             return;
         };
         if let Some(session) = self.sessions.lock().await.get_mut(session_id) {
+            session.tags = session_user_tags(&grave.pane.tags);
             session.grave_id = Some(grave.grave_id);
             session.account = Some(grave.pane.account);
             if grave.pane.session_id.is_some() {
@@ -1821,7 +1886,7 @@ impl Adapter {
             let panes = client.ps().await.map_err(|error| error.to_string())?;
             self.reconcile_live_sessions(&panes).await;
         }
-        let (start_directory, cwd, native_session_id, grave_id, account) = {
+        let (start_directory, cwd, native_session_id, grave_id, account, tags) = {
             let sessions = self.sessions.lock().await;
             let session = sessions
                 .get(session_id)
@@ -1838,12 +1903,13 @@ impl Adapter {
                 session.native_session_id.clone(),
                 session.grave_id.clone(),
                 session.account.clone(),
+                session.tags.clone(),
             )
         };
 
         self.make_live_pane_room().await?;
         let (started, resumed) = if let Some(grave_id) = grave_id.as_deref() {
-            match self.revive_pane(grave_id).await {
+            match self.revive_pane(grave_id, tags.clone()).await {
                 Ok(started) => (started, true),
                 Err(error) => {
                     tracing::warn!(
@@ -1856,6 +1922,7 @@ impl Adapter {
                             start_directory,
                             native_session_id.as_deref(),
                             account.as_deref(),
+                            tags.clone(),
                         )
                         .await?,
                         native_session_id.is_some(),
@@ -1868,6 +1935,7 @@ impl Adapter {
                     start_directory,
                     native_session_id.as_deref(),
                     account.as_deref(),
+                    tags.clone(),
                 )
                 .await?,
                 native_session_id.is_some(),
@@ -2634,6 +2702,42 @@ fn session_tag(session_id: &str) -> String {
 
 fn cwd_tag(cwd: &str) -> String {
     format!("{ACP_CWD_TAG_PREFIX}{}", hex_encode(cwd.as_bytes()))
+}
+
+fn session_user_tags(tags: &[String]) -> Vec<String> {
+    tags.iter()
+        .filter(|tag| {
+            !matches!(
+                tag.as_str(),
+                ACP_TAG | ACP_RESUMABLE_TAG | ACP_DELETED_TAG | ACP_POOL_TAG
+            ) && ![
+                ACP_SESSION_TAG_PREFIX,
+                ACP_CWD_TAG_PREFIX,
+                ACP_SCOPE_TAG_PREFIX,
+                ACP_OWNER_TAG_PREFIX,
+                failover::GENERATION_TAG,
+                "slop-lease-",
+            ]
+            .iter()
+            .any(|prefix| tag.starts_with(prefix))
+        })
+        .cloned()
+        .collect()
+}
+
+fn session_request_tags(meta: &Value, defaults: &[String]) -> Result<Vec<String>, String> {
+    let mut tags = defaults.to_vec();
+    if let Some(value) = meta.pointer("/slopd/tags") {
+        let supplied: Vec<String> = serde_json::from_value(value.clone())
+            .map_err(|error| format!("_meta.slopd.tags must be an array of tag names: {error}"))?;
+        tags.extend(supplied);
+    }
+    for tag in &tags {
+        libslop::tag_option_name(tag)?;
+    }
+    tags.sort();
+    tags.dedup();
+    Ok(tags)
 }
 
 fn tagged_session_id(tags: &[String]) -> Option<String> {

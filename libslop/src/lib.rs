@@ -3535,6 +3535,9 @@ pub enum RequestBody {
         exclude: Vec<String>,
     },
     Run {
+        /// Tags to add to the resulting pane; existing tags are retained.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tags: Vec<String>,
         /// Opaque options for this provider operation; ignored for local panes.
         #[serde(
             default,
@@ -3574,6 +3577,9 @@ pub enum RequestBody {
     /// --session-id <new>`; for opencode it calls the source server's
     /// `POST /session/:id/fork` and spawns a pane bound to the returned id.
     Fork {
+        /// Tags to add to the resulting pane; existing tags are retained.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tags: Vec<String>,
         /// Opaque options for this provider operation; ignored for local panes.
         #[serde(
             default,
@@ -3709,7 +3715,11 @@ pub enum RequestBody {
     /// Re-spawn panes from the pending/latest checkpoint (manual `slopctl restore`),
     /// independent of `auto_restore`. Sessions already running are skipped, so
     /// this is safe to run against a live daemon.
-    Restore,
+    Restore {
+        /// Additional tags for newly restored panes.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tags: Vec<String>,
+    },
     /// List panes recorded in the durable lifecycle graveyard. `boot` uses
     /// journal-style relative generation numbers: 0 is the current tmux
     /// session generation, -1 the previous one, and so on. Omit it to search
@@ -3733,6 +3743,9 @@ pub enum RequestBody {
     /// ids across tmux session generations. `env` is applied only if a new pane
     /// must be spawned.
     Revive {
+        /// Tags to add to the resulting pane; existing tags are retained.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tags: Vec<String>,
         /// Opaque options for this provider operation; ignored for local panes.
         #[serde(
             default,

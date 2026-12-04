@@ -163,6 +163,15 @@ fn initialize(harness: &mut Harness) {
 }
 
 fn new_session(harness: &mut Harness, cwd: &std::path::Path, system_prompt: &str) -> String {
+    new_session_with_tags(harness, cwd, system_prompt, &[])
+}
+
+fn new_session_with_tags(
+    harness: &mut Harness,
+    cwd: &std::path::Path,
+    system_prompt: &str,
+    tags: &[&str],
+) -> String {
     let mut notifications = Vec::new();
     harness.send(json!({
         "jsonrpc": "2.0",
@@ -173,7 +182,8 @@ fn new_session(harness: &mut Harness, cwd: &std::path::Path, system_prompt: &str
             "mcpServers": [],
             "systemPrompt": system_prompt,
             "_meta": {
-                "sessionTitle": "slopd ACP integration test"
+                "sessionTitle": "slopd ACP integration test",
+                "slopd": {"tags": tags}
             }
         },
     }));
@@ -1252,9 +1262,14 @@ fn closed_session_is_listed_and_revived_from_the_graveyard() {
     ));
 
     let _daemon = Daemon(Some(env.spawn_slopd()));
-    let mut harness = Harness::spawn(&env.socket_path(), &["--account", "acp-codex"]);
+    let mut harness = Harness::spawn(
+        &env.socket_path(),
+        &["--account", "acp-codex", "--tag", "adapter-tag"],
+    );
     initialize(&mut harness);
-    let session_id = new_session(&mut harness, env.config_dir.path(), "");
+    let session_id = new_session_with_tags(&mut harness, env.config_dir.path(), "", &["project-a"]);
+    assert!(panes(&env)[0].tags.contains(&"project-a".into()));
+    assert!(panes(&env)[0].tags.contains(&"adapter-tag".into()));
     let original_pane = session_pane_id(&env, &session_id);
     let (completed, _) = prompt(&mut harness, 3, &session_id, "GRAVEYARD_CONTEXT_CANARY");
     assert_eq!(completed["result"]["stopReason"], "end_turn");
@@ -1276,7 +1291,10 @@ fn closed_session_is_listed_and_revived_from_the_graveyard() {
     );
     drop(harness);
 
-    let mut replacement = Harness::spawn(&env.socket_path(), &["--account", "acp-codex"]);
+    let mut replacement = Harness::spawn(
+        &env.socket_path(),
+        &["--account", "acp-codex", "--tag", "adapter-tag"],
+    );
     initialize(&mut replacement);
     assert!(
         list_sessions(&mut replacement, 6)
@@ -1289,11 +1307,28 @@ fn closed_session_is_listed_and_revived_from_the_graveyard() {
     assert!(resumed.get("error").is_none(), "resume failed: {resumed}");
     let revived = panes(&env);
     assert_eq!(revived.len(), 1);
+    assert!(revived[0].tags.contains(&"project-a".into()));
+    assert!(revived[0].tags.contains(&"adapter-tag".into()));
     assert_ne!(revived[0].pane_id, original_pane);
     assert_eq!(
         revived[0].session_id.as_deref(),
         Some(native_session.as_str())
     );
+
+    replacement.send(json!({
+        "jsonrpc":"2.0", "id":70, "method":"session/resume",
+        "params":{"sessionId":session_id, "cwd":env.config_dir.path(), "mcpServers":[], "_meta":{"slopd":{"tags":["resumed-tag"]}}}
+    }));
+    let tagged = replacement.response(70, &mut Vec::new());
+    assert!(tagged.get("error").is_none(), "{tagged}");
+    assert!(panes(&env)[0].tags.contains(&"resumed-tag".into()));
+    replacement.send(json!({
+        "jsonrpc":"2.0", "id":71, "method":"session/new",
+        "params":{"cwd":env.config_dir.path(), "mcpServers":[], "_meta":{"slopd":{"tags":["invalid tag"]}}}
+    }));
+    let rejected = replacement.response(71, &mut Vec::new());
+    assert!(rejected.get("error").is_some(), "{rejected}");
+    assert_eq!(panes(&env).len(), 1);
 
     let (continued, notifications) = prompt(
         &mut replacement,
@@ -1314,7 +1349,10 @@ fn closed_session_is_listed_and_revived_from_the_graveyard() {
     );
     drop(replacement);
 
-    let mut restarted = Harness::spawn(&env.socket_path(), &["--account", "acp-codex"]);
+    let mut restarted = Harness::spawn(
+        &env.socket_path(),
+        &["--account", "acp-codex", "--tag", "adapter-tag"],
+    );
     initialize(&mut restarted);
     assert!(
         list_sessions(&mut restarted, 11)

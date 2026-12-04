@@ -425,7 +425,7 @@ provider = "vm"
         &session,
         5,
         "start_new_agent",
-        json!({ "account": "vm", "prompt": "Investigate DEE-99", "provider_options": {"custom": [1, null, true]} }),
+        json!({ "account": "vm", "prompt": "Investigate DEE-99", "tag":"project-a", "tags":["worker"], "provider_options": {"custom": [1, null, true]} }),
     )
     .await;
     let start_id = start_pending["request_id"].as_str().unwrap();
@@ -446,6 +446,19 @@ provider = "vm"
         started_overview["panes"][0]
             .get("provider_attributes")
             .is_none()
+    );
+
+    assert!(
+        started_overview["panes"][0]["tags"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("project-a"))
+    );
+    assert!(
+        started_overview["panes"][0]["tags"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("worker"))
     );
 
     // fork_agent forks vm:aab-1428 and sends prompt.

@@ -40,11 +40,22 @@ fn account_pool_journey(backend: &str, mock_name: &str) {
     let mut daemon = Daemon(Some(env.spawn_slopd()));
     let mut harness = Harness::spawn(&env.socket_path(), &["--account-pool", "work"]);
     initialize(&mut harness);
-    let session = new_session(&mut harness, env.config_dir.path(), "SYSTEM_HISTORY_CANARY");
+    let session = new_session_with_tags(
+        &mut harness,
+        env.config_dir.path(),
+        "SYSTEM_HISTORY_CANARY",
+        &["project-a"],
+    );
     let (first, _) = prompt(&mut harness, 3, &session, "COMPLETED_WORK_CANARY");
     assert_eq!(first["result"]["stopReason"], "end_turn", "{first}");
     let original = env.slopctl(&["ps", "--json"]);
     let original: Value = serde_json::from_slice(&original.stdout).unwrap();
+    assert!(
+        original[0]["tags"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("project-a"))
+    );
     let source_path = original[0]["transcript_path"].as_str().unwrap();
     let mut history = std::fs::OpenOptions::new()
         .append(true)
@@ -82,6 +93,12 @@ fn account_pool_journey(backend: &str, mock_name: &str) {
     let panes: Value = serde_json::from_slice(&env.slopctl(&["ps", "--json"]).stdout).unwrap();
     assert_eq!(panes.as_array().unwrap().len(), 1, "{panes}");
     assert_eq!(panes[0]["account"], "spare");
+    assert!(
+        panes[0]["tags"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("project-a"))
+    );
     assert_ne!(panes[0]["pane_id"], original[0]["pane_id"]);
     let transcript =
         std::fs::read_to_string(panes[0]["transcript_path"].as_str().unwrap()).unwrap();

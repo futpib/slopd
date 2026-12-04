@@ -368,6 +368,27 @@ fn tool(name: &'static str, description: &'static str, mut input_schema: Value) 
             "description": "Optional provider-defined JSON passed unchanged as options for this operation. The provider validates or ignores it; local panes ignore it. On start/fork tools it applies to creation only, not the initial prompt. ask_or_tell_agent applies it to start if creating, otherwise send."
         });
     }
+    if matches!(
+        name,
+        "start_new_agent"
+            | "fork_agent"
+            | "recover_agent"
+            | "ask_or_tell_agent"
+            | "create_pane"
+            | "fork_pane"
+            | "revive_pane"
+    ) {
+        input_schema["properties"]["tags"] = json!({
+            "type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9_-]+$"},
+            "description": "Tags to add to the resulting pane, retaining existing tags. For ask_or_tell_agent, requires new_agent=true."
+        });
+        if name != "ask_or_tell_agent" {
+            input_schema["properties"]["tag"] = json!({
+                "type": "string", "pattern": "^[A-Za-z0-9_-]+$",
+                "description": "A single tag to add; combines with tags when both are supplied."
+            });
+        }
+    }
     let (title, read_only, destructive, idempotent) = metadata(name);
     Tool::new(name, description, schema(input_schema))
         .with_title(title)

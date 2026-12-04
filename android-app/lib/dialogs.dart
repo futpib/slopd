@@ -6,6 +6,7 @@ Future<LaunchOptions?> showLaunchDialog(
   BuildContext context, {
   bool fork = false,
 }) async {
+  final tags = TextEditingController();
   final directory = TextEditingController();
   final account = TextEditingController();
   final environment = TextEditingController();
@@ -59,6 +60,17 @@ Future<LaunchOptions?> showLaunchDialog(
                   onChanged: (value) => setDialogState(() => backend = value),
                 ),
               ],
+              const SizedBox(height: 16),
+              TextField(
+                controller: tags,
+                minLines: 1,
+                maxLines: 4,
+                autocorrect: false,
+                decoration: const InputDecoration(
+                  labelText: 'Additional tags (one per line)',
+                  helperText: 'Letters, numbers, underscore, and hyphen',
+                ),
+              ),
               const SizedBox(height: 8),
               ExpansionTile(
                 tilePadding: EdgeInsets.zero,
@@ -133,6 +145,15 @@ Future<LaunchOptions?> showLaunchDialog(
           FilledButton(
             onPressed: () {
               final readyTimeout = int.tryParse(timeout.text.trim());
+              final tagNames = nonEmptyLines(tags.text).toSet().toList();
+              if (tagNames.any(
+                (tag) => !RegExp(r'^[A-Za-z0-9_-]+$').hasMatch(tag),
+              )) {
+                setDialogState(
+                  () => validation = 'One or more tags are invalid.',
+                );
+                return;
+              }
               final env = nonEmptyLines(environment.text);
               if (!noWait && (readyTimeout == null || readyTimeout < 1)) {
                 setDialogState(
@@ -149,6 +170,7 @@ Future<LaunchOptions?> showLaunchDialog(
               Navigator.pop(
                 context,
                 LaunchOptions(
+                  tags: tagNames,
                   directory: directory.text.trim(),
                   account: account.text.trim(),
                   backend: backend,
@@ -166,6 +188,7 @@ Future<LaunchOptions?> showLaunchDialog(
       ),
     ),
   );
+  tags.dispose();
   directory.dispose();
   account.dispose();
   environment.dispose();

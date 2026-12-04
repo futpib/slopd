@@ -8,6 +8,7 @@ import 'dialogs.dart';
 import 'events_page.dart';
 import 'graveyard_page.dart';
 import 'models.dart';
+import 'operations.dart';
 import 'pane_page.dart';
 import 'ui.dart';
 
@@ -301,27 +302,67 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
   Future<void> backup() async => _mutation(['backup']);
 
   Future<void> restore() async {
-    final confirmed = await showDialog<bool>(
+    final tags = TextEditingController();
+    String? validation;
+    final selectedTags = await showDialog<List<String>>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Restore checkpoint?'),
-        content: const Text(
-          'Sessions already running are skipped. Missing retained sessions are re-spawned.',
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('Restore checkpoint?'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                'Sessions already running are skipped. Missing retained sessions are re-spawned.',
+              ),
+              const SizedBox(height: 16),
+              TextField(
+                controller: tags,
+                minLines: 1,
+                maxLines: 4,
+                autocorrect: false,
+                decoration: const InputDecoration(
+                  labelText: 'Additional tags (one per line)',
+                  helperText: 'Letters, numbers, underscore, and hyphen',
+                ),
+              ),
+              if (validation != null)
+                Text(
+                  validation!,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () {
+                final tagNames = nonEmptyLines(tags.text).toSet().toList();
+                if (tagNames.any(
+                  (tag) => !RegExp(r'^[A-Za-z0-9_-]+$').hasMatch(tag),
+                )) {
+                  setDialogState(
+                    () => validation = 'One or more tags are invalid.',
+                  );
+                  return;
+                }
+                Navigator.pop(context, tagNames);
+              },
+              child: const Text('Restore'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('Restore'),
-          ),
-        ],
       ),
     );
-    if (confirmed == true) {
-      await _mutation(['restore'], timeout: const Duration(seconds: 90));
+    tags.dispose();
+    if (selectedTags != null) {
+      await _mutation([
+        'restore',
+        for (final tag in selectedTags) ...['--tag', tag],
+      ], timeout: const Duration(seconds: 90));
     }
   }
 
