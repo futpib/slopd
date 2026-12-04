@@ -5,7 +5,8 @@
 Run several AI agents on your machine, keep their conversations around,
 and pick up their work from a terminal, another agent, or a connected app.
 
-**slopd** manages Claude Code, Codex, OpenCode, and Grok Build in
+**slopd** manages Claude Code, Codex, OpenCode, Grok Build, and
+Antigravity CLI (`agy`) in
 [tmux](https://github.com/tmux/tmux). Each session remains an interactive
 terminal you can attach to, while `slopctl` and the ACP and MCP adapters let
 you inspect and control it programmatically. The slop Android app provides remote
@@ -80,7 +81,8 @@ The Android client connected to an isolated demo slopd instance:
 After [installing slopd](#installation) and [starting the daemon](#running-the-daemon),
 run these commands on the host where the agents will work. Replace
 `~/code/my-project` with an existing project directory. This example uses
-Codex; the same commands work with the other supported backends.
+Codex; see [Multi-backend support](#multi-backend-support) for the other
+backends and their limitations.
 
 Start an agent and give it a task:
 
@@ -140,29 +142,30 @@ interface across the supported backends. `slopctl` is its command-line client;
 `slopd-acp` and `slopd-mcp` connect other applications to managed sessions.
 
 ```
-┌───────────────────────────────────────────────────────────┐
-│                           tmux                            │
-│  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐    │
-│  │ claude … │ │opencode …│ │ codex …  │ │  grok …  │    │
-│  │ pane %1  │ │ pane %2  │ │ pane %3  │ │ pane %4  │    │
-│  └────┬─────┘ └────┬─────┘ └────┬─────┘ └────┬─────┘    │
-│       │ hooks / transcript / HTTP / ACP       │          │
-└───────┼────────────┼────────────┼─────────────┼──────────┘
-        └────────────┴──────▼─────┴─────────────┘
-                     slopd (daemon)
-                  $XDG_RUNTIME_DIR/slopd/slopd.sock
-                           │
-                    slopctl (CLI client)
+┌────────────────────────────────────────────────────────────────────┐
+│                                tmux                                │
+│  ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐  │
+│  │ claude … │ │opencode …│ │ codex …  │ │  grok …  │ │  agy …   │  │
+│  │ pane %1  │ │ pane %2  │ │ pane %3  │ │ pane %4  │ │ pane %5  │  │
+│  └────┬─────┘ └────┬─────┘ └────┬─────┘ └────┬─────┘ └────┬─────┘  │
+│       │            │            │            │            │        │
+└───────┼────────────┼────────────┼────────────┼────────────┼────────┘
+        └────────────┴────────────▼────────────┴────────────┘
+                   hooks / transcript / HTTP / ACP
+                           slopd (daemon)
+                 $XDG_RUNTIME_DIR/slopd/slopd.sock
+                                  │
+                         slopctl (CLI client)
 ```
 
 - **slopd** listens on a Unix domain socket and accepts JSON-RPC requests.
 - Each agent process runs in its own pane inside a dedicated `slopd` tmux session.
-- Claude Code, Codex, and Grok Build report lifecycle events through injected
-  hooks; OpenCode is observed and controlled through each pane's local server
-  API. Grok additionally exposes a pane-private leader socket that
+- Claude Code, Codex, Grok Build, and agy report lifecycle events through
+  injected hooks; OpenCode is observed and controlled through each pane's local
+  server API. Grok additionally exposes a pane-private leader socket that
   slopd joins through ACP when its sandbox policy permits leader mode.
 - Clients see one normalized state, lifecycle, and transcript event stream across
-  all four backends.
+  all supported backends.
 
 ---
 
@@ -170,8 +173,8 @@ interface across the supported backends. `slopctl` is its command-line client;
 
 - **Rust** (2024 edition) — to build from source
 - **tmux** — must be in `PATH`
-- At least one supported agent CLI — `claude`, `opencode`, `codex`, or `grok` — on
-  slopd's `PATH`, unless configured with an explicit executable path
+- At least one supported agent CLI — `claude`, `opencode`, `codex`, `grok`, or
+  `agy` — on slopd's `PATH`, unless configured with an explicit executable path
 
 The control socket normally lives under `$XDG_RUNTIME_DIR`. If that variable is
 unset, all local slopd tools consistently fall back to an existing
@@ -267,8 +270,8 @@ slopd
    `--socket`, or the default control socket
    (`$XDG_RUNTIME_DIR/slopd/slopd.sock`, subject to the fallback described
    above). The CLI flag has highest precedence.
-3. Inject `slopctl hook <event>` entries for configured Claude Code, Codex, and
-   Grok Build accounts as panes are launched. OpenCode panes use their embedded
+3. Inject `slopctl hook` entries for configured Claude Code, Codex, Grok Build,
+   and agy accounts as panes are launched. OpenCode panes use their embedded
    local API instead of hook files.
 
 Verbosity can be increased with `-v` / `-vv` / `-vvv` (INFO / DEBUG / TRACE)
@@ -359,12 +362,12 @@ session named `slopd`.
 # verbose = 0
 
 # Backend and config dir for the reserved "default" account.
-# backend = "claude" # "claude", "opencode", "codex", or "grok"
+# backend = "claude" # "claude", "opencode", "codex", "grok", or "agy"
 # config_dir = "~/.claude"
 #
 # config_dir is exported using the selected backend's variable:
 # CLAUDE_CONFIG_DIR, OPENCODE_CONFIG_DIR, CODEX_HOME, or GROK_HOME. When omitted, the
-# backend uses its own standard location.
+# backend uses its own standard location. agy does not support config_dir.
 # Supports ~ and $VAR / ${VAR} expansion (as do all account config dirs).
 
 # Pointer to the named account used by `slopctl run` when no --account is given
@@ -411,7 +414,7 @@ session named `slopd`.
 # executable = "claude"
 # executable = ["claude", "--dangerously-skip-permissions", "--model", "sonnet", "--effort", "max", "--thinking-display", "summarized"]
 
-# Path to the slopctl binary injected into Claude Code, Codex, and Grok hooks.
+# Path to the slopctl binary injected into Claude Code, Codex, Grok, and agy hooks.
 # slopctl = "slopctl"
 
 # Default working directory for every new agent pane.
@@ -570,8 +573,8 @@ accounts, before any pane is spawned. Account config dirs support `~` and
 Backend and executable resolve together:
 
 - an explicit `backend` defaults to that backend's canonical executable;
-- a canonical executable (`claude`, `opencode`, `codex`, or `grok`) selects its matching
-  backend when `backend` is omitted;
+- a canonical executable (`claude`, `opencode`, `codex`, `grok`, or `agy`) selects
+  its matching backend when `backend` is omitted;
 - contradictory canonical values are rejected;
 - a custom executable path does not imply a backend, so pair it with an explicit
   `backend`.
@@ -885,6 +888,8 @@ than re-sending the conversation:
   <new>`, preserving the source history under a distinct preallocated session
   ID and pane-private leader socket.
 
+Antigravity CLI (`agy`) does not support forking.
+
 The fork records the source as its `PARENT` (visible in `ps`), so provenance is
 clear. Because Claude resolves a resumed transcript by working directory,
 `--start-directory` defaults to the source pane's cwd; overriding it to a
@@ -1023,8 +1028,9 @@ are not retained in graveyard records.
 
 ### `slopctl hook <EVENT>`
 
-Forward a Claude Code, Codex, or Grok lifecycle hook event to slopd. Reads the JSON
-payload from stdin. This is normally called by injected hooks.
+Forward a Claude Code, Codex, Grok, or agy lifecycle hook event to slopd. Reads the
+JSON payload from stdin. This is normally called by injected hooks; agy hooks
+include `--backend agy`.
 
 The client includes `$TMUX_PANE` and `$TMUX` from the calling process. Before
 accepting an agent hook, the daemon checks the tmux socket and server PID against
