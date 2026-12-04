@@ -724,6 +724,7 @@ impl SlopdMcp {
             "fork_pane" => self.fork(request.arguments.as_ref()).await,
             "kill_pane" => self.kill(request.arguments.as_ref()).await,
             "read_transcript" => self.transcript(request.arguments.as_ref()).await,
+            "interrupt_agent" => self.interrupt_agent(request.arguments.as_ref()).await,
             "close_agent" => self.close_agent(request.arguments.as_ref()).await,
             "list_closed_agents" => self.list_closed_agents(request.arguments.as_ref()).await,
             "recover_agent" => self.recover_agent(request.arguments.as_ref()).await,
@@ -2260,6 +2261,56 @@ impl SlopdMcp {
         }
     }
 
+    async fn interrupt_agent(
+        &self,
+        arguments: Option<&Map<String, Value>>,
+    ) -> Result<CallToolResult, McpError> {
+        reject_unknown_arguments(
+            arguments,
+            "interrupt_agent",
+            &["pane_id", "tag", "backend", "account", "provider_options"],
+        )?;
+        let explicit_pane_id = self.optional_pane_id(arguments, "pane_id").await?;
+        pane_filters(arguments)?;
+        let pane_id = match explicit_pane_id {
+            Some(pane_id) => pane_id,
+            None => match self.find_existing_agent_pane(arguments).await? {
+                Some(pane_id) => pane_id,
+                None => {
+                    return tool_error(
+                        "no existing agent matched; use get_work_overview to identify an existing pane",
+                    );
+                }
+            },
+        };
+        let mut client = connect(&self.socket).await?;
+        let result = client
+            .interrupt_with_options(pane_id, provider_options(arguments))
+            .await;
+        let pane_id = self.slopd_result(result).await?;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let result = client.ps().await;
+            let panes = self.slopd_result(result).await?;
+            let Some(pane) = panes.into_iter().find(|pane| pane.pane_id == pane_id) else {
+                return tool_error(format!(
+                    "pane {pane_id} is no longer running after interrupt"
+                ));
+            };
+            let ready = pane.state == libslop::PaneState::Ready;
+            if ready || tokio::time::Instant::now() >= deadline {
+                return ok_json(json!({
+                    "pane_id": pane_id,
+                    "state": pane.state.as_str(),
+                    "detailed_state": pane.detailed_state.as_str(),
+                    "ready": ready,
+                }));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     async fn interrupt(
         &self,
         arguments: Option<&Map<String, Value>>,
@@ -2644,10 +2695,10 @@ impl ServerHandler for SlopdMcp {
     fn get_info(&self) -> ServerInfo {
         let instructions = match self.surface {
             ToolSurface::Simple => {
-                "Supervisor for slopd coding agents, each running in a tmux pane or session provider. start_new_agent starts an agent, fork_agent starts one from a copy of another agent's conversation, and message_existing_agent gives an existing agent more work; get_work_overview shows what each agent is doing. Those three return right away with a pending request_id and subscribable resource (slopd://requests/<id>), or an MCP task handle when the client supports io.modelcontextprotocol/tasks. Subscribe to slopd://requests/<id> or slopd://events/agents for push updates, or follow up with get_agent_result rather than sending the prompt again. read_agent_reply returns whole replies, close_agent closes an agent, and list_closed_agents and recover_agent reopen one."
+                "Supervisor for slopd coding agents, each running in a tmux pane or session provider. start_new_agent starts an agent, fork_agent starts one from a copy of another agent's conversation, and message_existing_agent gives an existing agent more work; get_work_overview shows what each agent is doing. Those three return right away with a pending request_id and subscribable resource (slopd://requests/<id>), or an MCP task handle when the client supports io.modelcontextprotocol/tasks. Subscribe to slopd://requests/<id> or slopd://events/agents for push updates, or follow up with get_agent_result rather than sending the prompt again. read_agent_reply returns whole replies, interrupt_agent interrupts the current turn without sending a prompt, close_agent closes an agent, and list_closed_agents and recover_agent reopen one."
             }
             ToolSurface::Full => {
-                "Full slopctl-compatible control of slopd agent panes. start_new_agent, fork_agent, message_existing_agent, and ask_or_tell_agent (which picks or creates an agent and sends it a prompt in one call) return right away with a pending request_id and subscribable resource (slopd://requests/<id>), or an MCP task handle when the client supports io.modelcontextprotocol/tasks. Subscribe to slopd://requests/<id> or slopd://events/agents for push updates, or follow up with get_agent_result rather than sending the prompt again. get_work_overview shows what each agent is doing, and list_closed_agents and recover_agent reopen a closed one. create_pane, send_prompt, wait_for_reply, list_dead_panes, and revive_pane are the low-level controls."
+                "Full slopctl-compatible control of slopd agent panes. start_new_agent, fork_agent, message_existing_agent, and ask_or_tell_agent (which picks or creates an agent and sends it a prompt in one call) return right away with a pending request_id and subscribable resource (slopd://requests/<id>), or an MCP task handle when the client supports io.modelcontextprotocol/tasks. Subscribe to slopd://requests/<id> or slopd://events/agents for push updates, or follow up with get_agent_result rather than sending the prompt again. get_work_overview shows what each agent is doing, interrupt_agent interrupts the current turn without sending a prompt, and list_closed_agents and recover_agent reopen a closed one. create_pane, send_prompt, wait_for_reply, list_dead_panes, and revive_pane are the low-level controls."
             }
         };
         ServerInfo::new(

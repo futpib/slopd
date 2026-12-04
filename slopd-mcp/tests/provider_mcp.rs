@@ -401,6 +401,23 @@ provider = "vm"
     .await;
     assert!(reply["text"].as_str().unwrap().contains("Supabase"));
 
+    // Provider acceptance does not imply readiness. Preserve its observed
+    // state and pass opaque options through without sending another prompt.
+    let interrupted = call_tool(
+        &http,
+        addr,
+        &session,
+        30,
+        "interrupt_agent",
+        json!({"tag":"vm", "account":"vm", "backend":"claude",
+            "provider_options":["interrupt", null, {"force":false}]}),
+    )
+    .await;
+    assert_eq!(interrupted["pane_id"], "vm:aab-1428");
+    assert_eq!(interrupted["state"], "awaiting_input");
+    assert_eq!(interrupted["detailed_state"], "awaiting_input_elicitation");
+    assert_eq!(interrupted["ready"], false);
+
     // message_existing_agent returns immediately and resolves reply from push notification.
     let msg_pending = call_tool(
         &http,
@@ -564,6 +581,7 @@ provider = "vm"
                     "sessions/start"
                         | "sessions/fork"
                         | "sessions/send"
+                        | "sessions/interrupt"
                         | "sessions/close"
                         | "sessions/recover"
                 )
@@ -571,6 +589,10 @@ provider = "vm"
         })
         .collect();
     let expected = [
+        (
+            "sessions/interrupt",
+            Some(json!(["interrupt", null, {"force":false}])),
+        ),
         ("sessions/send", Some(json!("send-options"))),
         ("sessions/start", Some(json!({"custom": [1, null, true]}))),
         ("sessions/send", None),

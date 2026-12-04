@@ -12,6 +12,7 @@ const SIMPLE_NAMES: &[&str] = &[
     "start_new_agent",
     "fork_agent",
     "message_existing_agent",
+    "interrupt_agent",
     "close_agent",
     "list_closed_agents",
     "recover_agent",
@@ -140,6 +141,20 @@ pub fn all() -> Vec<Tool> {
                     "interrupt": { "type": "boolean", "default": false, "description": "Interrupt a busy agent's turn before sending." }
                 },
                 "required": ["prompt"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "interrupt_agent",
+            "Interrupt an existing agent's current turn without sending a prompt. Select pane_id, or the agent contacted most recently when omitted; tag, backend, and account narrow that choice. Returns the observed state after interruption. Never creates an agent.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "pane_id": pane_id_schema(),
+                    "tag": { "type": "string" },
+                    "backend": backend_schema(),
+                    "account": { "type": "string" }
+                },
                 "additionalProperties": false
             }),
         ),
@@ -354,6 +369,7 @@ fn tool(name: &'static str, description: &'static str, mut input_schema: Value) 
         "start_new_agent"
             | "fork_agent"
             | "message_existing_agent"
+            | "interrupt_agent"
             | "close_agent"
             | "recover_agent"
             | "ask_or_tell_agent"
@@ -414,6 +430,7 @@ fn metadata(name: &str) -> (&'static str, bool, bool, bool) {
         "start_new_agent" => ("Start new agent", false, false, false),
         "fork_agent" => ("Fork agent", false, false, false),
         "message_existing_agent" => ("Message existing agent", false, false, false),
+        "interrupt_agent" => ("Interrupt agent", false, true, false),
         "close_agent" => ("Close agent", false, true, true),
         "list_closed_agents" => ("List closed agents", true, false, true),
         "recover_agent" => ("Recover closed agent", false, false, true),
@@ -527,6 +544,12 @@ fn output_schema(name: &str) -> Value {
             "ready": { "type": "boolean" }
         }),
         "kill_pane" | "interrupt_pane" => json!({ "pane_id": pane_id_schema() }),
+        "interrupt_agent" => json!({
+            "pane_id": pane_id_schema(),
+            "state": { "type": "string", "enum": ["busy", "ready", "awaiting_input", "booting_up"] },
+            "detailed_state": { "type": "string" },
+            "ready": { "type": "boolean", "description": "The agent was observed ready after interruption." }
+        }),
         "close_agent" => json!({
             "pane_id": pane_id_schema(),
             "closed": { "type": "boolean" }

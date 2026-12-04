@@ -2042,8 +2042,8 @@ whether to refresh context, start a model turn, or show an alert. Creating a
 watch alone does not guarantee a Grok or ChatGPT alert.
 
 The default `/mcp` endpoint exposes `get_work_overview`, `start_new_agent`,
-`fork_agent`, `message_existing_agent`, `close_agent`, `list_closed_agents`,
-`recover_agent`, `get_agent_result`, `read_agent_reply`,
+`fork_agent`, `message_existing_agent`, `interrupt_agent`, `close_agent`,
+`list_closed_agents`, `recover_agent`, `get_agent_result`, `read_agent_reply`,
 `configure_notifications`, `switch_tmux_focus`, `save_memory`, `get_memory`,
 `search_memories`, and `delete_memory`.
 
@@ -2052,6 +2052,14 @@ source's session as `slopctl fork` does, so the new agent runs the same backend
 and account in the source's working directory with a copy of its conversation,
 then sends the fork the prompt through the same mailbox as `start_new_agent`.
 The source pane receives nothing.
+
+`interrupt_agent` interrupts an existing agent through the same operation as
+`slopctl interrupt`, without sending a prompt. Supply `pane_id`, or omit it to
+select the most recently contacted agent; `tag`, `backend`, and `account` narrow
+the selection. It never creates an agent. The result reports `pane_id`, `state`,
+`detailed_state`, and `ready` after briefly waiting for the interrupt to settle.
+`ready: false` means the agent has not been observed ready. Provider-backed
+agents receive any supplied `provider_options` unchanged.
 
 `list_closed_agents` and `recover_agent`, on both endpoints, are the natural
 form of `slopctl graveyard` and `slopctl revive`. `list_closed_agents` returns

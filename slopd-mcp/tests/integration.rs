@@ -12,6 +12,9 @@ use tokio::net::TcpListener;
 #[path = "integration/creation_tags.rs"]
 mod creation_tags;
 
+#[path = "integration/interrupt.rs"]
+mod interrupt;
+
 #[path = "integration/notifications.rs"]
 mod notifications;
 
@@ -548,6 +551,7 @@ async fn lists_supervisor_tools_and_requires_bearer() {
             "start_new_agent",
             "fork_agent",
             "message_existing_agent",
+            "interrupt_agent",
             "close_agent",
             "list_closed_agents",
             "recover_agent",
@@ -695,6 +699,7 @@ async fn lists_supervisor_tools_and_requires_bearer() {
         ("start_new_agent", false, false, false),
         ("fork_agent", false, false, false),
         ("message_existing_agent", false, false, false),
+        ("interrupt_agent", false, true, false),
         ("list_closed_agents", true, false, true),
         ("recover_agent", false, false, true),
         ("list_panes", true, false, true),
@@ -797,6 +802,7 @@ async fn natural_surface_separates_new_and_existing_agents() {
             "start_new_agent",
             "fork_agent",
             "message_existing_agent",
+            "interrupt_agent",
             "close_agent",
             "list_closed_agents",
             "recover_agent",
@@ -2868,6 +2874,7 @@ async fn wait_assistant_alias_catches_a_codex_reply() {
             json!({ "pane_id": malformed, "prompt": "must not be sent" }),
         ),
         ("interrupt_pane", json!({ "pane_id": malformed })),
+        ("interrupt_agent", json!({ "pane_id": malformed })),
         (
             "collect_events",
             json!({ "advanced": true, "pane_id": malformed, "timeout": 1 }),
