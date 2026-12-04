@@ -204,23 +204,35 @@ pub async fn depletion(
     if let Some(quota) = quota_reset(payload) {
         return Some(quota);
     }
-    if let Some(path) = transcript
-        && let Some(bytes) = transcript_tail(path).await
-    {
-        for line in bytes.split(|b| *b == b'\n').rev() {
-            let Ok(record) = serde_json::from_slice::<Value>(line) else {
-                continue;
-            };
-            if record["type"] == "user" {
-                break;
+    if let Some(path) = transcript {
+        // StopFailure can arrive before the assistant record containing
+        // quotaLimits is flushed. Retry once if this turn has no assistant yet.
+        for attempt in 0..2 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
             }
-            if record["type"] == "assistant" {
-                if record["error"] == "rate_limit"
-                    && let Some(quota) = quota_reset(&record)
-                {
-                    return Some(quota);
+            if let Some(bytes) = transcript_tail(path).await {
+                let mut saw_assistant = false;
+                for line in bytes.split(|b| *b == b'\n').rev() {
+                    let Ok(record) = serde_json::from_slice::<Value>(line) else {
+                        continue;
+                    };
+                    if record["type"] == "user" {
+                        break;
+                    }
+                    if record["type"] == "assistant" {
+                        saw_assistant = true;
+                        if record["error"] == "rate_limit"
+                            && let Some(quota) = quota_reset(&record)
+                        {
+                            return Some(quota);
+                        }
+                        break;
+                    }
                 }
-                break;
+                if saw_assistant {
+                    break;
+                }
             }
         }
     }
@@ -550,6 +562,47 @@ mod tests {
             None,
             "old errors cannot deplete a new turn"
         );
+    }
+
+    #[tokio::test]
+    async fn depletion_waits_for_claude_quota_record_after_failure_hook() {
+        use std::io::Write;
+
+        let dir = libsloptest::tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                json!({"type":"assistant","error":"rate_limit","quotaLimits":{
+                    "status":"rejected","rateLimitType":"five_hour","resetsAt":1000
+                }}),
+                json!({"type":"user"})
+            ),
+        )
+        .unwrap();
+        let payload = json!({"error":"rate_limit"});
+        let detected = depletion(Backend::Claude, &payload, path.to_str());
+        tokio::pin!(detected);
+
+        // The hook arrives before the current turn's error is flushed.
+        tokio::select! {
+            result = &mut detected => panic!("quota lookup finished before transcript flush: {result:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+        }
+        let mut transcript = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(
+            transcript,
+            "{}",
+            json!({"type":"assistant","error":"rate_limit","quotaLimits":{
+                "status":"rejected","rateLimitType":"seven_day","resetsAt":2000
+            }})
+        )
+        .unwrap();
+        assert_eq!(detected.await, Some(Some(2000)));
     }
 
     #[test]
