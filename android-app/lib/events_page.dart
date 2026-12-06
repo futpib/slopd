@@ -392,7 +392,11 @@ class _EventsPageState extends State<EventsPage> with WidgetsBindingObserver {
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
             child: Row(
               children: [
-                Expanded(child: Text('${records.length} events')),
+                Expanded(
+                  child: Text(
+                    '${records.length} ${records.length == 1 ? 'event' : 'events'}',
+                  ),
+                ),
                 if (records.isNotEmpty)
                   TextButton(
                     onPressed: () => setState(() => records = const []),

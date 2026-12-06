@@ -13,8 +13,10 @@ void main() {
       testWidgets('${wait ? 'wait' : 'listen'} stays reachable at $size', (
         tester,
       ) async {
-        await tester.binding.setSurfaceSize(size);
-        addTearDown(() => tester.binding.setSurfaceSize(null));
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = size;
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
         final fake = _EventsApi();
         final api = ControlConnection(fake, () async => fake);
         addTearDown(() async {
@@ -82,6 +84,7 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(find.text('Agent is ready').hitTestable(), findsOneWidget);
+        expect(find.text('1 event'), findsOneWidget);
         expect(stop.hitTestable(), findsOneWidget);
         await tester.tap(stop);
         await tester.pumpAndSettle();
