@@ -71,10 +71,7 @@ void main() {
       expect(source.tags, containsAll(['project-a', 'worker']));
       await tester.pumpAndSettle();
 
-      final row = find.ancestor(
-        of: find.textContaining('${source.id} ·'),
-        matching: find.byType(ListTile),
-      );
+      final row = find.byKey(ValueKey('agent-${source.id}'));
       await tester.tap(
         find.descendant(
           of: row,
