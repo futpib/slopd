@@ -2,6 +2,20 @@ import 'package:flutter/material.dart';
 
 const mono = TextStyle(fontFamily: 'monospace', fontSize: 13, height: 1.5);
 
+Future<T?> showInputDialog<T>({
+  required BuildContext context,
+  required WidgetBuilder builder,
+}) async {
+  final navigator = Navigator.of(context, rootNavigator: true);
+  final route = DialogRoute<T>(
+    context: context,
+    builder: builder,
+    themes: InheritedTheme.capture(from: context, to: navigator.context),
+  );
+  await navigator.push(route);
+  return route.completed;
+}
+
 ThemeData appTheme(Brightness brightness) {
   final colors = ColorScheme.fromSeed(
     seedColor: const Color(0xffaaa0ef),

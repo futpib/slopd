@@ -98,96 +98,98 @@ class _GraveyardPageState extends State<GraveyardPage>
     final environment = TextEditingController();
     final files = TextEditingController();
     String? validation;
-    final values = await showDialog<(List<String>, List<String>, List<String>)>(
-      context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
-          title: Text('Revive ${entry.pane.id}?'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(entry.pane.title),
-              const SizedBox(height: 16),
-              TextField(
-                controller: tags,
-                minLines: 1,
-                maxLines: 4,
-                autocorrect: false,
-                decoration: const InputDecoration(
-                  labelText: 'Additional tags (one per line)',
-                  helperText: 'Letters, numbers, underscore, and hyphen',
-                ),
-              ),
-              const SizedBox(height: 16),
-              TextField(
-                controller: environment,
-                minLines: 2,
-                maxLines: 5,
-                decoration: const InputDecoration(
-                  labelText: 'Environment (one KEY=VALUE per line)',
-                ),
-              ),
-              const SizedBox(height: 16),
-              TextField(
-                controller: files,
-                minLines: 1,
-                maxLines: 4,
-                decoration: const InputDecoration(
-                  labelText: 'Environment files (one path per line)',
-                ),
-              ),
-              if (validation != null)
-                Padding(
-                  padding: const EdgeInsets.only(top: 12),
-                  child: Text(
-                    validation!,
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.error,
+    final values =
+        await showInputDialog<(List<String>, List<String>, List<String>)>(
+          context: context,
+          builder: (context) => StatefulBuilder(
+            builder: (context, setDialogState) => AlertDialog(
+              title: Text('Revive ${entry.pane.id}?'),
+              scrollable: true,
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(entry.pane.title),
+                  const SizedBox(height: 16),
+                  TextField(
+                    controller: tags,
+                    minLines: 1,
+                    maxLines: 4,
+                    autocorrect: false,
+                    decoration: const InputDecoration(
+                      labelText: 'Additional tags (one per line)',
+                      helperText: 'Letters, numbers, underscore, and hyphen',
                     ),
                   ),
+                  const SizedBox(height: 16),
+                  TextField(
+                    controller: environment,
+                    minLines: 2,
+                    maxLines: 5,
+                    decoration: const InputDecoration(
+                      labelText: 'Environment (one KEY=VALUE per line)',
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  TextField(
+                    controller: files,
+                    minLines: 1,
+                    maxLines: 4,
+                    decoration: const InputDecoration(
+                      labelText: 'Environment files (one path per line)',
+                    ),
+                  ),
+                  if (validation != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 12),
+                      child: Text(
+                        validation!,
+                        style: TextStyle(
+                          color: Theme.of(context).colorScheme.error,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text('Cancel'),
                 ),
-            ],
+                FilledButton(
+                  onPressed: () {
+                    final tagNames = nonEmptyLines(tags.text).toSet().toList();
+                    if (tagNames.any(
+                      (tag) => !RegExp(r'^[A-Za-z0-9_-]+$').hasMatch(tag),
+                    )) {
+                      setDialogState(
+                        () => validation = 'One or more tags are invalid.',
+                      );
+                      return;
+                    }
+                    final env = nonEmptyLines(environment.text);
+                    if (env.any((value) => !value.contains('='))) {
+                      setDialogState(
+                        () => validation =
+                            'Every environment entry needs KEY=VALUE.',
+                      );
+                      return;
+                    }
+                    Navigator.pop(context, (
+                      env,
+                      nonEmptyLines(files.text),
+                      tagNames,
+                    ));
+                  },
+                  child: const Text('Revive'),
+                ),
+              ],
+            ),
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () {
-                final tagNames = nonEmptyLines(tags.text).toSet().toList();
-                if (tagNames.any(
-                  (tag) => !RegExp(r'^[A-Za-z0-9_-]+$').hasMatch(tag),
-                )) {
-                  setDialogState(
-                    () => validation = 'One or more tags are invalid.',
-                  );
-                  return;
-                }
-                final env = nonEmptyLines(environment.text);
-                if (env.any((value) => !value.contains('='))) {
-                  setDialogState(
-                    () =>
-                        validation = 'Every environment entry needs KEY=VALUE.',
-                  );
-                  return;
-                }
-                Navigator.pop(context, (
-                  env,
-                  nonEmptyLines(files.text),
-                  tagNames,
-                ));
-              },
-              child: const Text('Revive'),
-            ),
-          ],
-        ),
-      ),
-    );
+        );
     tags.dispose();
     environment.dispose();
     files.dispose();
-    if (values == null) return;
+    if (values == null || !mounted) return;
     setState(() => loading = true);
     try {
       final result = await widget.api.command([

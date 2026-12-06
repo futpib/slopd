@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'operations.dart';
+import 'ui.dart';
 
 Future<LaunchOptions?> showLaunchDialog(
   BuildContext context, {
@@ -16,7 +17,7 @@ Future<LaunchOptions?> showLaunchDialog(
   String? backend;
   var noWait = false;
   String? validation;
-  final result = await showDialog<LaunchOptions>(
+  final result = await showInputDialog<LaunchOptions>(
     context: context,
     builder: (context) => StatefulBuilder(
       builder: (context, setDialogState) => AlertDialog(
@@ -205,7 +206,7 @@ Future<SendOptions?> showSendDialog(BuildContext context) async {
   final timeout = TextEditingController(text: '60');
   var selection = 'one', interrupt = false;
   String? validation;
-  final result = await showDialog<SendOptions>(
+  final result = await showInputDialog<SendOptions>(
     context: context,
     builder: (context) => StatefulBuilder(
       builder: (context, setDialogState) => AlertDialog(
@@ -324,11 +325,12 @@ Future<List<String>?> showTagsDialog(
 ) async {
   final controller = TextEditingController(text: current.join('\n'));
   String? validation;
-  final result = await showDialog<List<String>>(
+  final result = await showInputDialog<List<String>>(
     context: context,
     builder: (context) => StatefulBuilder(
       builder: (context, setDialogState) => AlertDialog(
         title: const Text('Manage tags'),
+        scrollable: true,
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [

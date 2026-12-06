@@ -35,7 +35,8 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
   List<PaneInfo> panes = const [];
   DaemonStatus? status;
   ClientInfo? info;
-  String error = '', stateFilter = 'all', tagFilter = 'all', sort = 'activity';
+  String error = '', stateFilter = 'all', sort = 'activity';
+  String? tagFilter;
   bool loading = false, refreshing = false, active = true, childOpen = false;
   Timer? timer;
 
@@ -304,11 +305,12 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
   Future<void> restore() async {
     final tags = TextEditingController();
     String? validation;
-    final selectedTags = await showDialog<List<String>>(
+    final selectedTags = await showInputDialog<List<String>>(
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, setDialogState) => AlertDialog(
           title: const Text('Restore checkpoint?'),
+          scrollable: true,
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -358,7 +360,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
       ),
     );
     tags.dispose();
-    if (selectedTags != null) {
+    if (selectedTags != null && mounted) {
       await _mutation([
         'restore',
         for (final tag in selectedTags) ...['--tag', tag],
@@ -392,7 +394,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
     final result = panes.where((pane) {
       return pane.matches(search.text) &&
           (stateFilter == 'all' || pane.state == stateFilter) &&
-          (tagFilter == 'all' || pane.tags.contains(tagFilter));
+          (tagFilter == null || pane.tags.contains(tagFilter));
     }).toList();
     result.sort(switch (sort) {
       'title' => (a, b) => a.title.toLowerCase().compareTo(
@@ -457,11 +459,11 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    final shown = visiblePanes;
     final availableTags = tags.toList()..sort();
-    if (tagFilter != 'all' && !availableTags.contains(tagFilter)) {
-      tagFilter = 'all';
+    if (tagFilter != null && !availableTags.contains(tagFilter)) {
+      tagFilter = null;
     }
+    final shown = visiblePanes;
     return Scaffold(
       appBar: AppBar(
         title: Column(
@@ -583,18 +585,24 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
                   onChanged: (value) =>
                       setState(() => stateFilter = value ?? 'all'),
                 ),
-                DropdownButton<String>(
-                  value: tagFilter,
-                  items: [
-                    const DropdownMenuItem(
-                      value: 'all',
-                      child: Text('All tags'),
-                    ),
-                    for (final tag in availableTags)
-                      DropdownMenuItem(value: tag, child: Text(tag)),
-                  ],
-                  onChanged: (value) =>
-                      setState(() => tagFilter = value ?? 'all'),
+                SizedBox(
+                  width: 200,
+                  child: DropdownButton<String>(
+                    value: tagFilter,
+                    isExpanded: true,
+                    items: [
+                      const DropdownMenuItem(child: Text('All tags')),
+                      for (final tag in availableTags)
+                        DropdownMenuItem(
+                          value: tag,
+                          child: Tooltip(
+                            message: tag,
+                            child: Text(tag, overflow: TextOverflow.ellipsis),
+                          ),
+                        ),
+                    ],
+                    onChanged: (value) => setState(() => tagFilter = value),
+                  ),
                 ),
                 DropdownButton<String>(
                   value: sort,
@@ -664,7 +672,13 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
                             for (final tag in pane.tags)
                               Chip(
                                 visualDensity: VisualDensity.compact,
-                                label: Text(tag),
+                                label: Tooltip(
+                                  message: tag,
+                                  child: Text(
+                                    tag,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
                               ),
                           ],
                         ),

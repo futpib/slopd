@@ -664,7 +664,7 @@ class _PanePageState extends State<PanePage> with WidgetsBindingObserver {
 
   Future<void> setSendTimeout() async {
     final controller = TextEditingController(text: '$sendTimeout');
-    final value = await showDialog<int>(
+    final value = await showInputDialog<int>(
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('Send timeout'),

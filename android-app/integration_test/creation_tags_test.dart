@@ -48,7 +48,6 @@ void main() {
       );
       await tester.ensureVisible(field);
       await tester.enterText(field, value);
-      FocusManager.instance.primaryFocus?.unfocus();
       await tester.pumpAndSettle();
     }
 
