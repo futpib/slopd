@@ -170,7 +170,7 @@ void main() {
       }
       expect(find.textContaining('Uptime:'), findsOneWidget);
       expect(find.textContaining('Config generation:'), findsOneWidget);
-      await tester.pageBack();
+      await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
       await tester.pageBack();
       await tester.pump(const Duration(seconds: 1));
