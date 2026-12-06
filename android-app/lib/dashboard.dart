@@ -38,6 +38,10 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
   String error = '', stateFilter = 'all', sort = 'activity';
   String? tagFilter;
   bool loading = false, refreshing = false, active = true, childOpen = false;
+  bool refreshingStatus = false, refreshingInfo = false;
+  String statusError = '', infoError = '';
+  bool filtersExpanded = false;
+  final detailsRevision = ValueNotifier(0);
   Timer? timer;
 
   @override
@@ -52,6 +56,10 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
   @override
   void dispose() {
     timer?.cancel();
+    detailsRevision.dispose();
+    for (final state in paneViewStates.values) {
+      state.dispose();
+    }
     search.removeListener(_searchChanged);
     search.dispose();
     widget.api.removeListener(_connectionChanged);
@@ -121,29 +129,17 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
       return;
     }
     refreshing = true;
+    unawaited(_refreshStatus());
+    if (info == null) unawaited(_refreshInfo());
     if (!quiet && mounted) setState(() => loading = true);
     try {
-      final results = await Future.wait([
-        widget.api.command(['ps', '--json']),
-        widget.api.command(['status', '--json']),
-        if (info == null) widget.api.command(['info', '--json']),
-      ]);
-      final values = (jsonDecode(results[0].stdout) as List)
+      final result = await widget.api.command(['ps', '--json']);
+      final values = (jsonDecode(result.stdout) as List)
           .map((value) => PaneInfo.fromJson(value as Map<String, dynamic>))
           .toList();
-      final nextStatus = DaemonStatus.fromJson(
-        jsonDecode(results[1].stdout) as Map<String, dynamic>,
-      );
-      final nextInfo = results.length > 2
-          ? ClientInfo.fromJson(
-              jsonDecode(results[2].stdout) as Map<String, dynamic>,
-            )
-          : info;
       if (mounted) {
         setState(() {
           panes = values;
-          status = nextStatus;
-          info = nextInfo;
           error = '';
         });
       }
@@ -154,6 +150,58 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
     } finally {
       refreshing = false;
       if (!quiet && mounted) setState(() => loading = false);
+    }
+  }
+
+  Future<void> _refreshStatus() async {
+    if (refreshingStatus) return;
+    refreshingStatus = true;
+    try {
+      final result = await widget.api.command(['status', '--json']);
+      final next = DaemonStatus.fromJson(
+        jsonDecode(result.stdout) as Map<String, dynamic>,
+      );
+      if (mounted) {
+        setState(() {
+          status = next;
+          statusError = '';
+        });
+      }
+    } on ConnectionLost {
+      // The connection owns transport status; keep the last known diagnostics.
+    } catch (exception) {
+      if (mounted) {
+        setState(() => statusError = 'Server status unavailable: $exception');
+      }
+    } finally {
+      refreshingStatus = false;
+      if (mounted) detailsRevision.value++;
+    }
+  }
+
+  Future<void> _refreshInfo() async {
+    if (refreshingInfo) return;
+    refreshingInfo = true;
+    try {
+      final result = await widget.api.command(['info', '--json']);
+      final next = ClientInfo.fromJson(
+        jsonDecode(result.stdout) as Map<String, dynamic>,
+      );
+      if (mounted) {
+        setState(() {
+          info = next;
+          infoError = '';
+        });
+      }
+    } on ConnectionLost {
+      // The connection owns transport status; keep the last known diagnostics.
+    } catch (exception) {
+      if (mounted) {
+        setState(() => infoError = 'Server details unavailable: $exception');
+      }
+    } finally {
+      refreshingInfo = false;
+      if (mounted) detailsRevision.value++;
     }
   }
 
@@ -454,45 +502,123 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
     _ => Theme.of(context).colorScheme.onSurfaceVariant,
   };
 
-  Widget statusCard(BuildContext context) {
-    final daemon = status, client = info;
-    if (daemon == null) return const SizedBox.shrink();
-    return Card(
-      child: ExpansionTile(
-        leading: const Icon(Icons.check_circle_outline, color: Colors.green),
-        title: const Text('slopd service online'),
-        subtitle: Text(
-          'Uptime ${formatDuration(daemon.uptimeSeconds)} · '
-          '${daemon.subscribers} subscriber${daemon.subscribers == 1 ? '' : 's'}',
-        ),
-        childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-        expandedCrossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SelectableText(
-            'Config generation: ${daemon.configGeneration}\n'
-            'Pending restore: ${daemon.pendingRestore ?? 0}\n'
-            'slopctl: ${client == null ? 'unknown' : '${client.version} (${client.commit})'}\n'
-            'Config: ${client?.configPath ?? 'unknown'}\n'
-            'Socket: ${client?.socketPath ?? 'unknown'}',
-            style: mono.copyWith(fontSize: 11),
+  Future<void> showServerDetails() => showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    showDragHandle: true,
+    builder: (context) => SafeArea(
+      child: ValueListenableBuilder(
+        valueListenable: detailsRevision,
+        builder: (context, _, _) => SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Server details',
+                style: Theme.of(context).textTheme.titleLarge,
+              ),
+              const SizedBox(height: 12),
+              if (statusError.isNotEmpty) ErrorBox(statusError),
+              if (infoError.isNotEmpty) ErrorBox(infoError),
+              if (status case final daemon?)
+                SelectableText(
+                  'Uptime: ${formatDuration(daemon.uptimeSeconds)}\n'
+                  'Subscribers: ${daemon.subscribers}\n'
+                  'Config generation: ${daemon.configGeneration}\n'
+                  'Pending restore: ${daemon.pendingRestore ?? 0}',
+                )
+              else if (refreshingStatus)
+                const Text('Loading server status…'),
+              const SizedBox(height: 12),
+              if (info case final client?)
+                SelectableText(
+                  'slopctl: ${client.version} (${client.commit})\n'
+                  'Config: ${client.configPath}\n'
+                  'Socket: ${client.socketPath}\n'
+                  'Capabilities: ${client.capabilities.join(', ')}',
+                  style: mono,
+                )
+              else if (refreshingInfo)
+                const Text('Loading server details…'),
+            ],
           ),
-          if (client != null && client.capabilities.isNotEmpty) ...[
-            const SizedBox(height: 12),
-            Text('Capabilities', style: Theme.of(context).textTheme.labelLarge),
-            const SizedBox(height: 6),
-            Wrap(
-              spacing: 6,
-              runSpacing: 4,
-              children: [
-                for (final capability in client.capabilities)
-                  Chip(label: Text(capability.replaceAll('_', ' '))),
-              ],
+        ),
+      ),
+    ),
+  );
+
+  Widget agentRow(PaneInfo pane, {required bool compact}) => Card(
+    key: ValueKey('agent-${pane.id}'),
+    child: ListTile(
+      contentPadding: const EdgeInsets.fromLTRB(12, 2, 0, 2),
+      title: Row(
+        children: [
+          Expanded(
+            child: Text(
+              pane.title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
             ),
-          ],
+          ),
+          const SizedBox(width: 8),
+          Text(
+            pane.state.replaceAll('_', ' '),
+            style: Theme.of(context).textTheme.labelSmall?.copyWith(
+              color: stateColor(context, pane.state),
+            ),
+          ),
         ],
       ),
-    );
-  }
+      subtitle: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            pane.directory.isEmpty
+                ? '${pane.id} · ${pane.backend}'
+                : pane.directory,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+          if (!compact && pane.tags.isNotEmpty)
+            Tooltip(
+              message: pane.tags.join(', '),
+              child: Text(
+                '${pane.tags.take(2).join(' · ')}${pane.tags.length > 2 ? ' · +${pane.tags.length - 2}' : ''}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.labelSmall,
+              ),
+            ),
+        ],
+      ),
+      onTap: () {
+        final key = '${pane.id}:${pane.sessionId}';
+        _open(
+          PanePage(
+            api: widget.api,
+            pane: pane,
+            viewState: paneViewStates.putIfAbsent(key, PaneViewState.new),
+          ),
+        );
+      },
+      trailing: PopupMenuButton<String>(
+        onSelected: (value) => switch (value) {
+          'fork' => forkPane(pane),
+          'tags' => manageTags(pane),
+          'interrupt' => interrupt(pane),
+          'kill' => kill(pane),
+          _ => Future<void>.value(),
+        },
+        itemBuilder: (_) => const [
+          PopupMenuItem(value: 'fork', child: Text('Fork')),
+          PopupMenuItem(value: 'tags', child: Text('Manage tags')),
+          PopupMenuItem(value: 'interrupt', child: Text('Interrupt')),
+          PopupMenuItem(value: 'kill', child: Text('Kill')),
+        ],
+      ),
+    ),
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -501,260 +627,289 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
       tagFilter = null;
     }
     final shown = visiblePanes;
+    final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
+    final filtered =
+        stateFilter != 'all' || tagFilter != null || sort != 'activity';
+    final summary = [
+      if (stateFilter != 'all') stateFilter.replaceAll('_', ' '),
+      if (tagFilter != null) 'Tag: $tagFilter',
+      if (sort != 'activity') 'Sort: $sort',
+    ].join(' · ');
     return Scaffold(
-      appBar: AppBar(
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(widget.name),
-            Text(
-              widget.connection,
-              style: Theme.of(context).textTheme.labelSmall,
-            ),
-          ],
-        ),
-        actions: [
-          PopupMenuButton<String>(
-            enabled:
-                !loading &&
-                !widget.api.disconnected &&
-                !widget.api.reconnecting,
-            onSelected: (value) => switch (value) {
-              'send' => sendFiltered(),
-              'events' => _open(EventsPage(api: widget.api)),
-              'backup' => backup(),
-              'restore' => restore(),
-              'graveyard' => _open(GraveyardPage(api: widget.api)),
-              'reconnect' => reconnect(),
-              _ => Future<void>.value(),
-            },
-            itemBuilder: (_) => const [
-              PopupMenuItem(value: 'send', child: Text('Send to panes')),
-              PopupMenuItem(value: 'events', child: Text('Events and waits')),
-              PopupMenuItem(value: 'backup', child: Text('Back up now')),
-              PopupMenuItem(
-                value: 'restore',
-                child: Text('Restore checkpoint'),
-              ),
-              PopupMenuItem(
-                value: 'graveyard',
-                child: Text('Lifecycle graveyard'),
-              ),
-              PopupMenuItem(value: 'reconnect', child: Text('Reconnect')),
-            ],
-          ),
-          IconButton(
-            tooltip: 'Refresh',
-            onPressed: loading ? null : refresh,
-            icon: const Icon(Icons.refresh),
-          ),
-        ],
-      ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: loading || widget.api.disconnected ? null : runPane,
-        icon: const Icon(Icons.add),
-        label: const Text('Start agent'),
-      ),
-      body: RefreshIndicator(
-        onRefresh: refresh,
-        child: ListView(
-          physics: const AlwaysScrollableScrollPhysics(),
-          padding: const EdgeInsets.fromLTRB(20, 8, 20, 100),
-          children: [
-            if (widget.api.disconnected || widget.api.reconnecting)
-              Card(
-                color: Theme.of(context).colorScheme.errorContainer,
-                child: ListTile(
-                  leading: const Icon(Icons.link_off),
-                  title: Text(
-                    widget.api.reconnecting
-                        ? 'Reconnecting…'
-                        : 'Connection lost',
+      appBar: keyboardOpen
+          ? null
+          : AppBar(
+              title: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(widget.name),
+                  Text(
+                    widget.connection,
+                    style: Theme.of(context).textTheme.labelSmall,
                   ),
-                  trailing: widget.api.reconnecting
-                      ? const SizedBox.square(
-                          dimension: 22,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : TextButton(
-                          onPressed: reconnect,
-                          child: const Text('Reconnect'),
-                        ),
-                ),
+                ],
               ),
-            if (error.isNotEmpty) ErrorBox(error),
-            statusCard(context),
-            const SizedBox(height: 8),
-            TextField(
-              controller: search,
-              decoration: InputDecoration(
-                labelText: 'Search agents',
-                prefixIcon: const Icon(Icons.search),
-                suffixIcon: search.text.isEmpty
-                    ? null
-                    : IconButton(
-                        tooltip: 'Clear search',
-                        onPressed: search.clear,
-                        icon: const Icon(Icons.clear),
-                      ),
-              ),
-            ),
-            const SizedBox(height: 12),
-            Wrap(
-              spacing: 12,
-              runSpacing: 8,
-              children: [
-                DropdownButton<String>(
-                  value: stateFilter,
-                  items: const [
-                    DropdownMenuItem(value: 'all', child: Text('All states')),
-                    DropdownMenuItem(value: 'ready', child: Text('Ready')),
-                    DropdownMenuItem(value: 'busy', child: Text('Busy')),
-                    DropdownMenuItem(
-                      value: 'awaiting_input',
-                      child: Text('Awaiting input'),
-                    ),
-                    DropdownMenuItem(
-                      value: 'booting_up',
-                      child: Text('Booting'),
-                    ),
-                  ],
-                  onChanged: (value) =>
-                      setState(() => stateFilter = value ?? 'all'),
+              actions: [
+                IconButton(
+                  tooltip: 'Server details',
+                  onPressed: showServerDetails,
+                  icon: const Icon(Icons.info_outline),
                 ),
-                SizedBox(
-                  width: 200,
-                  child: DropdownButton<String>(
-                    value: tagFilter,
-                    isExpanded: true,
-                    items: [
-                      const DropdownMenuItem(child: Text('All tags')),
-                      for (final tag in availableTags)
-                        DropdownMenuItem(
-                          value: tag,
-                          child: Tooltip(
-                            message: tag,
-                            child: Text(tag, overflow: TextOverflow.ellipsis),
-                          ),
-                        ),
-                    ],
-                    onChanged: (value) => setState(() => tagFilter = value),
-                  ),
-                ),
-                DropdownButton<String>(
-                  value: sort,
-                  items: const [
-                    DropdownMenuItem(
-                      value: 'activity',
-                      child: Text('Recent activity'),
+                PopupMenuButton<String>(
+                  enabled:
+                      !loading &&
+                      !widget.api.disconnected &&
+                      !widget.api.reconnecting,
+                  onSelected: (value) => switch (value) {
+                    'send' => sendFiltered(),
+                    'events' => _open(EventsPage(api: widget.api)),
+                    'backup' => backup(),
+                    'restore' => restore(),
+                    'graveyard' => _open(GraveyardPage(api: widget.api)),
+                    'reconnect' => reconnect(),
+                    _ => Future<void>.value(),
+                  },
+                  itemBuilder: (_) => const [
+                    PopupMenuItem(value: 'send', child: Text('Send to panes')),
+                    PopupMenuItem(
+                      value: 'events',
+                      child: Text('Events and waits'),
                     ),
-                    DropdownMenuItem(
-                      value: 'created',
-                      child: Text('Newest created'),
+                    PopupMenuItem(value: 'backup', child: Text('Back up now')),
+                    PopupMenuItem(
+                      value: 'restore',
+                      child: Text('Restore checkpoint'),
                     ),
-                    DropdownMenuItem(value: 'title', child: Text('Title')),
-                    DropdownMenuItem(value: 'state', child: Text('State')),
+                    PopupMenuItem(
+                      value: 'graveyard',
+                      child: Text('Lifecycle graveyard'),
+                    ),
+                    PopupMenuItem(value: 'reconnect', child: Text('Reconnect')),
                   ],
-                  onChanged: (value) =>
-                      setState(() => sort = value ?? 'activity'),
+                ),
+                IconButton(
+                  tooltip: 'Refresh',
+                  onPressed: loading ? null : refresh,
+                  icon: const Icon(Icons.refresh),
                 ),
               ],
             ),
-            SectionHeading('Agents · ${shown.length}/${panes.length}'),
-            if (loading && panes.isEmpty)
-              const Center(
-                child: Padding(
-                  padding: EdgeInsets.all(48),
-                  child: CircularProgressIndicator(),
-                ),
-              )
-            else if (shown.isEmpty)
-              EmptyState(
-                Icons.smart_toy_outlined,
-                panes.isEmpty ? 'No managed agents' : 'No matching agents',
-                panes.isEmpty
-                    ? 'Start an agent on this server to manage it here.'
-                    : 'Change the search or filters.',
-              ),
-            for (final pane in shown)
-              Card(
-                child: ListTile(
-                  contentPadding: const EdgeInsets.fromLTRB(16, 10, 8, 10),
-                  leading: Icon(
-                    pane.state == 'busy'
-                        ? Icons.pending_outlined
-                        : Icons.smart_toy_outlined,
-                    color: stateColor(context, pane.state),
-                  ),
-                  title: Text(
-                    pane.title,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  subtitle: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+      floatingActionButton: keyboardOpen
+          ? null
+          : FloatingActionButton.extended(
+              onPressed: loading || widget.api.disconnected ? null : runPane,
+              icon: const Icon(Icons.add),
+              label: const Text('Start agent'),
+            ),
+      body: SafeArea(
+        child: RefreshIndicator(
+          onRefresh: refresh,
+          child: CustomScrollView(
+            physics: const AlwaysScrollableScrollPhysics(),
+            slivers: [
+              SliverPadding(
+                padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+                sliver: SliverToBoxAdapter(
+                  child: Column(
                     children: [
-                      Text(
-                        '${pane.id} · ${pane.backend}/${pane.account}\n'
-                        '${pane.detailedState}${pane.directory.isEmpty ? '' : ' · ${pane.directory}'}\n'
-                        'Active ${formatAge(pane.lastActive)}'
-                        '${pane.sessionId.isEmpty ? '' : ' · ${pane.sessionId}'}',
-                        maxLines: 4,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      if (pane.tags.isNotEmpty)
-                        Wrap(
-                          spacing: 4,
-                          children: [
-                            for (final tag in pane.tags)
-                              Chip(
-                                visualDensity: VisualDensity.compact,
-                                label: Tooltip(
-                                  message: tag,
-                                  child: Text(
-                                    tag,
-                                    overflow: TextOverflow.ellipsis,
+                      if (widget.api.disconnected || widget.api.reconnecting)
+                        Card(
+                          color: Theme.of(context).colorScheme.errorContainer,
+                          child: ListTile(
+                            leading: const Icon(Icons.link_off),
+                            title: Text(
+                              widget.api.reconnecting
+                                  ? 'Reconnecting…'
+                                  : 'Connection lost',
+                            ),
+                            trailing: widget.api.reconnecting
+                                ? const SizedBox.square(
+                                    dimension: 22,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : TextButton(
+                                    onPressed: reconnect,
+                                    child: const Text('Reconnect'),
                                   ),
+                          ),
+                        ),
+                      if (error.isNotEmpty) ErrorBox(error),
+                      TextField(
+                        controller: search,
+                        decoration: InputDecoration(
+                          labelText: 'Search agents',
+                          isDense: true,
+                          contentPadding: const EdgeInsets.all(12),
+                          prefixIcon: const Icon(Icons.search),
+                          suffixIcon: search.text.isEmpty
+                              ? null
+                              : IconButton(
+                                  tooltip: 'Clear search',
+                                  onPressed: search.clear,
+                                  icon: const Icon(Icons.clear),
                                 ),
+                        ),
+                      ),
+                      if (!keyboardOpen || filtered)
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    'Agents · ${shown.length}/${panes.length}',
+                                  ),
+                                  if (filtered)
+                                    Text(
+                                      summary,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: Theme.of(
+                                        context,
+                                      ).textTheme.labelSmall,
+                                    ),
+                                ],
                               ),
+                            ),
+                            if (filtered)
+                              TextButton(
+                                onPressed: () => setState(() {
+                                  stateFilter = 'all';
+                                  tagFilter = null;
+                                  sort = 'activity';
+                                }),
+                                child: const Text('Reset filters'),
+                              ),
+                            IconButton(
+                              tooltip: 'Filters and sort',
+                              onPressed: () => setState(
+                                () => filtersExpanded = !filtersExpanded,
+                              ),
+                              icon: Icon(
+                                filtersExpanded
+                                    ? Icons.expand_less
+                                    : Icons.tune,
+                              ),
+                            ),
                           ],
                         ),
-                    ],
-                  ),
-                  onTap: () {
-                    final key = '${pane.id}:${pane.sessionId}';
-                    _open(
-                      PanePage(
-                        api: widget.api,
-                        pane: pane,
-                        viewState: paneViewStates.putIfAbsent(
-                          key,
-                          PaneViewState.new,
+                      if (filtersExpanded && !keyboardOpen)
+                        Wrap(
+                          spacing: 12,
+                          runSpacing: 8,
+                          children: [
+                            DropdownButton<String>(
+                              value: stateFilter,
+                              items: const [
+                                DropdownMenuItem(
+                                  value: 'all',
+                                  child: Text('All states'),
+                                ),
+                                DropdownMenuItem(
+                                  value: 'ready',
+                                  child: Text('Ready'),
+                                ),
+                                DropdownMenuItem(
+                                  value: 'busy',
+                                  child: Text('Busy'),
+                                ),
+                                DropdownMenuItem(
+                                  value: 'awaiting_input',
+                                  child: Text('Awaiting input'),
+                                ),
+                                DropdownMenuItem(
+                                  value: 'booting_up',
+                                  child: Text('Booting'),
+                                ),
+                              ],
+                              onChanged: (value) =>
+                                  setState(() => stateFilter = value ?? 'all'),
+                            ),
+                            SizedBox(
+                              width: 200,
+                              child: DropdownButton<String>(
+                                value: tagFilter,
+                                isExpanded: true,
+                                items: [
+                                  const DropdownMenuItem(
+                                    child: Text('All tags'),
+                                  ),
+                                  for (final tag in availableTags)
+                                    DropdownMenuItem(
+                                      value: tag,
+                                      child: Tooltip(
+                                        message: tag,
+                                        child: Text(
+                                          tag,
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                                onChanged: (value) =>
+                                    setState(() => tagFilter = value),
+                              ),
+                            ),
+                            DropdownButton<String>(
+                              value: sort,
+                              items: const [
+                                DropdownMenuItem(
+                                  value: 'activity',
+                                  child: Text('Recent activity'),
+                                ),
+                                DropdownMenuItem(
+                                  value: 'created',
+                                  child: Text('Newest created'),
+                                ),
+                                DropdownMenuItem(
+                                  value: 'title',
+                                  child: Text('Title'),
+                                ),
+                                DropdownMenuItem(
+                                  value: 'state',
+                                  child: Text('State'),
+                                ),
+                              ],
+                              onChanged: (value) =>
+                                  setState(() => sort = value ?? 'activity'),
+                            ),
+                          ],
                         ),
-                      ),
-                    );
-                  },
-                  trailing: PopupMenuButton<String>(
-                    onSelected: (value) => switch (value) {
-                      'fork' => forkPane(pane),
-                      'tags' => manageTags(pane),
-                      'interrupt' => interrupt(pane),
-                      'kill' => kill(pane),
-                      _ => Future<void>.value(),
-                    },
-                    itemBuilder: (_) => const [
-                      PopupMenuItem(value: 'fork', child: Text('Fork')),
-                      PopupMenuItem(value: 'tags', child: Text('Manage tags')),
-                      PopupMenuItem(
-                        value: 'interrupt',
-                        child: Text('Interrupt'),
-                      ),
-                      PopupMenuItem(value: 'kill', child: Text('Kill')),
+                      if (loading && panes.isEmpty)
+                        const Center(
+                          child: Padding(
+                            padding: EdgeInsets.all(48),
+                            child: CircularProgressIndicator(),
+                          ),
+                        )
+                      else if (shown.isEmpty)
+                        EmptyState(
+                          Icons.smart_toy_outlined,
+                          panes.isEmpty
+                              ? 'No managed agents'
+                              : 'No matching agents',
+                          panes.isEmpty
+                              ? 'Start an agent on this server to manage it here.'
+                              : 'Change the search or filters.',
+                        ),
                     ],
                   ),
                 ),
               ),
-          ],
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(12, 4, 12, keyboardOpen ? 8 : 88),
+                sliver: SliverList.builder(
+                  itemCount: shown.length,
+                  itemBuilder: (context, index) =>
+                      agentRow(shown[index], compact: keyboardOpen),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );

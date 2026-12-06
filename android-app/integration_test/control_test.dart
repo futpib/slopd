@@ -160,7 +160,18 @@ void main() {
         await tester.pump(const Duration(milliseconds: 100));
       }
       expect(find.text('Agents · 0/0'), findsOneWidget);
-      expect(find.text('slopd service online'), findsOneWidget);
+      await tester.tap(find.byTooltip('Server details'));
+      for (
+        var i = 0;
+        i < 100 && find.textContaining('Uptime:').evaluate().isEmpty;
+        i++
+      ) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(find.textContaining('Uptime:'), findsOneWidget);
+      expect(find.textContaining('Config generation:'), findsOneWidget);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
       await tester.pageBack();
       await tester.pump(const Duration(seconds: 1));
     } finally {

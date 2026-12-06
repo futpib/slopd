@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -44,6 +45,8 @@ void main() {
     ]);
     expect(tester.takeException(), isNull);
     expect(find.text('Agents · 2/2'), findsOneWidget);
+    await tester.tap(find.byTooltip('Filters and sort'));
+    await tester.pumpAndSettle();
     await tester.tap(tagFilter);
     await tester.pumpAndSettle();
     await tester.tap(find.text('all').last);
@@ -65,6 +68,8 @@ void main() {
       ['worker'],
       [],
     ]);
+    await tester.tap(find.byTooltip('Filters and sort'));
+    await tester.pumpAndSettle();
     await tester.tap(tagFilter);
     await tester.pumpAndSettle();
     await tester.tap(find.text('worker').last);
@@ -89,6 +94,8 @@ void main() {
       [],
     ]);
     expect(tester.takeException(), isNull);
+    await tester.tap(find.byTooltip('Filters and sort'));
+    await tester.pumpAndSettle();
     await tester.tap(tagFilter);
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
@@ -97,6 +104,85 @@ void main() {
     expect(find.text('Agents · 1/2'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  for (final size in [
+    const Size(360, 720),
+    const Size(411, 914),
+    const Size(914, 411),
+  ]) {
+    testWidgets('dashboard prioritizes a lazy agent list at $size', (
+      tester,
+    ) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = size;
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      await dashboard(
+        tester,
+        List.generate(1000, (_) => ['worker', 'all', 'another']),
+      );
+      if (size.width > size.height) {
+        await tester.tap(find.widgetWithText(TextField, 'Search agents'));
+        tester.view.viewInsets = const FakeViewPadding(bottom: 261);
+        addTearDown(tester.view.resetViewInsets);
+        await tester.pumpAndSettle();
+      }
+      final bottom = size.height - (size.width > size.height ? 261 : 0);
+      final visible = find
+          .textContaining(RegExp(r'^Agent [0-9]+$'))
+          .evaluate()
+          .where((element) {
+            final box = element.renderObject! as RenderBox;
+            final top = box.localToGlobal(Offset.zero).dy;
+            return top >= 0 && top + box.size.height <= bottom;
+          })
+          .length;
+      expect(
+        visible,
+        greaterThanOrEqualTo(
+          size.width > size.height
+              ? 1
+              : size.height > 800
+              ? 6
+              : 4,
+        ),
+      );
+      expect(tester.getTopLeft(find.text('Agent 0')).dy, lessThan(200));
+      expect(find.byKey(const ValueKey('agent-%999')), findsNothing);
+      expect(find.textContaining('Uptime'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets(
+    'agent list renders before diagnostics and survives partial errors',
+    (tester) async {
+      final fake = _DashboardApi([
+        ['worker'],
+      ]);
+      fake.diagnostics = Completer<CommandResult>();
+      final api = ControlConnection(fake, () async => fake);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: appTheme(Brightness.light),
+          home: Dashboard(api: api, name: 'Test', connection: 'SSH'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Agent 0'), findsOneWidget);
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+      fake.diagnostics!.completeError(StateError('diagnostics unavailable'));
+      await tester.pumpAndSettle();
+      expect(find.text('Agent 0'), findsOneWidget);
+      expect(api.disconnected, isFalse);
+      await tester.tap(find.byTooltip('Server details'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Server status unavailable'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await api.close();
+      api.dispose();
+    },
+  );
 
   testWidgets('restore remains usable with landscape keyboard', (tester) async {
     tester.view.devicePixelRatio = 1;
@@ -189,6 +275,7 @@ class _DashboardApi implements ControlApi {
 
   final List<List<String>> tags;
   final commands = <List<String>>[];
+  Completer<CommandResult>? diagnostics;
 
   @override
   Future<CommandResult> command(
@@ -196,12 +283,16 @@ class _DashboardApi implements ControlApi {
     Duration timeout = const Duration(seconds: 45),
   }) async {
     commands.add(arguments);
+    if (diagnostics != null && ['status', 'info'].contains(arguments.first)) {
+      return diagnostics!.future;
+    }
     final Object result = switch (arguments.first) {
       'ps' => [
         for (var i = 0; i < tags.length; i++)
           {
             'pane_id': '%$i',
             'pane_title': 'Agent $i',
+            'last_active': 1000 - i,
             'state': 'ready',
             'tags': tags[i],
           },
