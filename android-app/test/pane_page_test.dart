@@ -68,6 +68,307 @@ void main() {
     await connection.close();
   });
 
+  testWidgets('transcript renders while pane metadata is delayed or fails', (
+    tester,
+  ) async {
+    final fake = _FakeControlApi(pane())..metadata = Completer<CommandResult>();
+    final connection = ControlConnection(fake, () async => fake);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: PanePage(api: connection, pane: fake.pane),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('It now reads like a conversation.'), findsOneWidget);
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+    fake.metadata!.completeError(StateError('slow ps failed'));
+    await tester.pumpAndSettle();
+    expect(find.text('It now reads like a conversation.'), findsOneWidget);
+    expect(find.textContaining('Agent details unavailable'), findsOneWidget);
+    expect(connection.disconnected, isFalse);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await connection.close();
+  });
+
+  testWidgets(
+    'draft selection, composing range and send options survive reopening',
+    (tester) async {
+      final fake = _FakeControlApi(pane());
+      final api = ControlConnection(fake, () async => fake);
+      final state = PaneViewState();
+      Future<void> open() => tester.pumpWidget(
+        MaterialApp(
+          theme: appTheme(Brightness.light),
+          home: PanePage(api: api, pane: fake.pane, viewState: state),
+        ),
+      );
+      await open();
+      await tester.pumpAndSettle();
+      final field = find.widgetWithText(TextField, 'Message agent');
+      const draft = TextEditingValue(
+        text: 'Keep this draft',
+        selection: TextSelection(baseOffset: 2, extentOffset: 8),
+        composing: TextRange(start: 2, end: 8),
+      );
+      tester.widget<TextField>(field).controller!.value = draft;
+      await tester.tap(find.byTooltip('Message options'));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.widgetWithText(
+          CheckedPopupMenuItem<String>,
+          'Interrupt before sending',
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Message options'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Send timeout · 60s'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.widgetWithText(TextField, 'Seconds'), '25');
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+      tester.widget<TextField>(field).controller!.value = draft;
+      final saved = tester.widget<TextField>(field).controller!.value;
+      expect(saved, draft);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await open();
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(field).controller!.value, saved);
+      expect(state.interruptFirst, isTrue);
+      expect(state.sendTimeout, 25);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await api.close();
+      state.dispose();
+    },
+  );
+
+  for (final fail in [false, true]) {
+    testWidgets(
+      'pending send survives route disposal and preserves a newer draft (fail=$fail)',
+      (tester) async {
+        final fake = _FakeControlApi(pane())
+          ..sendResponse = Completer<CommandResult>();
+        final api = ControlConnection(fake, () async => fake);
+        final state = PaneViewState();
+        Future<void> open() => tester.pumpWidget(
+          MaterialApp(
+            theme: appTheme(Brightness.light),
+            home: PanePage(api: api, pane: fake.pane, viewState: state),
+          ),
+        );
+        await open();
+        await tester.pumpAndSettle();
+        final field = find.widgetWithText(TextField, 'Message agent');
+        await tester.enterText(field, 'First message');
+        await tester.pump();
+        await tester.tap(find.byTooltip('Send message'));
+        await tester.pumpAndSettle();
+        expect(find.text('Sending…'), findsOneWidget);
+        expect(tester.widget<TextField>(field).controller!.text, isEmpty);
+        await tester.enterText(field, 'New draft');
+        await tester.pumpWidget(const SizedBox.shrink());
+        await open();
+        await tester.pumpAndSettle();
+        expect(find.text('Sending…'), findsOneWidget);
+        expect(
+          tester
+              .widget<IconButton>(
+                find.byWidgetPredicate(
+                  (widget) =>
+                      widget is IconButton && widget.tooltip == 'Send message',
+                ),
+              )
+              .onPressed,
+          isNull,
+        );
+        await tester.pumpWidget(const SizedBox.shrink());
+        if (fail) {
+          fake.sendResponse!.completeError(const ConnectionLost());
+        } else {
+          fake.sendResponse!.complete(const CommandResult('', '', 0));
+        }
+        await tester.pump();
+        await open();
+        await tester.pumpAndSettle();
+        expect(tester.widget<TextField>(field).controller!.text, 'New draft');
+        expect(
+          state.sendAttempt!.status,
+          fail ? PaneSendStatus.unconfirmed : PaneSendStatus.sent,
+        );
+        if (fail) {
+          expect(find.textContaining('Send not confirmed'), findsOneWidget);
+        } else {
+          expect(find.text('Review send'), findsNothing);
+          await tester.tap(find.byTooltip('Message options'));
+          await tester.pumpAndSettle();
+          expect(find.text('Last message sent'), findsOneWidget);
+          await tester.tap(find.text('Last message sent'));
+          await tester.pumpAndSettle();
+          expect(find.text('First message'), findsOneWidget);
+          await tester.tap(find.text('Close'));
+          await tester.pumpAndSettle();
+        }
+        expect(find.text('First message'), findsNothing);
+        if (fail) {
+          await tester.enterText(field, 'Draft while offline');
+          await api.reconnect();
+          await tester.pumpAndSettle();
+          expect(
+            tester.widget<TextField>(field).controller!.text,
+            'Draft while offline',
+          );
+          await tester.tap(find.text('Review send'));
+          await tester.pumpAndSettle();
+          expect(find.text('First message'), findsOneWidget);
+          expect(
+            tester
+                .widget<TextButton>(
+                  find.widgetWithText(TextButton, 'Use as draft'),
+                )
+                .onPressed,
+            isNull,
+          );
+          await tester.tap(find.text('Dismiss'));
+          await tester.pumpAndSettle();
+          expect(
+            tester.widget<TextField>(field).controller!.text,
+            'Draft while offline',
+          );
+        }
+        expect(
+          fake.commands.where((command) => command.first == 'send'),
+          hasLength(1),
+        );
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+        await api.close();
+        state.dispose();
+      },
+    );
+  }
+
+  testWidgets(
+    'uncertain send recovery requires review and an explicit new send',
+    (tester) async {
+      final fake = _FakeControlApi(pane())
+        ..sendResponse = Completer<CommandResult>();
+      final api = ControlConnection(fake, () async => fake);
+      final state = PaneViewState()
+        ..interruptFirst = true
+        ..sendTimeout = 25;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: PanePage(api: api, pane: fake.pane, viewState: state),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final field = find.widgetWithText(TextField, 'Message agent');
+      await tester.enterText(field, 'Recover deliberately');
+      await tester.pump();
+      await tester.tap(find.byTooltip('Send message'));
+      await tester.pump();
+      fake.sendResponse!.completeError(TimeoutException('No acknowledgement'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Review send'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Use as draft'));
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<TextField>(field).controller!.text,
+        'Recover deliberately',
+      );
+      expect(
+        fake.commands.where((command) => command.first == 'send'),
+        hasLength(1),
+      );
+      fake.sendResponse = null;
+      await tester.tap(find.byTooltip('Send message'));
+      await tester.pumpAndSettle();
+      expect(
+        fake.commands.where((command) => command.first == 'send'),
+        hasLength(2),
+      );
+      expect(fake.commands.where((command) => command.first == 'send').last, [
+        'send',
+        '--interrupt',
+        '--timeout',
+        '25',
+        '%7',
+        'Recover deliberately',
+      ]);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await api.close();
+      state.dispose();
+    },
+  );
+
+  testWidgets(
+    'landscape IME keeps multiline caret and 48px send visible with status',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(914, 411);
+      tester.view.padding = const FakeViewPadding(top: 24);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetPadding);
+      addTearDown(tester.view.resetViewInsets);
+      final fake = _FakeControlApi(pane())
+        ..sendResponse = Completer<CommandResult>();
+      final api = ControlConnection(fake, () async => fake);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: appTheme(Brightness.light),
+          home: PanePage(api: api, pane: fake.pane),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final field = find.widgetWithText(TextField, 'Message agent');
+      await tester.enterText(field, 'First send');
+      await tester.pump();
+      await tester.tap(find.byTooltip('Send message'));
+      await tester.pump();
+      await tester.enterText(field, 'line one\nline two\nline three');
+      tester.view.viewInsets = const FakeViewPadding(bottom: 261);
+      api.disconnected = true;
+      await tester.pumpAndSettle();
+      final editableFinder = find.descendant(
+        of: field,
+        matching: find.byType(EditableText),
+      );
+      final editable = tester
+          .state<EditableTextState>(editableFinder)
+          .renderEditable;
+      final caret = editable
+          .getLocalRectForCaret(
+            tester.widget<TextField>(field).controller!.selection.extent,
+          )
+          .shift(editable.localToGlobal(Offset.zero));
+      expect(caret.top, greaterThanOrEqualTo(24));
+      expect(caret.bottom, lessThanOrEqualTo(150));
+      expect(editableFinder.hitTestable(), findsOneWidget);
+      final send = tester.getRect(find.byTooltip('Send message'));
+      expect(send.height, greaterThanOrEqualTo(48));
+      expect(send.bottom, lessThanOrEqualTo(150));
+      expect(tester.takeException(), isNull);
+      fake.sendResponse!.complete(const CommandResult('', '', 0));
+      api.disconnected = false;
+      await tester.pumpAndSettle();
+      expect(find.text('Review send'), findsNothing);
+      expect(find.text('Message sent'), findsNothing);
+      expect(
+        tester.getSize(find.byType(CustomScrollView)).height,
+        greaterThanOrEqualTo(48),
+      );
+      expect(
+        tester.widget<TextField>(field).controller!.text,
+        'line one\nline two\nline three',
+      );
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await api.close();
+    },
+  );
+
   testWidgets('short chats keep the latest answer by the composer', (
     tester,
   ) async {
@@ -476,6 +777,7 @@ class _FakeControlApi implements ControlApi {
   final commands = <List<String>>[];
   final _streams = <StreamController<String>>[];
   bool liveUnavailable = false;
+  Completer<CommandResult>? metadata, sendResponse;
   final transcript = <Map<String, dynamic>>[
     {
       'cursor': 1,
@@ -529,6 +831,9 @@ class _FakeControlApi implements ControlApi {
     Duration timeout = const Duration(seconds: 45),
   }) async {
     commands.add(arguments);
+    if (arguments.first == 'send' && sendResponse != null) {
+      return sendResponse!.future;
+    }
     if (arguments.first == 'transcript') {
       final beforeIndex = arguments.indexOf('--before');
       final limitIndex = arguments.indexOf('--limit');
@@ -553,6 +858,7 @@ class _FakeControlApi implements ControlApi {
       return CommandResult(jsonEncode({'records': page}), '', 0);
     }
     if (arguments.first == 'ps') {
+      if (metadata != null) return metadata!.future;
       return CommandResult(jsonEncode([_paneJson(pane)]), '', 0);
     }
     return const CommandResult('', '', 0);

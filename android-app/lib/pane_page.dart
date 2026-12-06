@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 
 import 'control.dart';
 import 'dialogs.dart';
@@ -25,7 +26,18 @@ class PanePage extends StatefulWidget {
   State<PanePage> createState() => _PanePageState();
 }
 
-class PaneViewState {
+enum PaneSendStatus { pending, sent, unconfirmed }
+
+class PaneSend {
+  PaneSend(this.value, this.interruptFirst, this.timeout);
+  final TextEditingValue value;
+  final bool interruptFirst;
+  final int timeout;
+  PaneSendStatus status = PaneSendStatus.pending;
+  String error = '';
+}
+
+class PaneViewState extends ChangeNotifier {
   double? scrollOffset;
   bool followBottom = true;
   int? seenThroughCursor;
@@ -33,6 +45,58 @@ class PaneViewState {
   List<TranscriptEntry> records = const [];
   int? anchorCursor;
   bool hasEarlier = true, loadedEarlier = false;
+  TextEditingValue draft = TextEditingValue.empty;
+  bool interruptFirst = false;
+  int sendTimeout = 60;
+  PaneSend? sendAttempt;
+  bool _disposed = false;
+  bool get sending => sendAttempt?.status == PaneSendStatus.pending;
+
+  Future<void> send(ControlApi api, String paneId) async {
+    if (draft.text.trim().isEmpty ||
+        sending ||
+        sendAttempt?.status == PaneSendStatus.unconfirmed) {
+      return;
+    }
+    final attempt = PaneSend(draft, interruptFirst, sendTimeout);
+    sendAttempt = attempt;
+    draft = TextEditingValue.empty;
+    notifyListeners();
+    try {
+      await api.command([
+        'send',
+        if (attempt.interruptFirst) '--interrupt',
+        '--timeout',
+        '${attempt.timeout}',
+        paneId,
+        attempt.value.text,
+      ], timeout: Duration(seconds: attempt.timeout + 15));
+      attempt.status = PaneSendStatus.sent;
+    } catch (exception) {
+      attempt.status = PaneSendStatus.unconfirmed;
+      attempt.error = '$exception';
+    }
+    if (!_disposed) notifyListeners();
+  }
+
+  void resolveSend({bool restoreDraft = false}) {
+    final attempt = sendAttempt;
+    if (attempt == null || sending) return;
+    if (restoreDraft) {
+      if (draft.text.isNotEmpty) return;
+      draft = attempt.value;
+      interruptFirst = attempt.interruptFirst;
+      sendTimeout = attempt.timeout;
+    }
+    sendAttempt = null;
+    notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
 }
 
 class _PanePageState extends State<PanePage> with WidgetsBindingObserver {
@@ -45,21 +109,23 @@ class _PanePageState extends State<PanePage> with WidgetsBindingObserver {
   List<TranscriptEntry> records = const [];
   List<_ConversationItem>? cachedOlderItems, cachedNewerItems;
   String error = '';
+  String metadataError = '';
+  bool refreshingMetadata = false;
   bool loading = false,
       refreshing = false,
       refreshAfterCurrent = false,
       loadingEarlier = false,
       loadedEarlier = false,
       hasEarlier = true,
-      sending = false,
-      interruptFirst = false,
       active = true,
       openingLive = false,
       earlierLoadScheduled = false,
       markSeenScheduled = false,
       scrollingToBottom = false,
       bottomScrollCancelled = false;
-  int sendTimeout = 60;
+  bool get sending => viewState.sending;
+  bool get interruptFirst => viewState.interruptFirst;
+  int get sendTimeout => viewState.sendTimeout;
   Timer? timer;
   CommandStream? live;
   StreamSubscription<String>? liveLines, liveErrors;
@@ -71,6 +137,8 @@ class _PanePageState extends State<PanePage> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     viewState = widget.viewState ?? PaneViewState();
+    prompt.value = viewState.draft;
+    viewState.addListener(_viewChanged);
     records = viewState.records;
     hasEarlier = viewState.hasEarlier;
     loadedEarlier = viewState.loadedEarlier;
@@ -92,6 +160,8 @@ class _PanePageState extends State<PanePage> with WidgetsBindingObserver {
     widget.api.removeListener(_connectionChanged);
     WidgetsBinding.instance.removeObserver(this);
     prompt.removeListener(_promptChanged);
+    viewState.removeListener(_viewChanged);
+    if (widget.viewState == null) viewState.dispose();
     prompt.dispose();
     if (scroll.hasClients) _scrollChanged();
     scroll.removeListener(_scrollChanged);
@@ -100,6 +170,12 @@ class _PanePageState extends State<PanePage> with WidgetsBindingObserver {
   }
 
   void _promptChanged() {
+    viewState.draft = prompt.value;
+    if (mounted) setState(() {});
+  }
+
+  void _viewChanged() {
+    if (prompt.value != viewState.draft) prompt.value = viewState.draft;
     if (mounted) setState(() {});
   }
 
@@ -212,29 +288,23 @@ class _PanePageState extends State<PanePage> with WidgetsBindingObserver {
       return;
     }
     refreshing = true;
+    unawaited(_refreshMetadata());
     final serialAtStart = liveSerial;
     if (!quiet && mounted) setState(() => loading = true);
     try {
-      final results = await Future.wait([
-        widget.api.command([
-          'transcript',
-          pane.id,
-          '--limit',
-          '$transcriptPageSize',
-        ]),
-        widget.api.command(['ps', '--json']),
+      final result = await widget.api.command([
+        'transcript',
+        pane.id,
+        '--limit',
+        '$transcriptPageSize',
       ]);
-      final value = jsonDecode(results[0].stdout) as Map<String, dynamic>;
+      final value = jsonDecode(result.stdout) as Map<String, dynamic>;
       final next = (value['records'] as List? ?? const [])
           .map(
             (record) =>
                 TranscriptEntry.fromJson(record as Map<String, dynamic>),
           )
           .toList();
-      final panes = (jsonDecode(results[1].stdout) as List).map(
-        (value) => PaneInfo.fromJson(value as Map<String, dynamic>),
-      );
-      final updated = panes.where((value) => value.id == pane.id).firstOrNull;
       final shouldScroll = records.isEmpty
           ? viewState.followBottom
           : _nearBottom;
@@ -253,8 +323,7 @@ class _PanePageState extends State<PanePage> with WidgetsBindingObserver {
             hasEarlier = next.length >= transcriptPageSize;
             viewState.hasEarlier = hasEarlier;
           }
-          if (updated != null) pane = updated;
-          error = updated == null ? 'This pane is no longer managed.' : '';
+          error = '';
           if (changed && shouldScroll) _scrollToBottom();
         });
         liveArrivals.removeWhere((_, serial) => serial <= serialAtStart);
@@ -274,9 +343,12 @@ class _PanePageState extends State<PanePage> with WidgetsBindingObserver {
   }
 
   Future<void> _refreshMetadata() async {
-    if (refreshing || widget.api.disconnected || widget.api.reconnecting) {
+    if (refreshingMetadata ||
+        widget.api.disconnected ||
+        widget.api.reconnecting) {
       return;
     }
+    refreshingMetadata = true;
     try {
       final result = await widget.api.command(['ps', '--json']);
       final panes = (jsonDecode(result.stdout) as List).map(
@@ -286,13 +358,19 @@ class _PanePageState extends State<PanePage> with WidgetsBindingObserver {
       if (mounted) {
         setState(() {
           if (updated != null) pane = updated;
-          error = updated == null ? 'This pane is no longer managed.' : '';
+          metadataError = updated == null
+              ? 'This pane is no longer managed.'
+              : '';
         });
       }
     } on ConnectionLost {
       if (mounted) setState(() {});
     } catch (exception) {
-      if (mounted) setState(() => error = 'Refresh failed: $exception');
+      if (mounted) {
+        setState(() => metadataError = 'Agent details unavailable: $exception');
+      }
+    } finally {
+      refreshingMetadata = false;
     }
   }
 
@@ -563,27 +641,74 @@ class _PanePageState extends State<PanePage> with WidgetsBindingObserver {
   }
 
   Future<void> send() async {
-    final text = prompt.text;
-    if (text.trim().isEmpty || sending) return;
-    setState(() {
-      sending = true;
-      error = '';
-    });
-    try {
-      await widget.api.command([
-        'send',
-        if (interruptFirst) '--interrupt',
-        '--timeout',
-        '$sendTimeout',
-        pane.id,
-        text,
-      ], timeout: Duration(seconds: sendTimeout + 15));
-      prompt.clear();
-    } catch (exception) {
-      if (mounted) setState(() => error = '$exception');
-    } finally {
-      if (mounted) setState(() => sending = false);
-    }
+    if (widget.api.disconnected || widget.api.reconnecting) return;
+    await viewState.send(widget.api, pane.id);
+  }
+
+  Future<void> reviewSend() async {
+    final attempt = viewState.sendAttempt;
+    if (attempt == null) return;
+    await showDialog<void>(
+      context: context,
+      builder: (context) => ListenableBuilder(
+        listenable: viewState,
+        builder: (context, _) => AlertDialog(
+          title: Text(switch (attempt.status) {
+            PaneSendStatus.pending => 'Sending message…',
+            PaneSendStatus.sent => 'Message sent',
+            PaneSendStatus.unconfirmed => 'Send not confirmed',
+          }),
+          scrollable: true,
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (attempt.status == PaneSendStatus.unconfirmed) ...[
+                const Text(
+                  'The message may have reached the agent. Check the conversation before sending it again. Nothing will be retried automatically.',
+                ),
+                const SizedBox(height: 12),
+              ],
+              SelectableText(attempt.value.text),
+              if (attempt.error.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Text(attempt.error),
+              ],
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () =>
+                  Clipboard.setData(ClipboardData(text: attempt.value.text)),
+              child: const Text('Copy message'),
+            ),
+            if (attempt.status == PaneSendStatus.unconfirmed)
+              TextButton(
+                onPressed: viewState.draft.text.isNotEmpty
+                    ? null
+                    : () {
+                        viewState.resolveSend(restoreDraft: true);
+                        Navigator.pop(context);
+                      },
+                child: const Text('Use as draft'),
+              ),
+            TextButton(
+              onPressed: () {
+                if (attempt.status == PaneSendStatus.unconfirmed) {
+                  viewState.resolveSend();
+                }
+                Navigator.pop(context);
+              },
+              child: Text(
+                attempt.status == PaneSendStatus.unconfirmed
+                    ? 'Dismiss'
+                    : 'Close',
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Future<void> forkPane() async {
@@ -691,7 +816,7 @@ class _PanePageState extends State<PanePage> with WidgetsBindingObserver {
       ),
     );
     controller.dispose();
-    if (value != null && mounted) setState(() => sendTimeout = value);
+    if (value != null && mounted) setState(() => viewState.sendTimeout = value);
   }
 
   Future<void> showPaneDetails() => showModalBottomSheet<void>(
@@ -795,270 +920,352 @@ class _PanePageState extends State<PanePage> with WidgetsBindingObserver {
     final bottomAlignShortChat =
         !hasEarlier && olderItems.isEmpty && newerItems.length <= 12;
     final disconnected = widget.api.disconnected || widget.api.reconnecting;
+    final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
+    final compact =
+        MediaQuery.sizeOf(context).height -
+            MediaQuery.viewInsetsOf(context).bottom <
+        300;
+    final attempt = viewState.sendAttempt;
+    final sendStatus = switch (attempt?.status) {
+      PaneSendStatus.pending => 'Sending…',
+      PaneSendStatus.sent => '',
+      PaneSendStatus.unconfirmed => 'Send not confirmed',
+      null => '',
+    };
+    final notices = [
+      if (disconnected)
+        widget.api.reconnecting ? 'Reconnecting…' : 'Connection lost',
+      if (sendStatus.isNotEmpty) sendStatus,
+      if (error.isNotEmpty) error,
+      if (metadataError.isNotEmpty) metadataError,
+    ].join(' · ');
     return Scaffold(
-      appBar: AppBar(
-        titleSpacing: 4,
-        title: InkWell(
-          borderRadius: BorderRadius.circular(8),
-          onTap: showPaneDetails,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  pane.title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.titleMedium,
-                ),
-                Text(
-                  '${pane.id} · ${_words(pane.detailedState)}',
-                  style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+      appBar: compact
+          ? null
+          : AppBar(
+              titleSpacing: 4,
+              title: InkWell(
+                borderRadius: BorderRadius.circular(8),
+                onTap: showPaneDetails,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
                   ),
-                ),
-              ],
-            ),
-          ),
-        ),
-        actions: [
-          IconButton(
-            tooltip: 'Refresh chat',
-            onPressed: loading
-                ? null
-                : () {
-                    refresh();
-                    _startLive();
-                  },
-            icon: const Icon(Icons.refresh),
-          ),
-          PopupMenuButton<String>(
-            onSelected: (value) => switch (value) {
-              'details' => showPaneDetails(),
-              'fork' => forkPane(),
-              'tags' => manageTags(),
-              'interrupt' => interrupt(),
-              'kill' => kill(),
-              _ => Future<void>.value(),
-            },
-            itemBuilder: (_) => const [
-              PopupMenuItem(value: 'details', child: Text('Agent details')),
-              PopupMenuItem(value: 'fork', child: Text('Fork')),
-              PopupMenuItem(value: 'tags', child: Text('Manage tags')),
-              PopupMenuItem(value: 'interrupt', child: Text('Interrupt')),
-              PopupMenuItem(value: 'kill', child: Text('Kill')),
-            ],
-          ),
-        ],
-      ),
-      body: Column(
-        children: [
-          if (disconnected)
-            MaterialBanner(
-              content: Text(
-                widget.api.reconnecting ? 'Reconnecting…' : 'Connection lost',
-              ),
-              actions: [
-                if (!widget.api.reconnecting)
-                  TextButton(
-                    onPressed: reconnect,
-                    child: const Text('Reconnect'),
-                  ),
-              ],
-            ),
-          if (error.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-              child: ErrorBox(error),
-            ),
-          Expanded(
-            child: Stack(
-              children: [
-                Positioned.fill(
-                  child: loading && records.isEmpty
-                      ? const Center(child: CircularProgressIndicator())
-                      : records.isEmpty
-                      ? const EmptyState(
-                          Icons.chat_bubble_outline,
-                          'No messages yet',
-                          'Send a message to start this conversation.',
-                        )
-                      : NotificationListener<ScrollNotification>(
-                          onNotification: (notification) {
-                            if (notification is ScrollStartNotification &&
-                                notification.dragDetails != null) {
-                              bottomScrollCancelled = true;
-                            }
-                            if (notification is OverscrollNotification &&
-                                notification.dragDetails != null &&
-                                notification.overscroll < 0) {
-                              _scheduleEarlierLoad();
-                            }
-                            return false;
-                          },
-                          child: CustomScrollView(
-                            controller: scroll,
-                            physics: const AlwaysScrollableScrollPhysics(),
-                            center: const ValueKey('newer'),
-                            slivers: [
-                              if (loadingEarlier || olderItems.isNotEmpty)
-                                SliverPadding(
-                                  padding: const EdgeInsets.fromLTRB(
-                                    12,
-                                    16,
-                                    12,
-                                    0,
-                                  ),
-                                  sliver: SliverList(
-                                    delegate: SliverChildBuilderDelegate(
-                                      (context, index) =>
-                                          loadingEarlier &&
-                                              index == olderItems.length
-                                          ? _buildHistoryProgress()
-                                          : _buildConversationItem(
-                                              olderItems[index],
-                                            ),
-                                      childCount:
-                                          olderItems.length +
-                                          (loadingEarlier ? 1 : 0),
-                                    ),
-                                  ),
-                                ),
-                              SliverPadding(
-                                key: const ValueKey('newer'),
-                                padding: const EdgeInsets.fromLTRB(
-                                  12,
-                                  16,
-                                  12,
-                                  12,
-                                ),
-                                sliver: bottomAlignShortChat
-                                    ? SliverFillRemaining(
-                                        hasScrollBody: false,
-                                        child: Column(
-                                          mainAxisSize: MainAxisSize.min,
-                                          mainAxisAlignment:
-                                              MainAxisAlignment.end,
-                                          children: [
-                                            for (final item in newerItems)
-                                              _buildConversationItem(item),
-                                          ],
-                                        ),
-                                      )
-                                    : SliverList(
-                                        delegate: SliverChildBuilderDelegate(
-                                          (context, index) =>
-                                              _buildConversationItem(
-                                                newerItems[index],
-                                              ),
-                                          childCount: newerItems.length,
-                                        ),
-                                      ),
-                              ),
-                            ],
-                          ),
-                        ),
-                ),
-                if (unseenCount > 0)
-                  Positioned(
-                    right: 16,
-                    bottom: 12,
-                    child: FilledButton.tonalIcon(
-                      onPressed: _jumpToLatest,
-                      icon: const Icon(Icons.arrow_downward),
-                      label: Text(
-                        '$unseenCount new ${unseenCount == 1 ? 'message' : 'messages'}',
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        pane.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.titleMedium,
                       ),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          SafeArea(
-            top: false,
-            child: Material(
-              color: Theme.of(context).colorScheme.surfaceContainer,
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(12, 10, 8, 8),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.end,
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            controller: prompt,
-                            minLines: 1,
-                            maxLines: 6,
-                            enabled: !sending && !widget.api.disconnected,
-                            textCapitalization: TextCapitalization.sentences,
-                            decoration: const InputDecoration(
-                              hintText: 'Message agent',
-                              filled: true,
-                            ),
-                          ),
-                        ),
-                        PopupMenuButton<String>(
-                          tooltip: 'Message options',
-                          enabled: !sending,
-                          icon: const Icon(Icons.tune),
-                          onSelected: (value) {
-                            if (value == 'interrupt') {
-                              setState(() => interruptFirst = !interruptFirst);
-                            } else if (value == 'timeout') {
-                              setSendTimeout();
-                            }
-                          },
-                          itemBuilder: (_) => [
-                            CheckedPopupMenuItem(
-                              value: 'interrupt',
-                              checked: interruptFirst,
-                              child: const Text('Interrupt before sending'),
-                            ),
-                            PopupMenuItem(
-                              value: 'timeout',
-                              child: Text('Send timeout · ${sendTimeout}s'),
-                            ),
-                          ],
-                        ),
-                        IconButton.filled(
-                          tooltip: 'Send message',
-                          onPressed:
-                              sending ||
-                                  widget.api.disconnected ||
-                                  prompt.text.trim().isEmpty
-                              ? null
-                              : send,
-                          icon: sending
-                              ? const SizedBox.square(
-                                  dimension: 20,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                  ),
-                                )
-                              : const Icon(Icons.arrow_upward),
-                        ),
-                      ],
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.only(left: 12, top: 4),
-                      child: Text(
-                        'Local commands start with ! · ${sendTimeout}s'
-                        '${interruptFirst ? ' · interrupt first' : ''}',
+                      Text(
+                        '${pane.id} · ${_words(pane.detailedState)}',
                         style: Theme.of(context).textTheme.labelSmall?.copyWith(
                           color: Theme.of(context).colorScheme.onSurfaceVariant,
                         ),
                       ),
+                    ],
+                  ),
+                ),
+              ),
+              actions: [
+                IconButton(
+                  tooltip: 'Refresh chat',
+                  onPressed: loading
+                      ? null
+                      : () {
+                          refresh();
+                          _startLive();
+                        },
+                  icon: const Icon(Icons.refresh),
+                ),
+                PopupMenuButton<String>(
+                  onSelected: (value) => switch (value) {
+                    'details' => showPaneDetails(),
+                    'fork' => forkPane(),
+                    'tags' => manageTags(),
+                    'interrupt' => interrupt(),
+                    'kill' => kill(),
+                    _ => Future<void>.value(),
+                  },
+                  itemBuilder: (_) => const [
+                    PopupMenuItem(
+                      value: 'details',
+                      child: Text('Agent details'),
                     ),
+                    PopupMenuItem(value: 'fork', child: Text('Fork')),
+                    PopupMenuItem(value: 'tags', child: Text('Manage tags')),
+                    PopupMenuItem(value: 'interrupt', child: Text('Interrupt')),
+                    PopupMenuItem(value: 'kill', child: Text('Kill')),
+                  ],
+                ),
+              ],
+            ),
+      body: SafeArea(
+        top: compact,
+        bottom: false,
+        child: Column(
+          children: [
+            if (notices.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Tooltip(
+                        message: notices,
+                        child: Text(
+                          notices,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ),
+                    if (attempt != null &&
+                        attempt.status != PaneSendStatus.sent)
+                      TextButton(
+                        onPressed: reviewSend,
+                        child: const Text('Review send'),
+                      ),
+                    if (disconnected && !widget.api.reconnecting)
+                      TextButton(
+                        onPressed: reconnect,
+                        child: const Text('Reconnect'),
+                      ),
+                    if (attempt == null &&
+                        (!disconnected || widget.api.reconnecting))
+                      const SizedBox(height: 32),
                   ],
                 ),
               ),
+            Expanded(
+              child: Stack(
+                children: [
+                  Positioned.fill(
+                    child: loading && records.isEmpty
+                        ? const Center(child: CircularProgressIndicator())
+                        : records.isEmpty
+                        ? const EmptyState(
+                            Icons.chat_bubble_outline,
+                            'No messages yet',
+                            'Send a message to start this conversation.',
+                          )
+                        : NotificationListener<ScrollNotification>(
+                            onNotification: (notification) {
+                              if (notification is ScrollStartNotification &&
+                                  notification.dragDetails != null) {
+                                bottomScrollCancelled = true;
+                              }
+                              if (notification is OverscrollNotification &&
+                                  notification.dragDetails != null &&
+                                  notification.overscroll < 0) {
+                                _scheduleEarlierLoad();
+                              }
+                              return false;
+                            },
+                            child: CustomScrollView(
+                              controller: scroll,
+                              physics: const AlwaysScrollableScrollPhysics(),
+                              center: const ValueKey('newer'),
+                              slivers: [
+                                if (loadingEarlier || olderItems.isNotEmpty)
+                                  SliverPadding(
+                                    padding: const EdgeInsets.fromLTRB(
+                                      12,
+                                      16,
+                                      12,
+                                      0,
+                                    ),
+                                    sliver: SliverList(
+                                      delegate: SliverChildBuilderDelegate(
+                                        (context, index) =>
+                                            loadingEarlier &&
+                                                index == olderItems.length
+                                            ? _buildHistoryProgress()
+                                            : _buildConversationItem(
+                                                olderItems[index],
+                                              ),
+                                        childCount:
+                                            olderItems.length +
+                                            (loadingEarlier ? 1 : 0),
+                                      ),
+                                    ),
+                                  ),
+                                SliverPadding(
+                                  key: const ValueKey('newer'),
+                                  padding: const EdgeInsets.fromLTRB(
+                                    12,
+                                    16,
+                                    12,
+                                    12,
+                                  ),
+                                  sliver: bottomAlignShortChat
+                                      ? SliverFillRemaining(
+                                          hasScrollBody: false,
+                                          child: Column(
+                                            mainAxisSize: MainAxisSize.min,
+                                            mainAxisAlignment:
+                                                MainAxisAlignment.end,
+                                            children: [
+                                              for (final item in newerItems)
+                                                _buildConversationItem(item),
+                                            ],
+                                          ),
+                                        )
+                                      : SliverList(
+                                          delegate: SliverChildBuilderDelegate(
+                                            (context, index) =>
+                                                _buildConversationItem(
+                                                  newerItems[index],
+                                                ),
+                                            childCount: newerItems.length,
+                                          ),
+                                        ),
+                                ),
+                              ],
+                            ),
+                          ),
+                  ),
+                  if (unseenCount > 0)
+                    Positioned(
+                      right: 16,
+                      bottom: 12,
+                      child: FilledButton.tonalIcon(
+                        onPressed: _jumpToLatest,
+                        icon: const Icon(Icons.arrow_downward),
+                        label: Text(
+                          '$unseenCount new ${unseenCount == 1 ? 'message' : 'messages'}',
+                        ),
+                      ),
+                    ),
+                ],
+              ),
             ),
-          ),
-        ],
+            SafeArea(
+              top: false,
+              child: Material(
+                color: Theme.of(context).colorScheme.surfaceContainer,
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    12,
+                    keyboardOpen ? 4 : 10,
+                    8,
+                    keyboardOpen ? 4 : 8,
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              controller: prompt,
+                              minLines: 1,
+                              maxLines: compact ? 2 : 6,
+                              textCapitalization: TextCapitalization.sentences,
+                              decoration: InputDecoration(
+                                hintText: 'Message agent',
+                                filled: true,
+                                isDense: keyboardOpen,
+                                contentPadding: keyboardOpen
+                                    ? const EdgeInsets.symmetric(
+                                        horizontal: 12,
+                                        vertical: 8,
+                                      )
+                                    : null,
+                              ),
+                            ),
+                          ),
+                          PopupMenuButton<String>(
+                            tooltip: 'Message options',
+                            icon: const Icon(Icons.tune),
+                            onSelected: (value) {
+                              if (value == 'review-send') {
+                                reviewSend();
+                              } else if (value == 'interrupt') {
+                                setState(
+                                  () => viewState.interruptFirst =
+                                      !interruptFirst,
+                                );
+                              } else if (value == 'timeout') {
+                                setSendTimeout();
+                              }
+                            },
+                            itemBuilder: (_) => [
+                              if (attempt != null)
+                                PopupMenuItem(
+                                  value: 'review-send',
+                                  child: Text(
+                                    attempt.status == PaneSendStatus.sent
+                                        ? 'Last message sent'
+                                        : 'Review send',
+                                  ),
+                                ),
+                              CheckedPopupMenuItem(
+                                value: 'interrupt',
+                                checked: interruptFirst,
+                                child: const Text('Interrupt before sending'),
+                              ),
+                              PopupMenuItem(
+                                value: 'timeout',
+                                child: Text('Send timeout · ${sendTimeout}s'),
+                              ),
+                            ],
+                          ),
+                          IconButton.filled(
+                            tooltip: 'Send message',
+                            onPressed:
+                                sending ||
+                                    attempt?.status ==
+                                        PaneSendStatus.unconfirmed ||
+                                    disconnected ||
+                                    prompt.text.trim().isEmpty
+                                ? null
+                                : send,
+                            constraints: const BoxConstraints(
+                              minWidth: 48,
+                              minHeight: 48,
+                            ),
+                            icon: Icon(
+                              attempt?.status == PaneSendStatus.sent &&
+                                      prompt.text.isEmpty
+                                  ? Icons.check
+                                  : Icons.arrow_upward,
+                              semanticLabel:
+                                  attempt?.status == PaneSendStatus.sent &&
+                                      prompt.text.isEmpty
+                                  ? 'Message sent'
+                                  : null,
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (!keyboardOpen)
+                        Padding(
+                          padding: const EdgeInsets.only(left: 12, top: 4),
+                          child: Text(
+                            'Local commands start with ! · ${sendTimeout}s'
+                            '${interruptFirst ? ' · interrupt first' : ''}',
+                            style: Theme.of(context).textTheme.labelSmall
+                                ?.copyWith(
+                                  color: Theme.of(
+                                    context,
+                                  ).colorScheme.onSurfaceVariant,
+                                ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
