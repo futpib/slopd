@@ -138,29 +138,105 @@ void main() {
       await tester.pump();
       expect(api.closed, isFalse);
       expect(find.byType(Dashboard), findsOneWidget);
+      await tester.pageBack();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(store.completion.isCompleted, isFalse);
+      expect(api.closed, isTrue);
+      expect(
+        tester
+            .widget<FilledButton>(find.widgetWithText(FilledButton, 'Connect'))
+            .onPressed,
+        isNotNull,
+      );
       store.completion.complete();
       await tester.pumpAndSettle();
       expect(store.saved.single.host, 'server');
-      await tester.pageBack();
-      await tester.pumpAndSettle();
       expect(find.text('Connection cancelled. Ready to retry.'), findsNothing);
       expect(find.text('Connect'), findsOneWidget);
       expect(api.closed, isTrue);
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  for (final fail in [false, true]) {
+    testWidgets(
+      'background profile saves preserve a newer connection (fail=$fail)',
+      (tester) async {
+        final store = _DelayedStore();
+        final second = Completer<ControlApi>();
+        final firstApi = _Control();
+        final secondApi = _Control();
+        await tester.pumpWidget(
+          MaterialApp(
+            home: ConnectionsPage(
+              store: store,
+              connectControl:
+                  (
+                    profile,
+                    verify, {
+                    onAuthenticationRequest,
+                    cancellation,
+                  }) async =>
+                      profile.host == 'first' ? firstApi : await second.future,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('SSH'));
+        final target = find.widgetWithText(TextField, 'Target');
+        await tester.enterText(target, 'alice@first');
+        await tester.tap(find.text('Connect'));
+        await tester.pumpAndSettle();
+        expect(store.writeCalls, 1);
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        expect(firstApi.closed, isTrue);
+        await tester.enterText(target, 'alice@second');
+        await tester.tap(find.text('Connect'));
+        await tester.pump();
+        if (fail) {
+          store.completion.completeError(StateError('old save failed'));
+          await tester.pump();
+          expect(find.textContaining('old save failed'), findsNothing);
+          expect(find.text('Cancel connection'), findsOneWidget);
+        }
+        second.complete(secondApi);
+        await tester.pumpAndSettle();
+        expect(find.byType(Dashboard), findsOneWidget);
+        if (!fail) {
+          expect(store.writeCalls, 1);
+          store.completion.complete();
+          await tester.pumpAndSettle();
+        }
+        expect(
+          store.saved.map((p) => p.host),
+          fail ? ['second'] : ['first', 'second'],
+        );
+        expect(store.writeCalls, 2);
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        expect(find.textContaining('old save failed'), findsNothing);
+        expect(find.text('Connect'), findsOneWidget);
+        expect(secondApi.closed, isTrue);
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
 }
 
 class _DelayedStore extends ProfileStore {
   final completion = Completer<void>();
   List<Profile> saved = [];
   bool writing = false;
+  int writeCalls = 0;
   @override
   Future<List<Profile>> load() async => saved;
   @override
   Future<void> save(List<Profile> profiles) async {
     writing = true;
-    await completion.future;
+    writeCalls++;
+    if (writeCalls == 1) await completion.future;
     saved = profiles;
   }
 }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -115,6 +116,7 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
   AuthenticationDialog? authentication;
   int attemptGeneration = 0;
   String? notice;
+  Future<void> profileWrites = Future<void>.value();
   @override
   void initState() {
     super.initState();
@@ -129,7 +131,7 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
     super.dispose();
   }
 
-  Future<void> load() async {
+  Future<void> load({bool reportErrors = true}) async {
     try {
       final saved = await store.load();
       final identities = await IdentityStore().load();
@@ -145,6 +147,7 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
         });
       }
     } catch (e) {
+      if (!reportErrors) rethrow;
       if (mounted) setState(() => error = '$e');
     }
   }
@@ -155,6 +158,20 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
     ).push<void>(MaterialPageRoute(builder: (_) => const KeysPage()));
     await load();
   }
+
+  Future<void> updateProfiles(void Function(List<Profile>) update) {
+    final write = profileWrites.then((_) async {
+      final latest = [...await store.load()];
+      update(latest);
+      await store.save(latest);
+      await load(reportErrors: false);
+    });
+    profileWrites = write.catchError((Object _) {});
+    return write;
+  }
+
+  bool sameProfile(Profile a, Profile b) =>
+      jsonEncode(a.toJson()) == jsonEncode(b.toJson());
 
   Future<void> edit([Profile? original]) async {
     final result = await Navigator.of(context).push<Profile>(
@@ -168,14 +185,16 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
     );
     if (result == null) return;
     try {
-      final updated = [...profiles];
-      if (original == null || !updated.contains(original)) {
-        updated.add(result);
-      } else {
-        updated[updated.indexOf(original)] = result;
-      }
-      await store.save(updated);
-      await load();
+      await updateProfiles((updated) {
+        final index = original == null
+            ? -1
+            : updated.indexWhere((p) => sameProfile(p, original));
+        if (index < 0) {
+          updated.add(result);
+        } else {
+          updated[index] = result;
+        }
+      });
     } catch (e) {
       if (mounted) setState(() => error = '$e');
     }
@@ -305,25 +324,26 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
           ),
         );
         Future<void> rememberProfile() async {
-          if (!save ||
-              profiles.any(
+          if (!save) return;
+          try {
+            await updateProfiles((latest) {
+              if (!latest.any(
                 (p) =>
                     p.hostIdentity == profile.hostIdentity &&
                     p.user == profile.user,
               )) {
-            return;
-          }
-          try {
-            await store.save([...profiles, profile]);
-            await load();
+                latest.add(profile);
+              }
+            });
           } catch (e) {
-            if (mounted) {
+            if (mounted && generation == attemptGeneration) {
               setState(() => error = 'Could not save connection: $e');
             }
           }
         }
 
-        await Future.wait([route, rememberProfile()]);
+        unawaited(rememberProfile());
+        await route;
       } finally {
         await api.close();
         api.dispose();
@@ -381,8 +401,9 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
       if (keyOnly) {
         await store.forget(profile.hostIdentity);
       } else {
-        await store.save([...profiles]..remove(profile));
-        await load();
+        await updateProfiles(
+          (latest) => latest.removeWhere((p) => sameProfile(p, profile)),
+        );
       }
     } catch (e) {
       if (mounted) setState(() => error = '$e');
