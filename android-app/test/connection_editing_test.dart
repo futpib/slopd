@@ -8,6 +8,58 @@ import 'package:slopd_control/identities.dart';
 void main() {
   setUp(() => FlutterSecureStorage.setMockInitialValues({}));
 
+  for (final useKey in [false, true]) {
+    testWidgets('empty connection options preserve SSH and key=$useKey', (
+      tester,
+    ) async {
+      final key = await IdentityStore().generate('Phone');
+      await tester.pumpWidget(const MaterialApp(home: ConnectionsPage()));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('SSH'));
+      if (!useKey) {
+        await tester.tap(find.byType(DropdownButtonFormField<String>));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Password / no SSH key').last);
+      }
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Connection options'));
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<TransportSelector>(find.byType(TransportSelector)).iroh,
+        isFalse,
+      );
+      expect(
+        tester
+            .widget<TextFormField>(find.widgetWithText(TextFormField, 'Target'))
+            .controller!
+            .text,
+        isEmpty,
+      );
+      expect(
+        tester
+            .widget<SegmentedButton<bool>>(
+              find.byType(SegmentedButton<bool>).last,
+            )
+            .selected,
+        {!useKey},
+      );
+      if (useKey) {
+        expect(
+          tester
+              .widget<DropdownButtonFormField<String>>(
+                find.byType(DropdownButtonFormField<String>).first,
+              )
+              .initialValue,
+          key.id,
+        );
+      }
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(find.text('Discard connection changes?'), findsNothing);
+      expect(find.byType(ConnectionsPage), findsOneWidget);
+    });
+  }
+
   testWidgets(
     'no-key quick connect selection survives returning from key management',
     (tester) async {

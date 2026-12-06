@@ -142,7 +142,13 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
 
   Future<void> edit([Profile? original]) async {
     final result = await Navigator.of(context).push<Profile>(
-      MaterialPageRoute(builder: (_) => ProfilePage(profile: original)),
+      MaterialPageRoute(
+        builder: (_) => ProfilePage(
+          profile: original,
+          initialIroh: iroh,
+          initialKeyId: keyId,
+        ),
+      ),
     );
     if (result == null) return;
     try {
@@ -508,8 +514,15 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
 }
 
 class ProfilePage extends StatefulWidget {
-  const ProfilePage({super.key, this.profile});
+  const ProfilePage({
+    super.key,
+    this.profile,
+    this.initialIroh = true,
+    this.initialKeyId,
+  });
   final Profile? profile;
+  final bool initialIroh;
+  final String? initialKeyId;
   @override
   State<ProfilePage> createState() => _ProfilePageState();
 }
@@ -566,12 +579,15 @@ class _ProfilePageState extends State<ProfilePage> {
   void initState() {
     super.initState();
     final p = widget.profile;
-    iroh = p?.iroh ?? true;
-    password =
-        p == null ||
-        p.password.isNotEmpty ||
-        (p.keyId.isEmpty && p.privateKey.isEmpty);
-    keyId = p?.keyId.isNotEmpty == true ? p!.keyId : null;
+    iroh = p?.iroh ?? widget.initialIroh;
+    password = p == null
+        ? widget.initialKeyId?.isNotEmpty != true
+        : p.password.isNotEmpty || (p.keyId.isEmpty && p.privateKey.isEmpty);
+    keyId = p == null
+        ? widget.initialKeyId
+        : p.keyId.isNotEmpty
+        ? p.keyId
+        : null;
     additionalKeyIds = List.of(p?.additionalKeyIds ?? const []);
     fields = {
       for (final e in {
