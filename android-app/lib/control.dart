@@ -295,6 +295,20 @@ class AuthenticationCancellation {
   void cancel() {
     if (!isCancelled) _cancelled.complete();
   }
+
+  Future<T> waitFor<T>(
+    Future<T> operation, {
+    FutureOr<void> Function(T)? onCancelled,
+  }) => Future.any([
+    operation.then((value) async {
+      if (isCancelled) {
+        await onCancelled?.call(value);
+        throw const AuthenticationCancelled();
+      }
+      return value;
+    }),
+    whenCancelled.then<T>((_) => throw const AuthenticationCancelled()),
+  ]);
 }
 
 class AuthenticationCancelled implements Exception {
@@ -321,6 +335,9 @@ class SshControl implements ControlApi {
     var retry = false;
     var submittedFailures = 0;
     while (true) {
+      if (cancellation?.isCancelled == true) {
+        throw const AuthenticationCancelled();
+      }
       var submitted = false;
       var interactiveRequested = false;
       try {
@@ -366,11 +383,16 @@ class SshControl implements ControlApi {
     SSHSocket? socket;
     (Object, StackTrace)? verificationFailure;
     var cancelled = false, active = true, savedPasswordUsed = retry;
+    Future<T> waitFor<T>(
+      Future<T> operation, {
+      FutureOr<void> Function(T)? onCancelled,
+    }) =>
+        cancellation?.waitFor(operation, onCancelled: onCancelled) ?? operation;
     Future<List<String>?> ask(SSHUserInfoRequest request) async {
-      if (!active) return null;
+      if (!active || cancellation?.isCancelled == true) return null;
       if (request.prompts.isEmpty && onAuthenticationRequest == null) return [];
       final responses = await onAuthenticationRequest!(request, retry);
-      if (!active) return null;
+      if (!active || cancellation?.isCancelled == true) return null;
       if (responses == null) {
         cancelled = true;
         client?.close();
@@ -383,7 +405,9 @@ class SshControl implements ControlApi {
     try {
       final selected = <SSHIdentity>[];
       for (final id in profile.selectedKeyIds) {
-        selected.addAll((await IdentityStore().get(id)).createIdentities());
+        selected.addAll(
+          (await waitFor(IdentityStore().get(id))).createIdentities(),
+        );
       }
       if (selected.isEmpty && profile.privateKey.trim().isNotEmpty) {
         selected.addAll(
@@ -395,12 +419,18 @@ class SshControl implements ControlApi {
       }
       final identities = selected.isEmpty ? null : selected;
       if (profile.iroh) {
-        tunnel = await IrohTransport.connect(profile.host, profile.relays);
+        tunnel = await waitFor<int>(
+          IrohTransport.connect(profile.host, profile.relays),
+          onCancelled: IrohTransport.disconnect,
+        );
       }
-      socket = await SSHSocket.connect(
-        tunnel == null ? profile.host : '127.0.0.1',
-        tunnel ?? profile.port,
-        timeout: const Duration(seconds: 30),
+      socket = await waitFor<SSHSocket>(
+        SSHSocket.connect(
+          tunnel == null ? profile.host : '127.0.0.1',
+          tunnel ?? profile.port,
+          timeout: const Duration(seconds: 30),
+        ),
+        onCancelled: (socket) => socket.close(),
       );
       client = SSHClient(
         socket,
@@ -445,19 +475,18 @@ class SshControl implements ControlApi {
         },
         keepAliveInterval: const Duration(seconds: 15),
       );
-      await Future.any([
-        client.authenticated,
-        if (cancellation != null)
-          cancellation.whenCancelled.then((_) {
-            throw const AuthenticationCancelled();
-          }),
-      ]).timeout(const Duration(minutes: 2));
+      await waitFor(client.authenticated).timeout(const Duration(minutes: 2));
+      if (cancellation?.isCancelled == true) {
+        throw const AuthenticationCancelled();
+      }
       return SshControl._(client, profile, tunnel);
     } catch (_) {
       client?.close();
       if (client == null) socket?.close();
       if (tunnel != null) await IrohTransport.disconnect(tunnel);
-      if (cancelled) throw const AuthenticationCancelled();
+      if (cancelled || cancellation?.isCancelled == true) {
+        throw const AuthenticationCancelled();
+      }
       final failure = verificationFailure;
       if (failure != null) Error.throwWithStackTrace(failure.$1, failure.$2);
       rethrow;

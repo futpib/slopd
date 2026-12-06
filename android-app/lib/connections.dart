@@ -88,18 +88,33 @@ class TransportSelector extends StatelessWidget {
 }
 
 class ConnectionsPage extends StatefulWidget {
-  const ConnectionsPage({super.key});
+  const ConnectionsPage({
+    super.key,
+    this.connectControl = SshControl.connect,
+    this.store = const ProfileStore(),
+  });
+  final ProfileStore store;
+  final Future<ControlApi> Function(
+    Profile profile,
+    Future<bool> Function(String, String) verify, {
+    AuthenticationRequest? onAuthenticationRequest,
+    AuthenticationCancellation? cancellation,
+  })
+  connectControl;
   @override
   State<ConnectionsPage> createState() => _ConnectionsPageState();
 }
 
 class _ConnectionsPageState extends State<ConnectionsPage> {
-  final store = const ProfileStore(), target = TextEditingController();
+  final target = TextEditingController();
+  ProfileStore get store => widget.store;
   List<Profile> profiles = [];
   List<Identity> keys = [];
   String? keyId, error;
   bool busy = false, iroh = true;
   AuthenticationDialog? authentication;
+  int attemptGeneration = 0;
+  String? notice;
   @override
   void initState() {
     super.initState();
@@ -108,6 +123,7 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
 
   @override
   void dispose() {
+    attemptGeneration++;
     authentication?.close();
     target.dispose();
     super.dispose();
@@ -183,101 +199,103 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
   }
 
   Future<void> connect(Profile profile, {bool save = false}) async {
+    if (busy) return;
+    final generation = ++attemptGeneration;
     setState(() {
       busy = true;
       error = null;
+      notice = null;
     });
     Future<ControlApi> open() async {
       final dialog = AuthenticationDialog(context, Target.of(profile));
       authentication = dialog;
-      return SshControl.connect(
-        profile,
-        (type, fingerprint) async {
-          final saved = await store.hostKey(profile.hostIdentity),
-              key = '$type $fingerprint';
-          if (saved != null) {
-            if (saved != key) {
-              throw StateError(
-                'SSH host key changed for ${profile.host}.\nSaved: $saved\nReceived: $key',
-              );
+      return dialog.cancellation
+          .waitFor(
+            widget.connectControl(
+              profile,
+              (type, fingerprint) async {
+                final saved = await store.hostKey(profile.hostIdentity),
+                    key = '$type $fingerprint';
+                if (saved != null) {
+                  if (saved != key) {
+                    throw StateError(
+                      'SSH host key changed for ${profile.host}.\nSaved: $saved\nReceived: $key',
+                    );
+                  }
+                  return true;
+                }
+                if (!mounted || !dialog.active) return false;
+                final trusted =
+                    await dialog.show<bool>(
+                      (context) => AlertDialog(
+                        icon: const Icon(Icons.fingerprint, size: 32),
+                        title: const Text('Trust SSH host key?'),
+                        content: SingleChildScrollView(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                profile.name,
+                                style: Theme.of(context).textTheme.titleMedium,
+                              ),
+                              const SizedBox(height: 8),
+                              Text(
+                                profile.host,
+                                maxLines: 3,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              const SizedBox(height: 20),
+                              Text(
+                                type,
+                                style: Theme.of(context).textTheme.labelMedium,
+                              ),
+                              const SizedBox(height: 8),
+                              SelectableText(fingerprint, style: mono),
+                              const SizedBox(height: 20),
+                              const Text(
+                                'Compare this fingerprint with your server. Future connections must use the same key.',
+                              ),
+                            ],
+                          ),
+                        ),
+                        actions: [
+                          TextButton(
+                            onPressed: () => Navigator.pop(context, false),
+                            child: const Text('Cancel'),
+                          ),
+                          FilledButton(
+                            onPressed: () => Navigator.pop(context, true),
+                            child: const Text('Trust'),
+                          ),
+                        ],
+                      ),
+                    ) ??
+                    false;
+                if (trusted && dialog.active) {
+                  await store.trust(profile.hostIdentity, key);
+                }
+                return trusted && dialog.active;
+              },
+              onAuthenticationRequest: dialog.request,
+              cancellation: dialog.cancellation,
+            ),
+            onCancelled: (api) => api.close(),
+          )
+          .whenComplete(() {
+            dialog.close();
+            if (authentication == dialog) {
+              authentication = null;
+              if (mounted) setState(() {});
             }
-            return true;
-          }
-          if (!mounted) return false;
-          final trusted =
-              await dialog.show<bool>(
-                (context) => AlertDialog(
-                  icon: const Icon(Icons.fingerprint, size: 32),
-                  title: const Text('Trust SSH host key?'),
-                  content: SingleChildScrollView(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          profile.name,
-                          style: Theme.of(context).textTheme.titleMedium,
-                        ),
-                        const SizedBox(height: 8),
-                        Text(
-                          profile.host,
-                          maxLines: 3,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        const SizedBox(height: 20),
-                        Text(
-                          type,
-                          style: Theme.of(context).textTheme.labelMedium,
-                        ),
-                        const SizedBox(height: 8),
-                        SelectableText(fingerprint, style: mono),
-                        const SizedBox(height: 20),
-                        const Text(
-                          'Compare this fingerprint with your server. Future connections must use the same key.',
-                        ),
-                      ],
-                    ),
-                  ),
-                  actions: [
-                    TextButton(
-                      onPressed: () => Navigator.pop(context, false),
-                      child: const Text('Cancel'),
-                    ),
-                    FilledButton(
-                      onPressed: () => Navigator.pop(context, true),
-                      child: const Text('Trust'),
-                    ),
-                  ],
-                ),
-              ) ??
-              false;
-          if (trusted && dialog.active) {
-            await store.trust(profile.hostIdentity, key);
-          }
-          return trusted && dialog.active;
-        },
-        onAuthenticationRequest: dialog.request,
-        cancellation: dialog.cancellation,
-      ).whenComplete(() {
-        dialog.close();
-        if (authentication == dialog) authentication = null;
-      });
+          });
     }
 
     try {
       final api = ControlConnection(await open(), open);
       try {
-        if (save &&
-            !profiles.any(
-              (p) =>
-                  p.hostIdentity == profile.hostIdentity &&
-                  p.user == profile.user,
-            )) {
-          await store.save([...profiles, profile]);
-          await load();
-        }
-        if (!mounted) return;
-        await Navigator.of(context).push<void>(
+        if (!mounted || generation != attemptGeneration) return;
+        final route = Navigator.of(context).push<void>(
           MaterialPageRoute(
             builder: (_) => Dashboard(
               api: api,
@@ -286,6 +304,26 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
             ),
           ),
         );
+        Future<void> rememberProfile() async {
+          if (!save ||
+              profiles.any(
+                (p) =>
+                    p.hostIdentity == profile.hostIdentity &&
+                    p.user == profile.user,
+              )) {
+            return;
+          }
+          try {
+            await store.save([...profiles, profile]);
+            await load();
+          } catch (e) {
+            if (mounted) {
+              setState(() => error = 'Could not save connection: $e');
+            }
+          }
+        }
+
+        await Future.wait([route, rememberProfile()]);
       } finally {
         await api.close();
         api.dispose();
@@ -293,9 +331,25 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
     } on AuthenticationCancelled {
       // Cancelling authentication returns to the connection list.
     } catch (e) {
-      if (mounted) setState(() => error = '$e');
+      if (mounted && generation == attemptGeneration) {
+        setState(() => error = '$e');
+      }
     }
-    if (mounted) setState(() => busy = false);
+    if (mounted && generation == attemptGeneration) {
+      setState(() => busy = false);
+    }
+  }
+
+  void cancelConnection() {
+    if (!busy || authentication == null) return;
+    attemptGeneration++;
+    authentication?.close();
+    authentication = null;
+    setState(() {
+      busy = false;
+      error = null;
+      notice = 'Connection cancelled. Ready to retry.';
+    });
   }
 
   Future<void> forget(Profile profile, bool keyOnly) async {
@@ -454,6 +508,11 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
           ),
         ),
         if (error != null) ErrorBox(error!),
+        if (notice != null)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Text(notice!),
+          ),
         FilledButton.icon(
           onPressed: busy ? null : quickConnect,
           icon: busy
@@ -462,8 +521,19 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
                   child: CircularProgressIndicator(strokeWidth: 2),
                 )
               : const Icon(Icons.arrow_forward),
-          label: Text(busy ? 'Connecting…' : 'Connect'),
+          label: Text(
+            busy
+                ? (authentication != null
+                      ? 'Connecting…'
+                      : 'Finishing connection…')
+                : 'Connect',
+          ),
         ),
+        if (busy && authentication != null)
+          TextButton(
+            onPressed: cancelConnection,
+            child: const Text('Cancel connection'),
+          ),
         SectionHeading(
           'Saved connections',
           trailing: IconButton(
