@@ -27,6 +27,7 @@ class _EventsPageState extends State<EventsPage> with WidgetsBindingObserver {
   final until = TextEditingController();
   final timeout = TextEditingController(text: '60');
   final scroll = ScrollController();
+  final filters = ExpansibleController();
   List<TranscriptEntry> records = const [];
   CommandStream? stream;
   StreamSubscription<String>? lines, errors;
@@ -48,7 +49,7 @@ class _EventsPageState extends State<EventsPage> with WidgetsBindingObserver {
   @override
   void dispose() {
     active = false;
-    stop();
+    stop(notify: false);
     widget.api.removeListener(_connectionChanged);
     WidgetsBinding.instance.removeObserver(this);
     for (final controller in [
@@ -61,6 +62,7 @@ class _EventsPageState extends State<EventsPage> with WidgetsBindingObserver {
       until,
       timeout,
       scroll,
+      filters,
     ]) {
       controller.dispose();
     }
@@ -133,6 +135,8 @@ class _EventsPageState extends State<EventsPage> with WidgetsBindingObserver {
         return;
       }
       stream = next;
+      FocusScope.of(context).unfocus();
+      filters.collapse();
       lines = next.lines.listen(_receive);
       errors = next.errors.listen((line) {
         if (line.trim().isNotEmpty && mounted) {
@@ -206,14 +210,14 @@ class _EventsPageState extends State<EventsPage> with WidgetsBindingObserver {
     stream = null;
   }
 
-  void stop({bool clearIntent = true}) {
+  void stop({bool clearIntent = true, bool notify = true}) {
     generation++;
     opening = false;
     final current = stream;
     _clearStream();
     current?.close();
     if (clearIntent) restartOnResume = false;
-    if (mounted) setState(() {});
+    if (mounted && notify) setState(() {});
   }
 
   Future<void> reconnect() async {
@@ -230,7 +234,7 @@ class _EventsPageState extends State<EventsPage> with WidgetsBindingObserver {
         controller: controller,
         minLines: 1,
         maxLines: 3,
-        enabled: stream == null,
+        enabled: stream == null && !opening,
         autocorrect: false,
         decoration: InputDecoration(
           labelText: label,
@@ -241,94 +245,154 @@ class _EventsPageState extends State<EventsPage> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(title: const Text('Events and waits')),
-    body: Column(
-      children: [
-        if (widget.api.disconnected || widget.api.reconnecting)
-          MaterialBanner(
-            content: Text(
-              widget.api.reconnecting ? 'Reconnecting…' : 'Connection lost',
-            ),
-            actions: [
-              if (!widget.api.reconnecting)
-                TextButton(
-                  onPressed: reconnect,
-                  child: const Text('Reconnect'),
-                ),
-            ],
-          ),
-        ExpansionTile(
-          initiallyExpanded: true,
-          title: Text(
-            wait ? 'Wait for one matching event' : 'Listen continuously',
-          ),
-          childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-          children: [
-            SegmentedButton<bool>(
-              segments: const [
-                ButtonSegment(value: false, label: Text('Listen')),
-                ButtonSegment(value: true, label: Text('Wait')),
-              ],
-              selected: {wait},
-              onSelectionChanged: stream == null
-                  ? (value) => setState(() => wait = value.single)
-                  : null,
-            ),
-            const SizedBox(height: 16),
-            Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: pane,
-                    enabled: stream == null,
-                    autocorrect: false,
-                    decoration: const InputDecoration(labelText: 'Pane ID'),
+    body: SafeArea(
+      top: false,
+      child: Column(
+        children: [
+          Expanded(
+            child: CustomScrollView(
+              controller: scroll,
+              slivers: [
+                SliverToBoxAdapter(
+                  child: Column(
+                    children: [
+                      if (widget.api.disconnected || widget.api.reconnecting)
+                        MaterialBanner(
+                          content: Text(
+                            widget.api.reconnecting
+                                ? 'Reconnecting…'
+                                : 'Connection lost',
+                          ),
+                          actions: [
+                            if (!widget.api.reconnecting)
+                              TextButton(
+                                onPressed: reconnect,
+                                child: const Text('Reconnect'),
+                              ),
+                          ],
+                        ),
+                      ExpansionTile(
+                        controller: filters,
+                        initiallyExpanded: true,
+                        title: Text(
+                          wait
+                              ? 'Wait for one matching event'
+                              : 'Listen continuously',
+                        ),
+                        childrenPadding: const EdgeInsets.fromLTRB(
+                          16,
+                          0,
+                          16,
+                          16,
+                        ),
+                        children: [
+                          SegmentedButton<bool>(
+                            segments: const [
+                              ButtonSegment(
+                                value: false,
+                                label: Text('Listen'),
+                              ),
+                              ButtonSegment(value: true, label: Text('Wait')),
+                            ],
+                            selected: {wait},
+                            onSelectionChanged: stream == null && !opening
+                                ? (value) => setState(() => wait = value.single)
+                                : null,
+                          ),
+                          const SizedBox(height: 16),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: TextField(
+                                  controller: pane,
+                                  enabled: stream == null && !opening,
+                                  autocorrect: false,
+                                  decoration: const InputDecoration(
+                                    labelText: 'Pane ID',
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: TextField(
+                                  controller: session,
+                                  enabled: stream == null && !opening,
+                                  autocorrect: false,
+                                  decoration: const InputDecoration(
+                                    labelText: 'Session ID',
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 12),
+                          _linesField(hooks, 'Hook types'),
+                          const SizedBox(height: 12),
+                          _linesField(events, 'slopd event types'),
+                          const SizedBox(height: 12),
+                          _linesField(transcripts, 'Transcript record types'),
+                          const SizedBox(height: 12),
+                          _linesField(where, 'Server predicates (key=value)'),
+                          if (wait) ...[
+                            const SizedBox(height: 12),
+                            _linesField(until, 'Stop predicates (key=value)'),
+                            const SizedBox(height: 12),
+                            TextField(
+                              controller: timeout,
+                              enabled: stream == null && !opening,
+                              keyboardType: TextInputType.number,
+                              decoration: const InputDecoration(
+                                labelText: 'Wait timeout (seconds, 0 disables)',
+                              ),
+                            ),
+                            SwitchListTile(
+                              contentPadding: EdgeInsets.zero,
+                              title: const Text('Ignore current pane state'),
+                              value: noSnapshot,
+                              onChanged: stream == null && !opening
+                                  ? (value) =>
+                                        setState(() => noSnapshot = value)
+                                  : null,
+                            ),
+                          ],
+                        ],
+                      ),
+                      if (error.isNotEmpty) ErrorBox(error),
+                    ],
                   ),
                 ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: TextField(
-                    controller: session,
-                    enabled: stream == null,
-                    autocorrect: false,
-                    decoration: const InputDecoration(labelText: 'Session ID'),
+                if (records.isEmpty)
+                  const SliverToBoxAdapter(
+                    child: EmptyState(
+                      Icons.sensors,
+                      'No events yet',
+                      'Choose filters and start listening or waiting.',
+                    ),
+                  )
+                else
+                  SliverPadding(
+                    padding: const EdgeInsets.all(16),
+                    sliver: SliverList.builder(
+                      itemCount: records.length,
+                      itemBuilder: (context, index) {
+                        final record = records[index];
+                        return Card(
+                          child: ListTile(
+                            title: Text('${record.source} · ${record.type}'),
+                            subtitle: SelectableText(record.text, style: mono),
+                          ),
+                        );
+                      },
+                    ),
                   ),
-                ),
               ],
             ),
-            const SizedBox(height: 12),
-            _linesField(hooks, 'Hook types'),
-            const SizedBox(height: 12),
-            _linesField(events, 'slopd event types'),
-            const SizedBox(height: 12),
-            _linesField(transcripts, 'Transcript record types'),
-            const SizedBox(height: 12),
-            _linesField(where, 'Server predicates (key=value)'),
-            if (wait) ...[
-              const SizedBox(height: 12),
-              _linesField(until, 'Stop predicates (key=value)'),
-              const SizedBox(height: 12),
-              TextField(
-                controller: timeout,
-                enabled: stream == null,
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(
-                  labelText: 'Wait timeout (seconds, 0 disables)',
-                ),
-              ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Ignore current pane state'),
-                value: noSnapshot,
-                onChanged: stream == null
-                    ? (value) => setState(() => noSnapshot = value)
-                    : null,
-              ),
-            ],
-            if (error.isNotEmpty) ErrorBox(error),
-            const SizedBox(height: 8),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            child: Row(
               children: [
+                Expanded(child: Text('${records.length} events')),
                 if (records.isNotEmpty)
                   TextButton(
                     onPressed: () => setState(() => records = const []),
@@ -336,43 +400,28 @@ class _EventsPageState extends State<EventsPage> with WidgetsBindingObserver {
                   ),
                 const SizedBox(width: 8),
                 FilledButton.icon(
-                  onPressed: widget.api.disconnected || opening
+                  onPressed:
+                      widget.api.disconnected ||
+                          widget.api.reconnecting ||
+                          opening
                       ? null
                       : stream == null
                       ? start
                       : stop,
                   icon: Icon(stream == null ? Icons.play_arrow : Icons.stop),
                   label: Text(
-                    stream == null ? (wait ? 'Wait' : 'Listen') : 'Stop',
+                    opening
+                        ? 'Starting…'
+                        : stream == null
+                        ? (wait ? 'Wait' : 'Listen')
+                        : 'Stop',
                   ),
                 ),
               ],
             ),
-          ],
-        ),
-        Expanded(
-          child: records.isEmpty
-              ? const EmptyState(
-                  Icons.sensors,
-                  'No events yet',
-                  'Choose filters and start listening or waiting.',
-                )
-              : ListView.builder(
-                  controller: scroll,
-                  padding: const EdgeInsets.all(16),
-                  itemCount: records.length,
-                  itemBuilder: (context, index) {
-                    final record = records[index];
-                    return Card(
-                      child: ListTile(
-                        title: Text('${record.source} · ${record.type}'),
-                        subtitle: SelectableText(record.text, style: mono),
-                      ),
-                    );
-                  },
-                ),
-        ),
-      ],
+          ),
+        ],
+      ),
     ),
   );
 }
