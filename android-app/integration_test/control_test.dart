@@ -58,8 +58,24 @@ void main() {
           );
         } finally {
           events.close();
-          await events.done;
+          events.close();
+          expect(await events.done.timeout(const Duration(seconds: 10)), 0);
         }
+        var afterClose = <String, dynamic>{};
+        for (var attempt = 0; attempt < 50; attempt++) {
+          afterClose =
+              jsonDecode((await api.command(['status', '--json'])).stdout)
+                  as Map<String, dynamic>;
+          if (afterClose['subscriber_count'] == status['subscriber_count']) {
+            break;
+          }
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        expect(
+          afterClose['subscriber_count'],
+          status['subscriber_count'],
+          reason: 'Cancelling must also release the remote event listener',
+        );
         expect(hostKey, isNotEmpty);
       } finally {
         await api.close();
@@ -72,6 +88,32 @@ void main() {
       try {
         final result = await shell.command(['%s', 'general key works']);
         expect(result.stdout, 'general key works');
+        final output = await shell.openStream(['%s\n', 'buffered output']);
+        expect(await output.done.timeout(const Duration(seconds: 10)), 0);
+        output.close();
+        expect(
+          await output.lines.toList().timeout(const Duration(seconds: 10)),
+          ['buffered output'],
+        );
+        expect(
+          await output.errors.toList().timeout(const Duration(seconds: 10)),
+          isEmpty,
+        );
+        final failed = await shell.openStream(['%d', 'invalid-number']);
+        await expectLater(
+          failed.done.timeout(const Duration(seconds: 10)),
+          throwsA(
+            isA<StateError>().having(
+              (error) => error.message,
+              'message',
+              contains('slopctl exited 1'),
+            ),
+          ),
+        );
+        expect(
+          await failed.errors.toList().timeout(const Duration(seconds: 10)),
+          isNotEmpty,
+        );
       } finally {
         await shell.close();
       }

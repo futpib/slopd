@@ -555,7 +555,7 @@ class SshControl implements ControlApi {
     final lines = StreamController<String>();
     final errors = StreamController<String>();
     final stderr = StringBuffer();
-    var cancelled = false;
+    var cancelled = false, finished = false;
 
     Future<void> pump(
       Stream<Uint8List> input,
@@ -595,8 +595,10 @@ class SshControl implements ControlApi {
         if (_ssh.isClosed) throw const ConnectionLost();
         rethrow;
       } finally {
-        await lines.close();
-        await errors.close();
+        finished = true;
+        // Completing a command must not wait for consumers to read either stream.
+        unawaited(lines.close());
+        unawaited(errors.close());
         session.close();
       }
     }();
@@ -606,8 +608,13 @@ class SshControl implements ControlApi {
       errors: errors.stream,
       done: done,
       close: () {
+        if (cancelled || finished) return;
         cancelled = true;
-        session.close();
+        try {
+          if (!_ssh.isClosed) session.kill(SSHSignal.TERM);
+        } finally {
+          session.channel.destroy();
+        }
       },
     );
   }
