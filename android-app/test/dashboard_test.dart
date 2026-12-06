@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:slopd_control/control.dart';
 import 'package:slopd_control/dashboard.dart';
+import 'package:slopd_control/ui.dart';
 
 void main() {
   Future<_DashboardApi> dashboard(
@@ -19,6 +20,7 @@ void main() {
     });
     await tester.pumpWidget(
       MaterialApp(
+        theme: appTheme(Brightness.light),
         home: Dashboard(api: api, name: 'Test', connection: 'SSH'),
       ),
     );
@@ -97,8 +99,10 @@ void main() {
   });
 
   testWidgets('restore remains usable with landscape keyboard', (tester) async {
-    await tester.binding.setSurfaceSize(const Size(760, 360));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetDevicePixelRatio);
+    tester.view.physicalSize = const Size(760, 360);
+    addTearDown(tester.view.resetPhysicalSize);
     final fake = await dashboard(tester, []);
     await tester.tap(find.byType(PopupMenuButton<String>).first);
     await tester.pumpAndSettle();
@@ -121,6 +125,63 @@ void main() {
     );
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'restore keeps focused input visible above a tall landscape IME',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetDevicePixelRatio);
+      tester.view.physicalSize = const Size(914, 411);
+      addTearDown(tester.view.resetPhysicalSize);
+      tester.view.padding = const FakeViewPadding(top: 28);
+      addTearDown(tester.view.resetPadding);
+      final fake = await dashboard(tester, []);
+      await tester.tap(find.byType(PopupMenuButton<String>).first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Restore checkpoint'));
+      await tester.pumpAndSettle();
+      final field = find.widgetWithText(
+        TextField,
+        'Additional tags (one per line)',
+      );
+      await tester.enterText(field, 'worker');
+      tester.view.viewInsets = const FakeViewPadding(bottom: 261);
+      addTearDown(tester.view.resetViewInsets);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(field.hitTestable(), findsOneWidget);
+      expect(find.text('Restore checkpoint?').hitTestable(), findsOneWidget);
+      final input = find.descendant(
+        of: field,
+        matching: find.byType(EditableText),
+      );
+      expect(tester.getRect(input).bottom, lessThanOrEqualTo(150));
+      expect(tester.getRect(input).top, greaterThanOrEqualTo(28));
+      expect(tester.widget<EditableText>(input).focusNode.hasFocus, isTrue);
+      await tester.enterText(field, 'worker\nall');
+      await tester.pumpAndSettle();
+      final editable = tester.state<EditableTextState>(input).renderEditable;
+      final caret = editable.localToGlobal(
+        editable.getLocalRectForCaret(const TextPosition(offset: 10)).center,
+      );
+      expect(caret.dy, lessThan(150));
+      expect(caret.dy, greaterThan(28));
+      expect(input.hitTestable(), findsOneWidget);
+      final restore = find.widgetWithText(FilledButton, 'Restore');
+      expect(restore.hitTestable(), findsOneWidget);
+      expect(
+        find.widgetWithText(TextButton, 'Cancel').hitTestable(),
+        findsOneWidget,
+      );
+      await tester.tap(restore);
+      await tester.pumpAndSettle();
+      expect(
+        fake.commands,
+        contains(equals(['restore', '--tag', 'worker', '--tag', 'all'])),
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
 }
 
 class _DashboardApi implements ControlApi {

@@ -308,34 +308,12 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
     final selectedTags = await showInputDialog<List<String>>(
       context: context,
       builder: (context) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
-          title: const Text('Restore checkpoint?'),
-          scrollable: true,
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Text(
-                'Sessions already running are skipped. Missing retained sessions are re-spawned.',
-              ),
-              const SizedBox(height: 16),
-              TextField(
-                controller: tags,
-                minLines: 1,
-                maxLines: 4,
-                autocorrect: false,
-                decoration: const InputDecoration(
-                  labelText: 'Additional tags (one per line)',
-                  helperText: 'Letters, numbers, underscore, and hyphen',
-                ),
-              ),
-              if (validation != null)
-                Text(
-                  validation!,
-                  style: TextStyle(color: Theme.of(context).colorScheme.error),
-                ),
-            ],
-          ),
-          actions: [
+        builder: (context, setDialogState) {
+          final compact =
+              MediaQuery.sizeOf(context).height -
+                  MediaQuery.viewInsetsOf(context).bottom <
+              280;
+          final actions = [
             TextButton(
               onPressed: () => Navigator.pop(context),
               child: const Text('Cancel'),
@@ -355,8 +333,67 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
               },
               child: const Text('Restore'),
             ),
-          ],
-        ),
+          ];
+          return AlertDialog(
+            insetPadding: compact
+                ? const EdgeInsets.symmetric(horizontal: 16, vertical: 4)
+                : null,
+            titlePadding: compact
+                ? const EdgeInsets.fromLTRB(16, 4, 8, 0)
+                : null,
+            title: compact
+                ? Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          'Restore checkpoint?',
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
+                      ),
+                      ...actions,
+                    ],
+                  )
+                : const Text('Restore checkpoint?'),
+            contentPadding: compact
+                ? const EdgeInsets.fromLTRB(16, 4, 16, 8)
+                : null,
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (!compact) ...[
+                    const Text(
+                      'Sessions already running are skipped. Missing retained sessions are re-spawned.',
+                    ),
+                    const SizedBox(height: 16),
+                  ],
+                  TextField(
+                    key: const ValueKey('restore-tags'),
+                    controller: tags,
+                    minLines: 1,
+                    maxLines: compact ? 2 : 4,
+                    autocorrect: false,
+                    decoration: InputDecoration(
+                      labelText: 'Additional tags (one per line)',
+                      helperText: compact
+                          ? null
+                          : 'Letters, numbers, underscore, and hyphen',
+                      isDense: compact,
+                      contentPadding: compact
+                          ? const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 8,
+                            )
+                          : null,
+                      errorText: validation,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: compact ? null : actions,
+          );
+        },
       ),
     );
     tags.dispose();
