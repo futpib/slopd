@@ -19739,13 +19739,6 @@ fn agy_mock_run_send_interrupt_resume_restore_and_unsupported_paths() {
     );
 
     // Unsupported for now.
-    let fork = env.slopctl_raw(&["fork", &source, "--ready-timeout", "5"]);
-    assert!(!fork.status.success());
-    assert!(
-        String::from_utf8_lossy(&fork.stderr).contains("fork is not supported for the agy backend"),
-        "{}",
-        String::from_utf8_lossy(&fork.stderr)
-    );
     for (account, message) in [
         (
             "agy-nomcp",
@@ -19852,4 +19845,331 @@ fn agy_mock_run_send_interrupt_resume_restore_and_unsupported_paths() {
     // No launch ever stopped at the folder-trust question.
     assert!(!home.join("mock-agy-trusted").exists());
     kill_slopd(slopd);
+}
+
+#[test]
+fn agy_fork_acp_binds_before_first_prompt_copies_history_and_survives_restart() {
+    build_bin("slopd");
+    build_bin("slopctl");
+    build_bin("mock_agy");
+    let mock_agy = cargo_bin("mock_agy");
+    let slopctl = cargo_bin("slopctl");
+    let workdir = tempfile::tempdir().unwrap();
+    let alternate = tempfile::tempdir().unwrap();
+    let env =
+        TestEnv::new_full(None, Some(slopctl.to_str().unwrap()), None).expect("tmux required");
+    let home = env.config_dir.path().to_path_buf();
+    assert!(
+        env.tmux
+            .tmux()
+            .args(["set-environment", "-g", "HOME", home.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    env.append_config(&format!(
+        "\n[accounts.agy]\nbackend = \"agy\"\nexecutable = [{mock:?}, \"--remote-control\"]\n",
+        mock = mock_agy.to_str().unwrap(),
+    ));
+    let launches = || -> Vec<serde_json::Value> {
+        std::fs::read_to_string(home.join("mock-agy-launches.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let acp_requests = || -> Vec<serde_json::Value> {
+        std::fs::read_to_string(home.join("mock-agy-acp-requests.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let pane_info = |id: &str| -> libslop::PaneInfo {
+        let ps: Vec<libslop::PaneInfo> =
+            serde_json::from_slice(&env.slopctl(&["ps", "--json"]).stdout).unwrap();
+        ps.into_iter().find(|pane| pane.pane_id == id).unwrap()
+    };
+    let wait_state = |pane: &str, want: libslop::PaneDetailedState, what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (_, detailed) = env.pane_state(pane);
+            if detailed == want {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{what}: pane {pane} is {detailed:?}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+
+    let slopd = env.spawn_slopd();
+    let run = env.slopctl_raw(&[
+        "run",
+        "--account",
+        "agy",
+        "-c",
+        workdir.path().to_str().unwrap(),
+        "--ready-timeout",
+        "20",
+    ]);
+    assert!(
+        run.status.success(),
+        "agy run failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let source = String::from_utf8_lossy(&run.stdout).trim().to_string();
+
+    assert!(
+        env.slopctl(&["send", &source, "source history"])
+            .status
+            .success()
+    );
+    wait_state(&source, libslop::PaneDetailedState::Ready, "source turn");
+    let source_session = pane_info(&source).session_id.expect("source session bound");
+    let source_transcript = home
+        .join(".gemini/antigravity-cli/brain")
+        .join(&source_session)
+        .join(".system_generated/logs/transcript_full.jsonl");
+    let source_before = std::fs::read_to_string(&source_transcript).unwrap();
+    assert!(source_before.contains("source history"));
+
+    // Fork the source pane via `agy acp --stdio`.
+    let fork_out = env.slopctl_raw(&["fork", &source, "--ready-timeout", "20"]);
+    assert!(
+        fork_out.status.success(),
+        "agy fork failed: {}",
+        String::from_utf8_lossy(&fork_out.stderr)
+    );
+    let fork = String::from_utf8_lossy(&fork_out.stdout).trim().to_string();
+    assert_ne!(fork, source);
+
+    let fork_launch = launches().pop().unwrap();
+    let fork_session = fork_launch["conversationId"].as_str().unwrap().to_string();
+    assert_ne!(fork_session, source_session);
+    assert_eq!(
+        pane_info(&fork).session_id.as_deref(),
+        Some(fork_session.as_str())
+    );
+    assert_eq!(
+        pane_info(&fork).detailed_state,
+        libslop::PaneDetailedState::Ready
+    );
+
+    // ACP helper received initialize -> session/fork -> session/close with
+    // pane/conversation env vars stripped, and copied the source transcript.
+    let reqs = acp_requests();
+    let methods: Vec<&str> = reqs
+        .iter()
+        .map(|entry| entry["request"]["method"].as_str().unwrap())
+        .collect();
+    assert_eq!(methods, ["initialize", "session/fork", "session/close"]);
+    assert!(reqs[1]["tmux_pane"].is_null());
+    assert!(reqs[1]["antigravity_conversation_id"].is_null());
+    assert_eq!(reqs[1]["request"]["params"]["sessionId"], source_session);
+    assert_eq!(reqs[2]["request"]["params"]["sessionId"], fork_session);
+
+    let fork_transcript = home
+        .join(".gemini/antigravity-cli/brain")
+        .join(&fork_session)
+        .join(".system_generated/logs/transcript_full.jsonl");
+    assert_eq!(
+        std::fs::read_to_string(&fork_transcript).unwrap(),
+        source_before
+    );
+
+    // Fork the fork BEFORE its first prompt, with custom cwd, forwarded env,
+    // and a conflicting `-r` flag that must be stripped.
+    let second_out = env.slopctl_raw(&[
+        "fork",
+        &fork,
+        "--ready-timeout",
+        "20",
+        "--start-directory",
+        alternate.path().to_str().unwrap(),
+        "--env",
+        "SLOPD_FORK_TEST_ENV=forwarded",
+        "--",
+        "-r",
+        "stale-conversation",
+        "--effort",
+        "low",
+    ]);
+    assert!(
+        second_out.status.success(),
+        "second agy fork before first prompt failed: {}",
+        String::from_utf8_lossy(&second_out.stderr)
+    );
+    let second = String::from_utf8_lossy(&second_out.stdout)
+        .trim()
+        .to_string();
+    let second_launch = launches().pop().unwrap();
+    let second_session = second_launch["conversationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(second_session, fork_session);
+    assert_ne!(second_session, source_session);
+    assert_eq!(
+        std::fs::canonicalize(second_launch["cwd"].as_str().unwrap()).unwrap(),
+        std::fs::canonicalize(alternate.path()).unwrap()
+    );
+    let second_args: Vec<&str> = second_launch["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        !second_args.contains(&"stale-conversation"),
+        "stale -r flag was not stripped: {second_args:?}"
+    );
+    assert!(
+        second_args
+            .windows(2)
+            .any(|pair| pair == ["-r", second_session.as_str()]),
+        "missing -r <fork_id>: {second_args:?}"
+    );
+    assert!(
+        second_args
+            .windows(2)
+            .any(|pair| pair == ["--effort", "low"]),
+        "missing preserved extra arg: {second_args:?}"
+    );
+    let reqs = acp_requests();
+    let second_fork_req = reqs
+        .iter()
+        .rev()
+        .find(|entry| entry["request"]["method"] == "session/fork")
+        .unwrap();
+    assert_eq!(
+        second_fork_req["request"]["params"]["sessionId"],
+        fork_session
+    );
+    assert_eq!(second_fork_req["test_env"], "forwarded");
+    assert_eq!(
+        std::fs::canonicalize(second_fork_req["cwd"].as_str().unwrap()).unwrap(),
+        std::fs::canonicalize(alternate.path()).unwrap()
+    );
+
+    // Sending to the fork appends only to the fork's transcript and leaves
+    // the source untouched.
+    assert!(
+        env.slopctl(&["send", &fork, "fork only message"])
+            .status
+            .success()
+    );
+    wait_state(&fork, libslop::PaneDetailedState::Ready, "fork turn");
+    let fork_after = std::fs::read_to_string(&fork_transcript).unwrap();
+    assert!(fork_after.contains("source history"));
+    assert!(fork_after.contains("fork only message"));
+    assert_eq!(
+        std::fs::read_to_string(&source_transcript).unwrap(),
+        source_before
+    );
+
+    // Surviving slopd restart keeps the forked pane's session id and works.
+    kill_slopd(slopd);
+    let slopd = env.spawn_slopd();
+    assert_eq!(
+        pane_info(&fork).session_id.as_deref(),
+        Some(fork_session.as_str())
+    );
+    assert_eq!(
+        pane_info(&second).session_id.as_deref(),
+        Some(second_session.as_str())
+    );
+    assert!(
+        env.slopctl(&["send", &second, "second after restart"])
+            .status
+            .success()
+    );
+    wait_state(
+        &second,
+        libslop::PaneDetailedState::Ready,
+        "second after restart",
+    );
+
+    kill_slopd(slopd);
+}
+
+#[test]
+fn agy_fork_acp_errors_never_spawn_a_pane_or_change_the_source() {
+    build_bin("slopd");
+    build_bin("slopctl");
+    build_bin("mock_agy");
+    let mock_agy = cargo_bin("mock_agy");
+    let slopctl = cargo_bin("slopctl");
+    let workdir = tempfile::tempdir().unwrap();
+    let env =
+        TestEnv::new_full(None, Some(slopctl.to_str().unwrap()), None).expect("tmux required");
+    let home = env.config_dir.path().to_path_buf();
+    assert!(
+        env.tmux
+            .tmux()
+            .args(["set-environment", "-g", "HOME", home.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    for (mode, expected) in [
+        ("unsupported", "does not advertise session/fork support"),
+        ("error", "mock agy fork rejected"),
+        ("invalid", "did not return a new session ID"),
+        ("exit-failure", "did not shut down cleanly"),
+    ] {
+        env.append_config(&format!(
+            "\n[accounts.agy-{mode}]\nbackend = \"agy\"\nexecutable = [{mock:?}, \"--mock-acp={mode}\"]\n",
+            mock = mock_agy.to_str().unwrap(),
+        ));
+        let slopd = env.spawn_slopd();
+        let run = env.slopctl_raw(&[
+            "run",
+            "--account",
+            &format!("agy-{mode}"),
+            "-c",
+            workdir.path().to_str().unwrap(),
+            "--ready-timeout",
+            "20",
+        ]);
+        assert!(
+            run.status.success(),
+            "run ({mode}) failed: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let source = String::from_utf8_lossy(&run.stdout).trim().to_string();
+        assert!(
+            env.slopctl(&["send", &source, &format!("before {mode}")])
+                .status
+                .success()
+        );
+        wait_until_ready(&env, &source, Duration::from_secs(10));
+        let panes_before: Vec<libslop::PaneInfo> =
+            serde_json::from_slice(&env.slopctl(&["ps", "--json"]).stdout).unwrap();
+
+        let fork = env.slopctl_raw(&["fork", &source, "--ready-timeout", "10"]);
+        assert!(
+            !fork.status.success(),
+            "fork ({mode}) unexpectedly succeeded"
+        );
+        let stderr = String::from_utf8_lossy(&fork.stderr);
+        assert!(
+            stderr.contains(expected),
+            "mode={mode}: expected {expected:?} in stderr, got: {stderr}"
+        );
+
+        let panes_after: Vec<libslop::PaneInfo> =
+            serde_json::from_slice(&env.slopctl(&["ps", "--json"]).stdout).unwrap();
+        assert_eq!(panes_after.len(), panes_before.len(), "mode={mode}");
+        assert!(
+            env.slopctl(&["send", &source, &format!("after {mode}")])
+                .status
+                .success()
+        );
+        wait_until_ready(&env, &source, Duration::from_secs(10));
+        assert!(env.slopctl(&["kill", &source]).status.success());
+        kill_slopd(slopd);
+    }
 }

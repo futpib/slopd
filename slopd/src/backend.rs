@@ -1211,8 +1211,41 @@ impl BackendLifecycle for AgyBackend {
         }))
     }
 
-    async fn fork(&self, _context: ForkContext<'_>) -> Result<(Vec<String>, String), String> {
-        Err("fork is not supported for the agy backend yet".to_string())
+    async fn fork(&self, context: ForkContext<'_>) -> Result<(Vec<String>, String), String> {
+        let mut resolved = context.config.resolve_account(Some(context.account))?;
+        let account_backend = resolved.backend;
+        if libslop::Backend::infer_from_program(resolved.executable.program())
+            .is_some_and(|backend| backend != libslop::Backend::Agy)
+        {
+            resolved.executable = libslop::Executable::String("agy".to_string());
+        }
+        let resolved = agy_account(resolved, account_backend)?;
+        if !resolved.mcp {
+            return Err("mcp=false is not supported for the agy backend yet".to_string());
+        }
+        let env = merge_spawn_env(context.config, context.env.to_vec())?;
+        let executable = resolve_spawn_program(&resolved.executable, &env, context.cwd)?;
+        let mut command = tokio::process::Command::new(executable);
+        command
+            .args(resolved.executable.args())
+            .current_dir(context.cwd)
+            .envs(env);
+        // The helper belongs to no pane; inherited pane/conversation env vars
+        // must not bind or interfere with the short-lived ACP fork process.
+        for key in [
+            "TMUX",
+            "TMUX_PANE",
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "ANTIGRAVITY_LS_ADDRESS",
+            "ANTIGRAVITY_CSRF_TOKEN",
+            "ANTIGRAVITY_PROJECT_ID",
+        ] {
+            command.env_remove(key);
+        }
+        let id = agy::fork_session(command, context.session_id, context.cwd).await?;
+        let mut args = vec!["-r".to_string(), id.clone()];
+        args.extend(agy::strip_resume_flags(context.extra_args));
+        Ok((args, id))
     }
 
     async fn recover(&self, context: RecoverContext<'_>) -> Result<(), String> {

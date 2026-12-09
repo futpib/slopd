@@ -12,8 +12,8 @@
 //! It refuses to run with HOME set to the user's real home directory.
 
 use serde_json::{Value, json};
-use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::io::{BufRead, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 mod mock_support;
@@ -29,13 +29,16 @@ struct Agy {
     cwd: PathBuf,
 }
 
+fn transcript_path(home: &Path, conversation: &str) -> PathBuf {
+    home.join(".gemini/antigravity-cli/brain")
+        .join(conversation)
+        .join(".system_generated/logs/transcript_full.jsonl")
+}
+
 impl Agy {
     /// Where agy 1.5.20 keeps a conversation's transcript.
     fn transcript(&self) -> PathBuf {
-        self.home
-            .join(".gemini/antigravity-cli/brain")
-            .join(&self.conversation)
-            .join(".system_generated/logs/transcript_full.jsonl")
+        transcript_path(&self.home, &self.conversation)
     }
 
     /// Append one step to the transcript, in agy's shape.
@@ -200,6 +203,7 @@ fn launch_args() -> (Vec<String>, Option<String>, Vec<PathBuf>) {
                     .map(PathBuf::from)
                     .collect();
             }
+            option if option.starts_with("--mock-acp=") => {}
             option if option.starts_with("--mock-") => {
                 reject_unknown_mock_option("mock_agy", option)
             }
@@ -229,11 +233,147 @@ fn byte_within(millis: i32) -> Option<u8> {
     }
 }
 
+fn run_acp(args: &[String], home: &Path) {
+    let mode = args.iter().find_map(|arg| arg.strip_prefix("--mock-acp="));
+    let mut initialized = false;
+    let mut active: Option<PathBuf> = None;
+    for line in std::io::stdin().lock().lines() {
+        let line = line.expect("read mock agy acp stdin");
+        if line.trim().is_empty() {
+            continue;
+        }
+        let request: Value = serde_json::from_str(&line).expect("parse mock agy acp request");
+        let mut log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(home.join("mock-agy-acp-requests.jsonl"))
+            .expect("open mock agy acp request log");
+        writeln!(
+            log,
+            "{}",
+            json!({
+                "request": request,
+                "cwd": std::env::current_dir().unwrap(),
+                "args": args,
+                "tmux_pane": std::env::var("TMUX_PANE").ok(),
+                "antigravity_conversation_id": std::env::var("ANTIGRAVITY_CONVERSATION_ID").ok(),
+                "test_env": std::env::var("SLOPD_FORK_TEST_ENV").ok(),
+            })
+        )
+        .unwrap();
+        let method = request["method"].as_str().unwrap();
+        let id = &request["id"];
+        let result = match method {
+            "initialize" => {
+                assert!(!initialized);
+                initialized = true;
+                if mode == Some("unsupported") {
+                    json!({
+                        "protocolVersion": 1,
+                        "agentCapabilities": {
+                            "sessionCapabilities": { "resume": {}, "close": {} }
+                        },
+                        "agentInfo": {"name": "mock_agy", "version": "1.5.20"}
+                    })
+                } else {
+                    json!({
+                        "protocolVersion": 1,
+                        "agentCapabilities": {
+                            "sessionCapabilities": { "resume": {}, "close": {}, "fork": {} }
+                        },
+                        "agentInfo": {"name": "mock_agy", "version": "1.5.27"}
+                    })
+                }
+            }
+            "session/fork" => {
+                assert!(initialized);
+                let Some(source) = request["params"]["sessionId"].as_str() else {
+                    println!(
+                        "{}",
+                        json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "Missing sessionId"}})
+                    );
+                    std::io::stdout().flush().unwrap();
+                    continue;
+                };
+                let source_path = transcript_path(home, source);
+                let Ok(history) = std::fs::read_to_string(&source_path) else {
+                    println!(
+                        "{}",
+                        json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32002, "message": format!("Session not found: {source}")}})
+                    );
+                    std::io::stdout().flush().unwrap();
+                    continue;
+                };
+                match mode {
+                    Some("error") => {
+                        println!(
+                            "{}",
+                            json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32600, "message": "mock agy fork rejected"}})
+                        );
+                        std::io::stdout().flush().unwrap();
+                        continue;
+                    }
+                    Some("invalid") => {
+                        println!(
+                            "{}",
+                            json!({"jsonrpc": "2.0", "id": id, "result": {"sessionId": source}})
+                        );
+                        std::io::stdout().flush().unwrap();
+                        continue;
+                    }
+                    _ => {}
+                }
+                let fork = format!("mock-agy-{}", uuid::Uuid::new_v4());
+                let fork_path = transcript_path(home, &fork);
+                std::fs::create_dir_all(fork_path.parent().unwrap()).unwrap();
+                std::fs::write(&fork_path, history).unwrap();
+                let marker = home.join(format!("mock-agy-acp-active-{fork}"));
+                std::fs::write(&marker, "ACP owns fork until close/EOF").unwrap();
+                active = Some(marker);
+                // Real ACP servers can interleave notifications before replies.
+                println!(
+                    "{}",
+                    json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": fork}})
+                );
+                json!({"sessionId": fork})
+            }
+            "session/close" => {
+                if let Some(path) = active.take() {
+                    let _ = std::fs::remove_file(path);
+                }
+                json!({})
+            }
+            other => {
+                println!(
+                    "{}",
+                    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("Method not found: {other}")}})
+                );
+                std::io::stdout().flush().unwrap();
+                continue;
+            }
+        };
+        println!("{}", json!({"jsonrpc": "2.0", "id": id, "result": result}));
+        std::io::stdout().flush().unwrap();
+    }
+    if let Some(path) = active {
+        let _ = std::fs::remove_file(path);
+    }
+    if mode == Some("exit-failure") {
+        eprintln!("mock agy acp shutdown failed");
+        std::process::exit(1);
+    }
+}
+
 fn main() {
     let home = PathBuf::from(std::env::var_os("HOME").expect("HOME must be set"));
     if real_home().is_some_and(|real| real == home) {
         eprintln!("mock_agy: refusing to run with the real home directory as HOME");
         std::process::exit(2);
+    }
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.iter().any(|arg| arg == "acp") {
+        run_acp(&raw_args, &home);
+        return;
     }
     let (args, resume, trusted) = launch_args();
     // Like agy, start a conversation (and fire SessionStart) only at the first
@@ -243,6 +383,12 @@ fn main() {
     // Like agy, ask whether to trust a folder the settings do not trust.
     let mut untrusted = !trusted.contains(&cwd);
     let conversation = resume.unwrap_or_else(|| format!("mock-agy-{}", uuid::Uuid::new_v4()));
+    assert!(
+        !home
+            .join(format!("mock-agy-acp-active-{conversation}"))
+            .exists(),
+        "slopd must close agy acp before resuming fork {conversation}"
+    );
     let hooks_path = home.join(".gemini/config/hooks.json");
     let hooks = std::fs::read_to_string(&hooks_path)
         .ok()

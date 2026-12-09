@@ -908,8 +908,10 @@ than re-sending the conversation:
 - **Grok Build** — launches `grok --resume <src> --fork-session --session-id
   <new>`, preserving the source history under a distinct preallocated session
   ID and pane-private leader socket.
-
-Antigravity CLI (`agy`) does not support forking.
+- **Antigravity CLI (`agy`)** — calls `session/fork` through a short-lived
+  `agy acp --stdio` helper, closes it, then starts `agy -r <new ID>`.
+  Requires an agy version that advertises ACP fork support. The new session
+  is bound before its first prompt and survives daemon restarts.
 
 The fork records the source as its `PARENT` (visible in `ps`), so provenance is
 clear. Because Claude resolves a resumed transcript by working directory,
@@ -1528,7 +1530,7 @@ its next prompt.
 `slopctl run --backend agy -- -r <conversationId>` resumes a conversation, and
 backup restore uses the same flag.
 
-Not supported yet: fork, `mcp = false`, a second agy login (an agy account
+Not supported yet: `mcp = false`, a second agy login (an agy account
 with `config_dir`), and permission prompts. agy has no hook that reports a
 permission prompt.
 

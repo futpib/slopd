@@ -5,7 +5,7 @@
 //! slopd reads turn state from model invocations and from `Stop`. Each hook
 //! names the conversation's `transcript_full.jsonl`, which slopd tails.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Map an agy hook into slopd's hook vocabulary. The payload keeps agy's own
 /// fields and gains `session_id` (agy's `conversationId`) and
@@ -178,6 +178,204 @@ pub fn resume_target(args: &[String]) -> Option<String> {
     None
 }
 
+/// Remove conversation-selection flags (`-r`, `--resume`, `--conversation`,
+/// `-c`, `--continue`) from extra launch arguments so a forked pane always
+/// resumes the newly forked conversation ID.
+pub fn strip_resume_flags(args: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut args = args.into_iter().peekable();
+    while let Some(argument) = args.next() {
+        match argument.as_str() {
+            "-r" | "--resume" | "--conversation" => {
+                if args.peek().is_some_and(|next| !next.starts_with('-')) {
+                    let _ = args.next();
+                }
+            }
+            "-c" | "--continue" => {}
+            other
+                if other.starts_with("-r=")
+                    || other.starts_with("--resume=")
+                    || other.starts_with("--conversation=") => {}
+            _ => out.push(argument),
+        }
+    }
+    out
+}
+
+/// Create a durable conversation fork through `agy acp --stdio` (`session/fork`),
+/// then close the helper cleanly before the standalone TUI takes ownership with
+/// `agy -r <fork_id>`.
+pub async fn fork_session(
+    mut command: tokio::process::Command,
+    source: &str,
+    cwd: &std::path::Path,
+) -> Result<String, String> {
+    use std::process::Stdio;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    let mut child = command
+        .args(["acp", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| format!("failed to start agy acp: {error}"))?;
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut stderr = child.stderr.take().unwrap();
+    let mut errors = tokio::spawn(async move {
+        let mut captured = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        while let Ok(count) = stderr.read(&mut buffer).await {
+            if count == 0 {
+                break;
+            }
+            let keep = count.min(8192_usize.saturating_sub(captured.len()));
+            captured.extend_from_slice(&buffer[..keep]);
+        }
+        String::from_utf8_lossy(&captured).into_owned()
+    });
+
+    let result = tokio::time::timeout(Duration::from_secs(30), async {
+        let init = rpc(
+            &mut stdin,
+            &mut stdout,
+            1,
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientInfo": {"name": "slopd", "version": env!("CARGO_PKG_VERSION")},
+                "clientCapabilities": {}
+            }),
+        )
+        .await?;
+        let supports_fork = init
+            .pointer("/agentCapabilities/sessionCapabilities/fork")
+            .or_else(|| init.pointer("/agentCapabilities/session_capabilities/fork"))
+            .is_some_and(|value| !value.is_null());
+        if !supports_fork {
+            return Err(
+                "agy acp does not advertise session/fork support (upgrade agy to 1.5.23+)"
+                    .to_string(),
+            );
+        }
+        let supports_close = init
+            .pointer("/agentCapabilities/sessionCapabilities/close")
+            .or_else(|| init.pointer("/agentCapabilities/session_capabilities/close"))
+            .is_some_and(|value| !value.is_null());
+        let response = rpc(
+            &mut stdin,
+            &mut stdout,
+            2,
+            "session/fork",
+            json!({
+                "sessionId": source,
+                "cwd": cwd,
+            }),
+        )
+        .await?;
+        let fork_id = response
+            .get("sessionId")
+            .or_else(|| response.get("session_id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty() && *id != source)
+            .map(str::to_string)
+            .ok_or_else(|| "agy session/fork did not return a new session ID".to_string())?;
+        if supports_close {
+            let _ = rpc(
+                &mut stdin,
+                &mut stdout,
+                3,
+                "session/close",
+                json!({"sessionId": fork_id}),
+            )
+            .await;
+        }
+        Ok(fork_id)
+    })
+    .await
+    .unwrap_or_else(|_| Err("agy acp fork timed out".to_string()));
+
+    // EOF requests shutdown. Do not hand off to the TUI while the ACP helper
+    // might still hold the newly forked conversation open.
+    drop(stdin);
+    let stopped = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    let status = match stopped {
+        Ok(Ok(status)) => Some(status),
+        _ => {
+            let _ = child.kill().await;
+            None
+        }
+    };
+    let diagnostics = match tokio::time::timeout(Duration::from_secs(1), &mut errors).await {
+        Ok(Ok(text)) => text,
+        _ => {
+            errors.abort();
+            String::new()
+        }
+    };
+    match result {
+        Err(error) => Err(format!(
+            "{error}{}",
+            if diagnostics.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", diagnostics.trim())
+            }
+        )),
+        Ok(id) if status.is_some_and(|status| status.success()) => Ok(id),
+        Ok(_) => Err(format!(
+            "agy acp did not shut down cleanly: {}",
+            diagnostics.trim()
+        )),
+    }
+}
+
+async fn rpc(
+    stdin: &mut tokio::process::ChildStdin,
+    stdout: &mut tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    use tokio::io::AsyncWriteExt;
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params,
+    });
+    stdin
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    stdin.flush().await.map_err(|e| e.to_string())?;
+    while let Some(line) = stdout.next_line().await.map_err(|e| e.to_string())? {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let response: Value = serde_json::from_str(&line)
+            .map_err(|error| format!("invalid agy acp response: {error}"))?;
+        if response.get("id") == Some(&json!(id)) {
+            if let Some(error) = response.get("error") {
+                return Err(format!("agy {method}: {error}"));
+            }
+            return response
+                .get("result")
+                .cloned()
+                .ok_or_else(|| format!("agy {method} response has no result"));
+        }
+        if response.get("id").is_some_and(|v| !v.is_null())
+            && response.get("method").is_some_and(|v| !v.is_null())
+        {
+            return Err("agy acp requested unexpected client interaction".to_string());
+        }
+    }
+    Err(format!("agy acp exited before replying to {method}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,5 +490,32 @@ mod tests {
         );
         assert_eq!(resume_target(&args(&["-r", "--model"])), None);
         assert_eq!(resume_target(&args(&["--effort", "high"])), None);
+    }
+
+    #[test]
+    fn strip_resume_flags_removes_all_conversation_selection_forms() {
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            strip_resume_flags(args(&[
+                "--model",
+                "m",
+                "-r",
+                "c1",
+                "--resume",
+                "c2",
+                "--conversation=c3",
+                "-r=c4",
+                "--resume=c5",
+                "-c",
+                "--continue",
+                "--effort",
+                "high",
+            ])),
+            args(&["--model", "m", "--effort", "high"])
+        );
+        assert_eq!(
+            strip_resume_flags(args(&["-r", "--effort", "low"])),
+            args(&["--effort", "low"])
+        );
     }
 }
