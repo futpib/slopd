@@ -45,7 +45,21 @@ pub async fn fork_session(
         }
         String::from_utf8_lossy(&captured).into_owned()
     });
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
+    let fork_timeout = {
+        #[cfg(feature = "testing")]
+        {
+            std::env::var("SLOPD_TEST_CODEX_FORK_TIMEOUT_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(Duration::from_millis)
+                .unwrap_or(Duration::from_secs(10))
+        }
+        #[cfg(not(feature = "testing"))]
+        {
+            Duration::from_secs(10)
+        }
+    };
+    let result = tokio::time::timeout(fork_timeout, async {
         rpc(
             &mut stdin,
             &mut stdout,

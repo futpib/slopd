@@ -26,7 +26,7 @@ use tokio::net::TcpListener;
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 use handler::ToolSurface;
-pub use handler::{SlopdMcp, parse_backend};
+pub use handler::{SlopdMcp, parse_backend, set_test_run_settle_ms};
 pub use tag_limits::TagLimits;
 
 #[derive(Clone)]

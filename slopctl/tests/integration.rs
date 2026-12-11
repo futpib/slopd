@@ -536,11 +536,12 @@ fn slopctl_times_out_on_unresponsive_server() {
     let mut child = Command::new(cargo_bin("slopctl"))
         .args(["ps", "--json"])
         .env("XDG_RUNTIME_DIR", runtime_dir.path())
+        .env("SLOPCTL_TEST_REQUEST_TIMEOUT_MS", "500")
         .spawn()
         .expect("failed to spawn slopctl");
 
-    // Give slopctl up to 30 seconds to exit on its own.
-    let deadline = start + Duration::from_secs(30);
+    // Give slopctl up to 10 seconds to exit on its own (configured for 500ms timeout).
+    let deadline = start + Duration::from_secs(10);
     let status = loop {
         match child.try_wait().expect("failed to poll slopctl") {
             Some(status) => break status,
@@ -553,7 +554,7 @@ fn slopctl_times_out_on_unresponsive_server() {
                     start.elapsed()
                 );
             }
-            None => std::thread::sleep(Duration::from_millis(100)),
+            None => std::thread::sleep(Duration::from_millis(20)),
         }
     };
     let elapsed = start.elapsed();
@@ -562,7 +563,7 @@ fn slopctl_times_out_on_unresponsive_server() {
 
     assert!(!status.success(), "slopctl should have failed");
     assert!(
-        elapsed < Duration::from_secs(30),
+        elapsed < Duration::from_secs(10),
         "slopctl took {:?} — should time out much sooner",
         elapsed,
     );

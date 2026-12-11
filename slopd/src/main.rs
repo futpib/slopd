@@ -595,6 +595,15 @@ async fn set_pane_detailed_state_inner(
         if reject_stale && previous.is_some_and(|expected| &*current != expected) {
             return;
         }
+        // Guard Init against TOCTOU: a fast-starting process can fire SessionStart
+        // between Run's unlocked check and acquiring state_update_mutex. Never
+        // overwrite an already-advanced state back to BootingUp.
+        if *detailed == libslop::PaneDetailedState::BootingUp
+            && previous.is_none()
+            && *current != libslop::PaneDetailedState::BootingUp
+        {
+            return;
+        }
         *current = detailed.clone();
     }
     let simple = detailed.to_simple();
@@ -1175,11 +1184,58 @@ impl PaneState {
 /// pane's detailed state is `busy_subagent`.
 type SubagentSet = Arc<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>>;
 
+fn send_initial_backoff() -> std::time::Duration {
+    #[cfg(feature = "testing")]
+    if let Some(ms) = std::env::var("SLOPD_TEST_SEND_BACKOFF_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+    {
+        return std::time::Duration::from_millis(ms);
+    }
+    std::time::Duration::from_millis(100)
+}
+
 /// Grace before the backstop prunes a tracked subagent that is not currently
 /// working: a child that was just spawned may not have reported `busy` in
 /// `/session/status` yet, so give it one poll cycle's worth of slack before
 /// treating "not working" as "finished".
 const SUBAGENT_PRUNE_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
+fn subagent_prune_grace() -> std::time::Duration {
+    #[cfg(feature = "testing")]
+    if let Some(ms) = std::env::var("SLOPD_TEST_SUBAGENT_PRUNE_GRACE_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        return std::time::Duration::from_millis(ms);
+    }
+    SUBAGENT_PRUNE_GRACE
+}
+
+fn opencode_poll_interval() -> std::time::Duration {
+    #[cfg(feature = "testing")]
+    if let Some(ms) = std::env::var("SLOPD_TEST_OPENCODE_POLL_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+    {
+        return std::time::Duration::from_millis(ms);
+    }
+    std::time::Duration::from_secs(3)
+}
+
+fn opencode_sse_initial_backoff() -> std::time::Duration {
+    #[cfg(feature = "testing")]
+    if let Some(ms) = std::env::var("SLOPD_TEST_OPENCODE_SSE_BACKOFF_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+    {
+        return std::time::Duration::from_millis(ms);
+    }
+    std::time::Duration::from_secs(1)
+}
 
 /// Keep command routing, durable identity, and the SSE filter on the same
 /// session. The expected id fences an API result that raced another selection.
@@ -1308,7 +1364,7 @@ async fn run_opencode_driver(
 
     // Backstop poll every 3s: re-reconciles state if SSE drops or an event is
     // missed, and is the authority on initial readiness.
-    let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
+    let mut interval = tokio::time::interval(opencode_poll_interval());
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     interval.tick().await; // first tick is immediate; we already reconciled, so absorb it
     loop {
@@ -1417,7 +1473,7 @@ async fn reconcile_opencode_subagents(
                 .get(sid)
                 .map(opencode::status_is_working)
                 .unwrap_or(false);
-            if working || now.duration_since(*added) < SUBAGENT_PRUNE_GRACE {
+            if working || now.duration_since(*added) < subagent_prune_grace() {
                 return true;
             }
             stopped.push(sid.clone());
@@ -1458,7 +1514,8 @@ async fn run_opencode_sse(
     cancel: tokio_util::sync::CancellationToken,
     subagents: SubagentSet,
 ) {
-    let mut backoff = std::time::Duration::from_secs(1);
+    let initial_backoff = opencode_sse_initial_backoff();
+    let mut backoff = initial_backoff;
     loop {
         if cancel.is_cancelled() {
             return;
@@ -1469,7 +1526,7 @@ async fn run_opencode_sse(
         };
         match response {
             Ok(Ok(resp)) if resp.status().is_success() => {
-                backoff = std::time::Duration::from_secs(1);
+                backoff = initial_backoff;
                 if let Err(e) = read_opencode_sse(
                     &client,
                     resp,
@@ -1793,6 +1850,22 @@ async fn tail_transcript(
 ) {
     use tokio::io::AsyncBufReadExt;
 
+    let poll_interval = {
+        #[cfg(feature = "testing")]
+        {
+            std::env::var("SLOPD_TEST_TRANSCRIPT_POLL_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&ms| ms > 0)
+                .map(std::time::Duration::from_millis)
+                .unwrap_or(std::time::Duration::from_millis(100))
+        }
+        #[cfg(not(feature = "testing"))]
+        {
+            std::time::Duration::from_millis(100)
+        }
+    };
+
     // Open the file; if it doesn't exist yet, wait until it appears.
     let file = loop {
         match tokio::fs::File::open(&path).await {
@@ -1800,7 +1873,7 @@ async fn tail_transcript(
             Err(_) => {
                 tokio::select! {
                     _ = cancel.cancelled() => return,
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+                    _ = tokio::time::sleep(poll_interval) => {}
                 }
             }
         }
@@ -1844,7 +1917,7 @@ async fn tail_transcript(
                 }
                 tokio::select! {
                     _ = cancel.cancelled() => return,
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+                    _ = tokio::time::sleep(poll_interval) => {}
                 }
             }
             Ok(n) => {
@@ -3558,8 +3631,24 @@ async fn pane_is_still_alive(config: &libslop::SlopdConfig, pane_id: &str) -> bo
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all();
+    #[cfg(feature = "testing")]
+    if let Some(threads) = std::env::var("SLOPD_TEST_WORKER_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+    {
+        builder.worker_threads(threads);
+    }
+    builder
+        .build()
+        .expect("failed to build tokio runtime")
+        .block_on(async_main());
+}
+
+async fn async_main() {
     std::sync::LazyLock::force(&DAEMON_EXECUTABLE);
     let cli = Cli::parse();
     if let Some(CliCommand::OpencodeRun {
@@ -3967,9 +4056,23 @@ async fn main() {
 
     // Periodic auto-backup. Driven from the main select loop (not a spawned task)
     // so it cannot race the shutdown checkpoint.
-    let mut backup_interval = tokio::time::interval(std::time::Duration::from_secs(
-        config.backup.interval_secs.max(1),
-    ));
+    let backup_period = {
+        let default = std::time::Duration::from_secs(config.backup.interval_secs.max(1));
+        #[cfg(feature = "testing")]
+        {
+            std::env::var("SLOPD_TEST_BACKUP_INTERVAL_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&ms| ms > 0)
+                .map(std::time::Duration::from_millis)
+                .unwrap_or(default)
+        }
+        #[cfg(not(feature = "testing"))]
+        {
+            default
+        }
+    };
+    let mut backup_interval = tokio::time::interval(backup_period);
     let mut lifecycle_compact_interval = tokio::time::interval(std::time::Duration::from_secs(
         config.lifecycle.compact_interval_secs.max(1),
     ));
@@ -4040,6 +4143,9 @@ async fn main() {
             }
         }
     }
+
+    drop(listener);
+    let _ = tokio::fs::remove_file(&socket_path).await;
 
     providers.shutdown().await;
 
@@ -4186,6 +4292,8 @@ async fn handle_connection(
         subscriptions: std::collections::HashMap::new(),
     };
     let subscriptions = &mut guard.subscriptions;
+    let mut pending_sends: std::collections::HashMap<String, tokio::task::JoinHandle<()>> =
+        std::collections::HashMap::new();
 
     while let Ok(Some(line)) = lines.next_line().await {
         trace!("received: {}", line);
@@ -4357,6 +4465,55 @@ async fn handle_connection(
                     )
                     .await;
                 }
+            }
+
+            body @ libslop::RequestBody::Send { .. } => {
+                // Filtered broadcasts pipeline requests over one connection.
+                // Let distinct panes submit concurrently, keeping same-pane order.
+                let libslop::RequestBody::Send { ref pane_id, .. } = body else {
+                    unreachable!();
+                };
+                let pane_id = pane_id.clone();
+                if let Some(previous) = pending_sends.remove(&pane_id) {
+                    let _ = previous.await;
+                }
+                pending_sends.retain(|_, task| !task.is_finished());
+                let config = config.clone();
+                let panes = panes.clone();
+                let managed_panes = managed_panes.clone();
+                let event_tx = event_tx.clone();
+                let pane_registered = pane_registered.clone();
+                let session_lock = session_lock.clone();
+                let config_generation = config_generation.clone();
+                let pending_restore = pending_restore.clone();
+                let hook_log = hook_log.clone();
+                let lifecycle = lifecycle.clone();
+                let leases = leases.clone();
+                let providers = providers.clone();
+                let writer = writer.clone();
+                pending_sends.insert(
+                    pane_id,
+                    tokio::spawn(async move {
+                        let body = handle_request(
+                            body,
+                            start_time,
+                            &config,
+                            &panes,
+                            &managed_panes,
+                            &event_tx,
+                            &pane_registered,
+                            &session_lock,
+                            &config_generation,
+                            &pending_restore,
+                            &hook_log,
+                            &lifecycle,
+                            &leases,
+                            &providers,
+                        )
+                        .await;
+                        let _ = write_response(&writer, req.id, body).await;
+                    }),
+                );
             }
 
             body => {
@@ -5498,11 +5655,6 @@ async fn restore_panes(
             }
         };
 
-        managed_panes.insert(new_id.clone());
-        // Wake any hook handler that arrived before the insert (the resumed pane
-        // fires SessionStart as soon as the window opens).
-        pane_registered.notify_waiters();
-
         let _ = tmux_set_pane_option(
             config,
             &new_id,
@@ -5510,6 +5662,10 @@ async fn restore_panes(
             "true",
         )
         .await;
+        managed_panes.insert(new_id.clone());
+        // Wake any hook handler that arrived before the insert (the resumed pane
+        // fires SessionStart as soon as the window opens).
+        pane_registered.notify_waiters();
         // Preserve the original creation time so pane age/ordering survives reboot.
         let _ = tmux_set_pane_option(
             config,
@@ -5995,6 +6151,13 @@ async fn handle_request(
                     "window-unlinked" => hooks.window_unlinked = Some(now),
                     _ => {}
                 }
+            }
+            if event == "window-unlinked" {
+                // Killing a window's last pane fires both `after-kill-pane` and
+                // `window-unlinked` concurrently as separate run-shell hooks.
+                // Yield briefly so a companion `after-kill-pane` can record
+                // itself in `hook_log` before we reconcile and attribute death.
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
             reconcile_panes(config, panes, managed_panes, event_tx, hook_log, lifecycle).await;
             libslop::ResponseBody::TmuxHooked
@@ -6940,10 +7103,6 @@ async fn handle_request(
                     panes
                         .get_or_insert(&pane_id)
                         .mark_unbound_backend(resolved.backend);
-                    managed_panes.insert(pane_id.clone());
-                    // Wake any hook handlers that arrived before managed_panes.insert()
-                    // (race between tmux creating the pane and this task resuming).
-                    pane_registered.notify_waiters();
                     let _ = tmux_set_pane_option(
                         config,
                         &pane_id,
@@ -6951,6 +7110,15 @@ async fn handle_request(
                         "true",
                     )
                     .await;
+                    if let Err(message) =
+                        add_pane_tags(config, panes, providers, &pane_id, &tags).await
+                    {
+                        return libslop::ResponseBody::Error { message };
+                    }
+                    managed_panes.insert(pane_id.clone());
+                    // Wake any hook handlers that arrived before managed_panes.insert()
+                    // (race between tmux creating the pane and this task resuming).
+                    pane_registered.notify_waiters();
                     let now = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default()
@@ -7359,11 +7527,6 @@ async fn handle_request(
                                 pane_id, e
                             );
                         }
-                    }
-                    if let Err(message) =
-                        add_pane_tags(config, panes, providers, &pane_id, &tags).await
-                    {
-                        return libslop::ResponseBody::Error { message };
                     }
                     let _ = event_tx.send(libslop::Record {
                         source: "slopd".to_string(),
@@ -7778,7 +7941,7 @@ async fn handle_request(
                     if settle_before_enter {
                         let deadline = tokio::time::Instant::now()
                             + std::time::Duration::from_secs(timeout_secs);
-                        let mut backoff = std::time::Duration::from_millis(100);
+                        let mut backoff = send_initial_backoff();
                         let max_backoff = std::time::Duration::from_secs(2);
                         loop {
                             let notified = state.prompt_submitted.notified();
@@ -7826,7 +7989,7 @@ async fn handle_request(
                     // than submit, so we retry.
                     let deadline =
                         tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-                    let mut backoff = std::time::Duration::from_millis(100);
+                    let mut backoff = send_initial_backoff();
                     let max_backoff = std::time::Duration::from_secs(2);
 
                     loop {

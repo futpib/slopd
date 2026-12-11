@@ -155,6 +155,7 @@ for line in sys.stdin:
 "#;
 
 async fn start_mcp(socket: std::path::PathBuf) -> SocketAddr {
+    slopd_mcp::set_test_run_settle_ms(50);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let config = ServeConfig {

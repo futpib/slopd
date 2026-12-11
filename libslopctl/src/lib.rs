@@ -883,12 +883,23 @@ impl<R: tokio::io::AsyncRead + Unpin + Send + 'static, W: tokio::io::AsyncWrite 
         Ok(())
     }
 
+    fn request_timeout() -> std::time::Duration {
+        #[cfg(feature = "testing")]
+        if let Some(ms) = std::env::var("SLOPCTL_TEST_REQUEST_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            return std::time::Duration::from_millis(ms);
+        }
+        std::time::Duration::from_secs(Self::REQUEST_TIMEOUT_SECS)
+    }
+
     /// Send a request and wait for the response with matching id.
     pub async fn request(
         &mut self,
         body: libslop::RequestBody,
     ) -> Result<libslop::ResponseBody, Error> {
-        let timeout = std::time::Duration::from_secs(Self::REQUEST_TIMEOUT_SECS);
+        let timeout = Self::request_timeout();
         self.request_with_timeout(body, timeout).await
     }
 
@@ -2207,6 +2218,17 @@ where
 /// the instant `ready` is observed — we must outlast that failure window.
 const RUN_SETTLE: std::time::Duration = std::time::Duration::from_secs(3);
 
+fn run_settle_duration() -> std::time::Duration {
+    #[cfg(feature = "testing")]
+    if let Some(ms) = std::env::var("SLOPD_TEST_RUN_SETTLE_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        return std::time::Duration::from_millis(ms);
+    }
+    RUN_SETTLE
+}
+
 /// Optional diagnostics about why a pane died, used to enrich the `run` error.
 /// The two death paths populate different fields: the SessionEnd hook carries a
 /// `reason`; slopd's reconciler-emitted PaneDestroyed carries the captured
@@ -2464,7 +2486,8 @@ async fn wait_pane_ready(
                             .and_then(|v| v.as_str())
                             .is_some_and(|s| s != libslop::PaneDetailedState::BootingUp.as_str());
                         if live && settle_deadline.is_none() {
-                            settle_deadline = Some(std::time::Instant::now() + RUN_SETTLE);
+                            settle_deadline =
+                                Some(std::time::Instant::now() + run_settle_duration());
                         }
                     }
                     _ => {}

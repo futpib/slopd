@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 description = "ACP adapter exposing slopd-managed agent panes over stdio"
 
+[features]
+testing = []
+
 [dependencies]
 libslop = { path = "../libslop" }
 libslopctl = { path = "../libslopctl" }

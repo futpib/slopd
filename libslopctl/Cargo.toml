@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 description = "Transport-agnostic client library for slopd — JSON-RPC protocol, typed methods, streaming"
 
+[features]
+testing = []
+
 [dependencies]
 libslop = { path = "../libslop" }
 tokio = { version = "1", features = ["io-util", "macros", "signal", "sync", "rt", "time"] }

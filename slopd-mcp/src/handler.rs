@@ -4064,6 +4064,13 @@ fn ready_event_filters() -> Vec<libslop::EventFilter> {
     ]
 }
 
+static RUN_SETTLE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(3000);
+
+#[doc(hidden)]
+pub fn set_test_run_settle_ms(ms: u64) {
+    RUN_SETTLE_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+}
+
 async fn wait_pane_ready(
     subscription: &mut libslopctl::Subscription,
     pane_id: &str,
@@ -4123,8 +4130,11 @@ async fn wait_pane_ready(
                                 state != libslop::PaneDetailedState::BootingUp.as_str()
                             });
                         if live && settle_deadline.is_none() {
-                            settle_deadline =
-                                Some(tokio::time::Instant::now() + Duration::from_secs(3));
+                            let settle_ms =
+                                RUN_SETTLE_MS.load(std::sync::atomic::Ordering::Relaxed);
+                            settle_deadline = Some(
+                                tokio::time::Instant::now() + Duration::from_millis(settle_ms),
+                            );
                         }
                     }
                     _ => {}

@@ -228,7 +228,8 @@ fn append_json(path: &Path, value: &Value) {
         .append(true)
         .open(path)
         .expect("open mock Grok JSONL");
-    writeln!(file, "{value}").expect("append mock Grok JSONL");
+    file.write_all(format!("{value}\n").as_bytes())
+        .expect("append mock Grok JSONL");
 }
 
 fn update(session_id: &str, kind: &str, fields: Value) -> Value {
@@ -333,6 +334,9 @@ fn stream_turn(
                 let mut reader = std::io::BufReader::new(file);
                 let mut line = String::new();
                 while reader.read_line(&mut line).unwrap_or(0) != 0 {
+                    if !line.ends_with('\n') {
+                        break;
+                    }
                     offset += line.len() as u64;
                     if let Ok(mut envelope) = serde_json::from_str::<Value>(line.trim()) {
                         let update_type = envelope
@@ -828,6 +832,9 @@ fn read_commands(path: &Path, offset: &mut u64) -> Vec<Value> {
     let mut values = Vec::new();
     let mut line = String::new();
     while reader.read_line(&mut line).unwrap_or(0) != 0 {
+        if !line.ends_with('\n') {
+            break;
+        }
         *offset += line.len() as u64;
         if let Ok(value) = serde_json::from_str(line.trim()) {
             values.push(value);
@@ -1022,5 +1029,32 @@ fn main() {
         agent_main(&args);
     } else {
         tui_main(&args);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_tail_retries_an_incomplete_record() {
+        let dir = libsloptest::tempfile::tempdir().unwrap();
+        let path = dir.path().join("commands.jsonl");
+        std::fs::write(&path, "{\"type\":\"prompt\",").unwrap();
+        let mut offset = 0;
+        assert!(read_commands(&path, &mut offset).is_empty());
+        assert_eq!(offset, 0, "an incomplete command must remain unread");
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"\"text\":\"hello\"}\n")
+            .unwrap();
+        assert_eq!(
+            read_commands(&path, &mut offset),
+            vec![json!({"type": "prompt", "text": "hello"})]
+        );
+        assert!(read_commands(&path, &mut offset).is_empty());
     }
 }

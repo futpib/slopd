@@ -1009,7 +1009,10 @@ fn run_fails_when_pane_dies_before_ready() {
 
     let slopd = env.spawn_slopd();
 
-    let out = env.slopctl_raw(&["run", "--ready-timeout", "15"]);
+    let out = env.slopctl_raw_envs(
+        &["run", "--ready-timeout", "15"],
+        &[("SLOPD_TEST_RUN_SETTLE_MS", "500")],
+    );
 
     kill_slopd(slopd);
 
@@ -1071,7 +1074,10 @@ fn run_fails_when_pane_dies_without_any_hook() {
 
     let slopd = env.spawn_slopd();
 
-    let out = env.slopctl_raw(&["run", "--ready-timeout", "15"]);
+    let out = env.slopctl_raw_envs(
+        &["run", "--ready-timeout", "15"],
+        &[("SLOPD_TEST_RUN_SETTLE_MS", "500")],
+    );
 
     kill_slopd(slopd);
 
@@ -1143,7 +1149,10 @@ fn run_surfaces_crash_output_and_exit_status() {
 
     let slopd = env.spawn_slopd();
 
-    let out = env.slopctl_raw(&["run", "--ready-timeout", "15"]);
+    let out = env.slopctl_raw_envs(
+        &["run", "--ready-timeout", "15"],
+        &[("SLOPD_TEST_RUN_SETTLE_MS", "500")],
+    );
 
     kill_slopd(slopd);
 
@@ -3106,8 +3115,7 @@ fn ps_filter_shows_only_matching_panes() {
     );
 }
 
-/// Verify that send with --select all delivers to N panes concurrently: total wall time
-/// must be less than 2x the single-pane round-trip, not N times it.
+/// Every selected pane must reach its submission hook before any send completes.
 #[test]
 fn send_filtered_all_is_concurrent() {
     build_bin("slopd");
@@ -3128,6 +3136,32 @@ fn send_filtered_all_is_concurrent() {
         return;
     };
 
+    let barrier = home_dir.path().join("submissions");
+    std::fs::create_dir(&barrier).unwrap();
+    let gate_script = home_dir.path().join("submission-gate.sh");
+    std::fs::write(
+        &gate_script,
+        ": > \"$1/$TMUX_PANE\"\nwhile [ ! -e \"$1/release\" ]; do sleep 0.01; done\n",
+    )
+    .unwrap();
+    let quote =
+        |path: &std::path::Path| format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
+    std::fs::create_dir_all(&claude_config_dir).unwrap();
+    std::fs::write(
+        claude_config_dir.join("settings.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "hooks": {
+                "UserPromptSubmit": [{
+                    "hooks": [{
+                        "type": "command",
+                        "command": format!("sh {} {}", quote(&gate_script), quote(&barrier)),
+                    }],
+                }],
+            },
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     let slopd = env.spawn_slopd();
 
     const N: usize = 4;
@@ -3147,39 +3181,45 @@ fn send_filtered_all_is_concurrent() {
         env.slopctl(&["tag", pane_id, "concurrent"]);
     }
 
-    // Measure a single send to one pane to establish a baseline.
-    let baseline_start = Instant::now();
-    let single = env.slopctl(&["send", &pane_ids[0], "baseline"]);
-    assert!(single.status.success());
-    let baseline = baseline_start.elapsed();
-
-    // Now send with filters to all N panes and measure wall time.
-    let all_start = Instant::now();
-    let all_out = env.slopctl(&[
-        "send",
-        "tag=concurrent",
-        "hello concurrent",
-        "--select",
-        "all",
-    ]);
-    let all_elapsed = all_start.elapsed();
-
+    // Block each pane before UserPromptSubmit confirms delivery. A sequential
+    // implementation cannot reach all four hooks while the first is blocked.
+    let (all_arrived, arrivals, all_out) = std::thread::scope(|scope| {
+        let pending = scope.spawn(|| {
+            env.slopctl(&[
+                "send",
+                "tag=concurrent",
+                "hello concurrent",
+                "--select",
+                "all",
+                "--timeout",
+                "15",
+            ])
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let all_arrived = loop {
+            if pane_ids.iter().all(|pane| barrier.join(pane).exists()) {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let arrivals: Vec<_> = std::fs::read_dir(&barrier)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        // Release the hooks even on failure so the sender and panes can exit.
+        std::fs::write(barrier.join("release"), "").unwrap();
+        (all_arrived, arrivals, pending.join().unwrap())
+    });
     kill_slopd(slopd);
 
-    assert!(all_out.status.success(), "send failed: {:?}", all_out);
-
-    // All N panes received. Wall time should be well under N * baseline.
-    // We allow 3x baseline as headroom for scheduling jitter.
-    let limit = baseline * 3 + Duration::from_millis(500);
     assert!(
-        all_elapsed < limit,
-        "send to {} panes took {:?}, expected < {:?} (baseline {:?}); \
-         sends are likely sequential not concurrent",
-        N,
-        all_elapsed,
-        limit,
-        baseline,
+        all_arrived,
+        "sends did not reach every pane concurrently: expected {pane_ids:?}, reached {arrivals:?}; {all_out:?}"
     );
+    assert!(all_out.status.success(), "send failed: {all_out:?}");
 }
 
 /// Run slopctl with the given args (no daemon needed), assert exit code 2, and
@@ -9005,8 +9045,21 @@ fn slopd_survives_tmux_exit_on_last_pane_closed() {
         send_output
     );
 
-    // Wait for the reconciler to detect the pane is gone.
-    std::thread::sleep(Duration::from_secs(4));
+    // Wait for the reconciler to detect the pane is gone (reconcile runs every 250ms in tests).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let ps_output = env.slopctl(&["ps", "--json"]);
+        let panes: Vec<libslop::PaneInfo> =
+            serde_json::from_slice(&ps_output.stdout).unwrap_or_default();
+        if !panes.iter().any(|p| p.pane_id == pane_id) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "reconciler did not remove exited pane"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 
     // Assert slopctl ps works.
     let ps_output = env.slopctl(&["ps", "--json"]);
@@ -9062,17 +9115,29 @@ fn slopd_survives_initial_shell_pane_exit() {
         .to_string();
     assert!(!pane_id.is_empty(), "slopd session should have a pane");
 
-    // Send Ctrl+D to the shell pane to make it exit.
-    let status = env
-        .tmux
-        .tmux()
-        .args(["send-keys", "-t", &pane_id, "", "C-d"])
-        .status()
-        .expect("tmux send-keys failed");
-    assert!(status.success(), "tmux send-keys C-d failed");
-
-    // Wait for the pane to exit.
-    std::thread::sleep(Duration::from_secs(4));
+    // Send Ctrl+D to the shell pane until it exits (the shell may still be
+    // starting up on the first send-keys), then let the reconciler tick past it.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let _ = env
+            .tmux
+            .tmux()
+            .args(["send-keys", "-t", &pane_id, "", "C-d"])
+            .status();
+        let list = env
+            .tmux
+            .tmux()
+            .args(["list-panes", "-s", "-t", "slopd", "-F", "#{pane_id}"])
+            .output()
+            .expect("failed to list panes");
+        let stdout = String::from_utf8_lossy(&list.stdout);
+        if !list.status.success() || !stdout.lines().any(|l| l.trim() == pane_id) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "initial shell pane never exited");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(350));
 
     // Assert slopctl ps works.
     let ps_output = env.slopctl(&["ps", "--json"]);
@@ -9388,7 +9453,10 @@ fn reconcile_does_not_disown_alive_pane_when_list_panes_returns_empty() {
         return;
     };
 
-    let slopd = env.spawn_slopd_with_envs(&[("SLOPD_TEST_RECONCILE_FORCE_EMPTY", "1")]);
+    let slopd = env.spawn_slopd_with_envs(&[
+        ("SLOPD_TEST_RECONCILE_FORCE_EMPTY", "1"),
+        ("SLOPD_TEST_RECONCILE_INTERVAL_MS", "100"),
+    ]);
 
     let run_output = env.slopctl(&["run"]);
     assert!(
@@ -9400,9 +9468,9 @@ fn reconcile_does_not_disown_alive_pane_when_list_panes_returns_empty() {
         .trim()
         .to_string();
 
-    // Reconcile interval is 2 s.  Wait long enough that several ticks have fired
+    // Reconcile interval is 100ms here. Wait long enough that several ticks have fired
     // and any false-positive removal would have happened.
-    std::thread::sleep(Duration::from_secs(5));
+    std::thread::sleep(Duration::from_millis(600));
 
     // The pane is still alive, and managed_panes should still contain it.
     // `slopctl tag` only checks managed_panes, so it is a clean probe of whether
@@ -13951,7 +14019,7 @@ fn pending_restore_preserves_manifest_across_activity() {
 
     // Reboot: fresh session, auto_restore off → pending, nothing restored.
     reboot_tmux(&env);
-    let slopd2 = env.spawn_slopd();
+    let slopd2 = env.spawn_slopd_with_envs(&[("SLOPD_TEST_BACKUP_INTERVAL_MS", "100")]);
     let status = String::from_utf8_lossy(&env.slopctl(&["status"]).stdout).into_owned();
     assert!(
         status.contains("pending_restore: 1 pane"),
@@ -13966,10 +14034,10 @@ fn pending_restore_preserves_manifest_across_activity() {
 
     // The edge case: create a pane before restoring. auto-backup must stay
     // suspended so the restore point is preserved, not overwritten by the new
-    // (smaller) live set. Wait past several periodic backup ticks (interval=1s).
+    // (smaller) live set. Wait past several periodic backup ticks (interval=100ms).
     let out = env.slopctl(&["run"]);
     assert!(out.status.success(), "run failed: {:?}", out);
-    std::thread::sleep(Duration::from_millis(2500));
+    std::thread::sleep(Duration::from_millis(450));
 
     let after = std::fs::read(&source_path).expect("source journal still present");
     assert_eq!(
@@ -14057,8 +14125,8 @@ fn pending_restore_survives_daemon_restart() {
     // Daemon restart (tmux session survives) before resolving: kill slopd, then
     // start a new one against the same surviving session.
     sigint_child(slopd2);
-    let slopd3 = env.spawn_slopd();
-    std::thread::sleep(Duration::from_millis(2500)); // past several backup ticks
+    let slopd3 = env.spawn_slopd_with_envs(&[("SLOPD_TEST_BACKUP_INTERVAL_MS", "100")]);
+    std::thread::sleep(Duration::from_millis(450)); // past several backup ticks
 
     // The unresolved source generation makes the new daemon re-enter pending,
     // so it is preserved and status still shows it.
@@ -14125,7 +14193,7 @@ fn missing_executable_preserves_manifest_instead_of_clobbering() {
     // Boot 2 (reboot): auto_restore is on, but the executable can't be resolved.
     // Must enter pending and preserve the manifest, not spawn doomed panes.
     reboot_tmux(&env);
-    let slopd2 = env.spawn_slopd();
+    let slopd2 = env.spawn_slopd_with_envs(&[("SLOPD_TEST_BACKUP_INTERVAL_MS", "100")]);
     let status = String::from_utf8_lossy(&env.slopctl(&["status"]).stdout).into_owned();
     assert!(
         status.contains("pending_restore: 1 pane"),
@@ -14138,7 +14206,7 @@ fn missing_executable_preserves_manifest_instead_of_clobbering() {
         "nothing should have been spawned"
     );
     // Past several periodic backup ticks: the source checkpoint must survive.
-    std::thread::sleep(Duration::from_millis(2500));
+    std::thread::sleep(Duration::from_millis(450));
     let after = std::fs::read(&source_path).expect("source journal still present");
     assert_eq!(
         before, after,
@@ -15305,7 +15373,8 @@ fn codex_pending_quota_retry_yields_to_manual_input_interrupt_and_session_change
     build_bin("slopctl");
     build_bin("mock_codex");
     let home = tempfile::tempdir().unwrap();
-    let env = TestEnv::new_with_auto_continue(None, None, 8, 700, 700).expect("tmux required");
+    // Leave room for the cancellation commands under parallel coverage builds.
+    let env = TestEnv::new_with_auto_continue(None, None, 8, 2000, 2000).expect("tmux required");
     env.append_config(&format!(
         "\n[accounts.codex-cancel]\nbackend = \"codex\"\nexecutable = {:?}\nconfig_dir = {:?}\n",
         cargo_bin("mock_codex"),
@@ -15324,7 +15393,8 @@ fn codex_pending_quota_retry_yields_to_manual_input_interrupt_and_session_change
                 .status
                 .success()
         );
-        let failure = wait_for_event(listener, |_| true);
+        let failed_pane = pane.clone();
+        let failure = wait_for_event(listener, move |record| record["pane_id"] == failed_pane);
         assert_eq!(failure["payload"]["retry_scheduled"], true);
         wait_until_ready(&env, &pane, Duration::from_secs(5));
         let panes: Vec<libslop::PaneInfo> =
@@ -15352,6 +15422,18 @@ fn codex_pending_quota_retry_yields_to_manual_input_interrupt_and_session_change
                         .status
                         .success()
                 );
+                let current: Vec<libslop::PaneInfo> =
+                    serde_json::from_slice(&env.slopctl(&["ps", "--json"]).stdout).unwrap();
+                assert_eq!(
+                    current
+                        .iter()
+                        .find(|entry| entry.pane_id == pane)
+                        .unwrap()
+                        .session_id
+                        .as_deref(),
+                    Some("replacement-session"),
+                    "session-switch cancellation was not applied"
+                );
             }
             "busy" => {
                 let payload = serde_json::json!({"session_id":info.session_id});
@@ -15365,7 +15447,7 @@ fn codex_pending_quota_retry_yields_to_manual_input_interrupt_and_session_change
         }
         tested.push((pane, action));
     }
-    std::thread::sleep(Duration::from_millis(900));
+    std::thread::sleep(Duration::from_millis(2200));
     for (pane, action) in tested {
         let output = env.slopctl(&["transcript", &pane, "--limit", "100"]);
         let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -15421,7 +15503,19 @@ fn codex_child_hooks_preserve_parent_transcript_state_and_failure() {
             .find(|entry| entry.pane_id == pane)
             .unwrap()
     };
-    let original = info();
+    // Startup readiness can precede the eager SessionStart hook under load.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let original = loop {
+        let current = info();
+        if current.session_id.is_some() && current.transcript_path.is_some() {
+            break current;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "parent identity was not bound before child hooks: {current:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
     let wait_for_marker = |marker: &str| {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !home.path().join(marker).exists() {
@@ -15909,7 +16003,7 @@ fn grok_mock_full_lifecycle_uses_tui_hooks_native_acp_and_recovery() {
         grok_home.path().to_str().unwrap(),
     ));
 
-    let slopd = env.spawn_slopd();
+    let slopd = env.spawn_slopd_with_envs(&[("SLOPD_TEST_GROK_LEADER_WAIT_MS", "300")]);
     let run = env.slopctl_raw(&[
         "run",
         "--account",
@@ -15965,12 +16059,15 @@ fn grok_mock_full_lifecycle_uses_tui_hooks_native_acp_and_recovery() {
     let source_session = source_info.session_id.clone().expect("Grok session id");
     uuid::Uuid::parse_str(&source_session).expect("slopd preallocates a Grok UUID");
 
+    let first_stop = spawn_hook_listener(&env, "Stop");
     let send = env.slopctl(&["send", &source, "hello mock grok"]);
     assert!(
         send.status.success(),
         "Grok ACP send failed: {}",
         String::from_utf8_lossy(&send.stderr)
     );
+    let stopped_pane = source.clone();
+    wait_for_event(first_stop, move |record| record["pane_id"] == stopped_pane);
     let deadline = Instant::now() + Duration::from_secs(5);
     while env.pane_state(&source).1 != libslop::PaneDetailedState::Ready {
         assert!(Instant::now() < deadline, "Grok turn did not finish");
@@ -16221,7 +16318,7 @@ fn grok_mock_full_lifecycle_uses_tui_hooks_native_acp_and_recovery() {
         );
         std::thread::sleep(Duration::from_millis(25));
     }
-    std::thread::sleep(Duration::from_millis(5_250));
+    std::thread::sleep(Duration::from_millis(450));
     assert!(
         !PathBuf::from(format!("{sandbox_socket}.mock-sidecar")).exists(),
         "sandboxed Grok unexpectedly started an ACP sidecar"
@@ -16672,11 +16769,8 @@ fn grok_graveyard_revive_preserves_identity_and_reaps_detached_leaders() {
         String::from_utf8_lossy(&run.stderr)
     );
     let original_pane = String::from_utf8_lossy(&run.stdout).trim().to_string();
-    assert!(
-        env.slopctl(&["send", &original_pane, "revive-history-marker"])
-            .status
-            .success()
-    );
+    let sent = env.slopctl(&["send", &original_pane, "revive-history-marker"]);
+    assert!(sent.status.success(), "Grok first prompt failed: {sent:?}");
     assert!(
         env.slopctl(&["tag", &original_pane, "revived-grok"])
             .status
@@ -17183,11 +17277,14 @@ fn codex_fork_api_binds_before_first_prompt_and_survives_restart() {
         assert!(run.status.success(), "run (wrapped={wrapped}): {run:?}");
         let source = String::from_utf8(run.stdout).unwrap().trim().to_string();
         let source_session = mock_session(&source);
+        let source_stop = spawn_hook_listener(&env, "Stop");
         assert!(
             env.slopctl(&["send", &source, "source history"])
                 .status
                 .success()
         );
+        let stopped_pane = source.clone();
+        wait_for_event(source_stop, move |record| record["pane_id"] == stopped_pane);
         wait_until_ready(&env, &source, Duration::from_secs(10));
 
         let fork = env.slopctl_raw(&["fork", &source, "--ready-timeout", "10"]);
@@ -17317,11 +17414,14 @@ fn codex_fork_api_binds_before_first_prompt_and_survives_restart() {
             original_pid
         );
 
+        let fork_stop = spawn_hook_listener(&env, "Stop");
         assert!(
             env.slopctl(&["send", &fork, "first fork prompt"])
                 .status
                 .success()
         );
+        let stopped_pane = fork.clone();
+        wait_for_event(fork_stop, move |record| record["pane_id"] == stopped_pane);
         wait_until_ready(&env, &fork, Duration::from_secs(10));
         let transcript = env.slopctl(&["transcript", &fork, "--limit", "20"]);
         assert!(
@@ -17530,12 +17630,23 @@ fn codex_fork_api_errors_never_spawn_a_pane_or_change_the_source() {
             "\n[accounts.codex]\nbackend = \"codex\"\nexecutable = [{mock_codex:?}, \"--mock-app-server={mode}\"]\nconfig_dir = {:?}\n",
             codex_home.path(),
         ));
-        let slopd = env.spawn_slopd();
+        let slopd = env.spawn_slopd_with_envs(&[("SLOPD_TEST_CODEX_FORK_TIMEOUT_MS", "500")]);
         let run = env.slopctl_raw(&["run", "--account", "codex", "--ready-timeout", "10"]);
         assert!(run.status.success(), "{run:?}");
         let pane = String::from_utf8(run.stdout).unwrap().trim().to_string();
-        let before: Vec<libslop::PaneInfo> =
-            serde_json::from_slice(&env.slopctl(&["ps", "--json"]).stdout).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let before = loop {
+            let panes: Vec<libslop::PaneInfo> =
+                serde_json::from_slice(&env.slopctl(&["ps", "--json"]).stdout).unwrap();
+            if panes[0].session_id.is_some() && panes[0].transcript_path.is_some() {
+                break panes;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "source identity was not bound: {panes:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
         let transcript = std::fs::read(before[0].transcript_path.as_ref().unwrap()).unwrap();
         let result = env.slopctl_raw(&["fork", &pane, "--ready-timeout", "10"]);
         assert!(!result.status.success(), "API {mode} must fail: {result:?}");
@@ -18307,7 +18418,7 @@ fn opencode_v2_tabs_default_and_launch_overrides() {
             "--env",
             &override_env,
             "--env",
-            "MOCK_OPENCODE_TUI_DELAY_MS=3000",
+            "MOCK_OPENCODE_TUI_DELAY_MS=400",
         ]);
         assert!(output.status.success(), "v2 launch failed: {output:?}");
         let pane = String::from_utf8(output.stdout).unwrap().trim().to_string();
@@ -18659,7 +18770,10 @@ fn opencode_driver_stops_reconnecting_after_pane_death() {
         oc_config_dir.path().to_str().unwrap(),
     ));
 
-    let slopd = env.spawn_slopd();
+    let slopd = env.spawn_slopd_with_envs(&[
+        ("SLOPD_TEST_OPENCODE_POLL_MS", "200"),
+        ("SLOPD_TEST_OPENCODE_SSE_BACKOFF_MS", "100"),
+    ]);
 
     let run_out = env.slopctl(&["run", "--account", "oc"]);
     let pane_id = String::from_utf8_lossy(&run_out.stdout).trim().to_string();
@@ -18728,9 +18842,9 @@ fn opencode_driver_stops_reconnecting_after_pane_death() {
     }
 
     // Give a leaked driver ample time to reconnect. Its SSE reader retries with
-    // backoff (starting at 1s) and the backstop poll runs every 3s, so several
-    // seconds is plenty for at least one connection in the unfixed case.
-    std::thread::sleep(Duration::from_secs(8));
+    // backoff (100ms in this test) and the backstop poll runs every 200ms, so 1.2s
+    // is plenty for multiple reconnect attempts in the unfixed case.
+    std::thread::sleep(Duration::from_millis(1200));
 
     let _ = standalone.kill();
     let _ = standalone.wait();
@@ -19230,7 +19344,10 @@ fn opencode_retrying_subagent_does_not_stick_busy_subagent() {
     build_bin("mock_opencode");
     let mock_path = cargo_bin("mock_opencode").to_str().unwrap().to_string();
     let env = TestEnv::new_full(Some(&[mock_path.as_str()]), None, None).expect("tmux required");
-    let slopd = env.spawn_slopd();
+    let slopd = env.spawn_slopd_with_envs(&[
+        ("SLOPD_TEST_OPENCODE_POLL_MS", "200"),
+        ("SLOPD_TEST_SUBAGENT_PRUNE_GRACE_MS", "200"),
+    ]);
     let pane_id =
         String::from_utf8_lossy(&env.slopctl_raw(&["run", "--backend", "opencode"]).stdout)
             .trim()
@@ -19282,7 +19399,10 @@ fn opencode_leaked_subagent_pruned_when_idle_event_missed() {
     build_bin("mock_opencode");
     let mock_path = cargo_bin("mock_opencode").to_str().unwrap().to_string();
     let env = TestEnv::new_full(Some(&[mock_path.as_str()]), None, None).expect("tmux required");
-    let slopd = env.spawn_slopd();
+    let slopd = env.spawn_slopd_with_envs(&[
+        ("SLOPD_TEST_OPENCODE_POLL_MS", "200"),
+        ("SLOPD_TEST_SUBAGENT_PRUNE_GRACE_MS", "200"),
+    ]);
     let pane_id =
         String::from_utf8_lossy(&env.slopctl_raw(&["run", "--backend", "opencode"]).stdout)
             .trim()
@@ -19871,12 +19991,25 @@ fn agy_fork_acp_binds_before_first_prompt_copies_history_and_survives_restart() 
         "\n[accounts.agy]\nbackend = \"agy\"\nexecutable = [{mock:?}, \"--remote-control\"]\n",
         mock = mock_agy.to_str().unwrap(),
     ));
-    let launches = || -> Vec<serde_json::Value> {
-        std::fs::read_to_string(home.join("mock-agy-launches.jsonl"))
-            .unwrap_or_default()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
+    let wait_launch = |count: usize| -> serde_json::Value {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let contents =
+                std::fs::read_to_string(home.join("mock-agy-launches.jsonl")).unwrap_or_default();
+            let launches: Vec<serde_json::Value> = contents
+                .split_inclusive('\n')
+                .filter(|line| line.ends_with('\n'))
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            if launches.len() >= count {
+                return launches[count - 1].clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "mock never recorded launch {count}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     };
     let acp_requests = || -> Vec<serde_json::Value> {
         std::fs::read_to_string(home.join("mock-agy-acp-requests.jsonl"))
@@ -19922,11 +20055,14 @@ fn agy_fork_acp_binds_before_first_prompt_copies_history_and_survives_restart() 
     );
     let source = String::from_utf8_lossy(&run.stdout).trim().to_string();
 
+    let turn_stop = spawn_hook_listener(&env, "Stop");
     assert!(
         env.slopctl(&["send", &source, "source history"])
             .status
             .success()
     );
+    let stopped_pane = source.clone();
+    wait_for_event(turn_stop, move |record| record["pane_id"] == stopped_pane);
     wait_state(&source, libslop::PaneDetailedState::Ready, "source turn");
     let source_session = pane_info(&source).session_id.expect("source session bound");
     let source_transcript = home
@@ -19946,7 +20082,7 @@ fn agy_fork_acp_binds_before_first_prompt_copies_history_and_survives_restart() 
     let fork = String::from_utf8_lossy(&fork_out.stdout).trim().to_string();
     assert_ne!(fork, source);
 
-    let fork_launch = launches().pop().unwrap();
+    let fork_launch = wait_launch(2);
     let fork_session = fork_launch["conversationId"].as_str().unwrap().to_string();
     assert_ne!(fork_session, source_session);
     assert_eq!(
@@ -20005,7 +20141,7 @@ fn agy_fork_acp_binds_before_first_prompt_copies_history_and_survives_restart() 
     let second = String::from_utf8_lossy(&second_out.stdout)
         .trim()
         .to_string();
-    let second_launch = launches().pop().unwrap();
+    let second_launch = wait_launch(3);
     let second_session = second_launch["conversationId"]
         .as_str()
         .unwrap()
@@ -20056,11 +20192,14 @@ fn agy_fork_acp_binds_before_first_prompt_copies_history_and_survives_restart() 
 
     // Sending to the fork appends only to the fork's transcript and leaves
     // the source untouched.
+    let turn_stop = spawn_hook_listener(&env, "Stop");
     assert!(
         env.slopctl(&["send", &fork, "fork only message"])
             .status
             .success()
     );
+    let stopped_pane = fork.clone();
+    wait_for_event(turn_stop, move |record| record["pane_id"] == stopped_pane);
     wait_state(&fork, libslop::PaneDetailedState::Ready, "fork turn");
     let fork_after = std::fs::read_to_string(&fork_transcript).unwrap();
     assert!(fork_after.contains("source history"));
@@ -20279,11 +20418,15 @@ fn agy_subagent_hooks_do_not_hijack_session_or_fork_and_recovery_heals_split_bra
     );
     let source = String::from_utf8_lossy(&run.stdout).trim().to_string();
 
+    // Wait for this turn's Stop; Ready can still describe startup when send returns.
+    let parent_stop = spawn_hook_listener(&env, "Stop");
     assert!(
         env.slopctl(&["send", &source, "parent prompt"])
             .status
             .success()
     );
+    let stopped_pane = source.clone();
+    wait_for_event(parent_stop, move |record| record["pane_id"] == stopped_pane);
     wait_state(&source, libslop::PaneDetailedState::Ready, "parent turn");
     let source_session = pane_info(&source).session_id.expect("source session bound");
     let source_transcript = home

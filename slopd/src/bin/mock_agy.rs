@@ -12,7 +12,7 @@
 //! It refuses to run with HOME set to the user's real home directory.
 
 use serde_json::{Value, json};
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -214,6 +214,20 @@ fn launch_args() -> (Vec<String>, Option<String>, Vec<PathBuf>) {
     (args, resume, trusted)
 }
 
+// Use unbuffered reads throughout the TUI: poll(2) cannot see bytes already
+// buffered by std::io::Stdin, including the rest of a paste escape sequence.
+fn read_stdin_byte() -> Option<u8> {
+    let mut byte = 0_u8;
+    loop {
+        // SAFETY: byte is writable for the one byte requested from stdin.
+        match unsafe { libc::read(0, std::ptr::addr_of_mut!(byte).cast(), 1) } {
+            1 => return Some(byte),
+            -1 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
+            _ => return None,
+        }
+    }
+}
+
 /// Wait up to `millis` for another byte on stdin, so a lone Escape can be told
 /// apart from the start of a bracketed-paste marker.
 fn byte_within(millis: i32) -> Option<u8> {
@@ -226,11 +240,7 @@ fn byte_within(millis: i32) -> Option<u8> {
     if unsafe { libc::poll(&mut poll, 1, millis) } <= 0 {
         return None;
     }
-    let mut byte = [0_u8; 1];
-    match std::io::stdin().read(&mut byte) {
-        Ok(1) => Some(byte[0]),
-        _ => None,
-    }
+    read_stdin_byte()
 }
 
 fn run_acp(args: &[String], home: &Path) {
@@ -433,13 +443,8 @@ fn main() {
     let mut line = Vec::new();
     let mut active = false;
     let mut pasting = false;
-    let mut byte = [0_u8; 1];
-    loop {
-        match std::io::stdin().read(&mut byte) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        match byte[0] {
+    while let Some(byte) = read_stdin_byte() {
+        match byte {
             0x03 | 0x04 => break,
             0x15 => line.clear(),
             0x1b => {

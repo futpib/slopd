@@ -2503,6 +2503,17 @@ fn grok_native_message(record: &libslop::Record, session_id: &str) -> Option<(Va
     ))
 }
 
+fn acp_startup_settle() -> Duration {
+    #[cfg(feature = "testing")]
+    if let Some(ms) = std::env::var("SLOPD_TEST_ACP_SETTLE_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    Duration::from_millis(300)
+}
+
 async fn drain_transcript(
     transcript: &mut libslopctl::Subscription,
     projection: &mut Projection,
@@ -2593,7 +2604,7 @@ async fn wait_until_live(
                             .and_then(Value::as_str)
                             .is_some_and(|state| state != "booting_up") =>
                     {
-                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        tokio::time::sleep(acp_startup_settle()).await;
                         return Ok(());
                     }
                     _ => {}
@@ -2624,7 +2635,7 @@ async fn wait_until_live(
                         pane.detailed_state.as_str()
                     );
                     if pane.detailed_state != libslop::PaneDetailedState::BootingUp {
-                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        tokio::time::sleep(acp_startup_settle()).await;
                         return Ok(());
                     }
                 }

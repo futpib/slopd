@@ -160,7 +160,7 @@ struct Cli {
     shutdown_policy: ShutdownPolicy,
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() {
     let cli = Cli::parse();
     init_logging(cli.verbose);

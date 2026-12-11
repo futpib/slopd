@@ -14,6 +14,18 @@ const INITIAL_RECONNECT_DELAY: std::time::Duration = std::time::Duration::from_m
 const MAX_RECONNECT_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
 const LEADER_SOCKET_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const LEADER_CLEANUP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn leader_socket_wait() -> std::time::Duration {
+    #[cfg(feature = "testing")]
+    if let Some(ms) = std::env::var("SLOPD_TEST_GROK_LEADER_WAIT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+    {
+        return std::time::Duration::from_millis(ms);
+    }
+    LEADER_SOCKET_WAIT
+}
 type RpcResult = Result<Value, String>;
 type PendingRequests = std::sync::Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<RpcResult>>>>;
 
@@ -577,7 +589,7 @@ pub(super) async fn run_driver(
     // actually created its private leader socket; otherwise tmux remains the
     // transport while native hooks and updates.jsonl still provide full state
     // and transcript fidelity.
-    let socket_ready = tokio::time::timeout(LEADER_SOCKET_WAIT, async {
+    let socket_ready = tokio::time::timeout(leader_socket_wait(), async {
         loop {
             if tokio::fs::metadata(&spec.leader_socket).await.is_ok() {
                 return;

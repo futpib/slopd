@@ -29,6 +29,7 @@ impl Harness {
         command
             .args(["--socket", socket.to_str().unwrap()])
             .args(adapter_args)
+            .env("SLOPD_TEST_ACP_SETTLE_MS", "50")
             .envs(adapter_env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -190,7 +191,7 @@ fn new_session_with_tags(
     let created = harness.response(2, &mut notifications);
     let session_id = created["result"]["sessionId"]
         .as_str()
-        .expect("session id")
+        .unwrap_or_else(|| panic!("session/new did not return a session id: {created}"))
         .to_string();
     let opaque_id = session_id.strip_prefix("slopd:").expect("slopd session id");
     uuid::Uuid::parse_str(opaque_id).expect("new ACP sessions should use durable UUID IDs");
@@ -801,6 +802,8 @@ fn evicted_session_without_native_context_restarts_fresh() {
             "1",
             "--agent-arg",
             "--mock-session-start=lazy",
+            "--agent-arg",
+            "--mock-require-bracketed-paste",
         ],
     );
     initialize(&mut harness);
@@ -828,7 +831,10 @@ fn evicted_session_without_native_context_restarts_fresh() {
     assert_eq!(restored["result"]["stopReason"], "end_turn");
     let streamed = streamed_text(&notifications);
     assert!(streamed.contains("FRESH_SYSTEM_PROMPT_CANARY"));
-    assert!(streamed.contains("FRESH_RESTORE_CANARY"));
+    assert!(
+        streamed.contains("FRESH_RESTORE_CANARY"),
+        "freshly restored session lost its prompt: {notifications:?}"
+    );
 
     let resident = panes(&env);
     assert_eq!(resident.len(), 1);
@@ -1129,8 +1135,9 @@ fn expired_adapter_lease_reclaims_an_unclaimed_ready_pane() {
         &[
             "--account",
             "acp-codex",
+            // Keep the one-second heartbeat below the TTL even under parallel load.
             "--lease-ttl",
-            "1",
+            "3",
             "--handoff-grace",
             "1",
         ],

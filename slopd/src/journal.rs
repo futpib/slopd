@@ -120,6 +120,17 @@ pub(crate) struct LifecycleJournal {
     generation_refresh: tokio::sync::Mutex<()>,
 }
 
+impl Drop for LifecycleJournal {
+    fn drop(&mut self) {
+        // Explicitly unlock the open file description before closing the fd so
+        // any concurrent fork() in another thread (before its exec() closes
+        // O_CLOEXEC fds) cannot transiently keep the flock held.
+        unsafe {
+            libc::flock(self._writer_lock.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
 impl LifecycleJournal {
     pub(crate) fn open(
         config: &libslop::SlopdConfig,

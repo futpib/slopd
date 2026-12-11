@@ -1,5 +1,4 @@
-[env]
-# Limit integration test parallelism — each test spawns a tmux server,
-# slopd daemon, and mock_claude processes, so running too many in parallel
-# starves the system and causes timeouts on CI / low-core machines.
-RUST_TEST_THREADS = "2"
+# Test parallelism uses libtest's default (available_parallelism).
+# Integration tests bound each spawned slopd daemon's Tokio worker threads
+# (SLOPD_TEST_WORKER_THREADS=2) and slopctl runs on a current-thread runtime,
+# so full-core parallelism avoids thread oversubscription.

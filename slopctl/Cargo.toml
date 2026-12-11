@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 description = "CLI client for slopd — all user-facing subcommands"
 
+[features]
+testing = ["libslopctl/testing"]
+
 [dependencies]
 libslop = { path = "../libslop" }
 libslopctl = { path = "../libslopctl" }

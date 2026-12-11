@@ -31,30 +31,57 @@ pub fn cargo_bin(name: &str) -> PathBuf {
     path.join(name)
 }
 
+fn parent_cargo_token() -> Option<String> {
+    let ppid = std::os::unix::process::parent_id();
+    let comm = std::fs::read_to_string(format!("/proc/{ppid}/comm")).ok()?;
+    let comm = comm.trim();
+    if !matches!(comm, "cargo" | "cargo-llvm-cov" | "cargo-nextest") {
+        return None;
+    }
+    let stat = std::fs::read_to_string(format!("/proc/{ppid}/stat")).ok()?;
+    let after_comm = stat.rsplit_once(')')?.1;
+    let starttime = after_comm.split_whitespace().nth(19)?;
+    Some(format!("{ppid}:{starttime}"))
+}
+
 pub fn build_bin(name: &str) {
-    use std::collections::HashSet;
-    use std::sync::Mutex;
-    static BUILT: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-    let mut guard = BUILT.lock().unwrap();
-    let built = guard.get_or_insert_with(HashSet::new);
-    if built.contains(name) {
-        return;
-    }
-    let mut cmd = Command::new(env!("CARGO"));
-    cmd.args(["build", "--workspace", "--bin", name, "--all-features"]);
-    // Under cargo-llvm-cov the test binary lives in a different target directory
-    // (e.g. target/llvm-cov-target/).  A plain `cargo build` would place the
-    // binary in target/debug/ instead, where cargo_bin() won't find it.  Point
-    // CARGO_TARGET_DIR at the coverage target directory so the binary ends up
-    // next to the test executable.
-    if cfg!(coverage)
-        && let Some(target_dir) = cargo_bin(name).parent().and_then(|p| p.parent())
-    {
-        cmd.env("CARGO_TARGET_DIR", target_dir);
-    }
-    let status = cmd.status().expect("failed to run cargo build");
-    assert!(status.success(), "cargo build --bin {} failed", name);
-    built.insert(name.to_string());
+    use std::sync::OnceLock;
+    static BUILT: OnceLock<()> = OnceLock::new();
+    BUILT.get_or_init(|| {
+        if std::env::var_os("SLOPTEST_BINS_BUILT").is_some() {
+            return;
+        }
+        let target_dir = cargo_bin(name)
+            .parent()
+            .and_then(|p| p.parent())
+            .map(PathBuf::from);
+        let stamp_path = target_dir
+            .as_ref()
+            .map(|dir| dir.join(".sloptest-bins-built"));
+        let cargo_token = parent_cargo_token();
+        if let (Some(path), Some(token)) = (&stamp_path, &cargo_token)
+            && std::fs::read_to_string(path).ok().as_deref() == Some(token.as_str())
+        {
+            return;
+        }
+        let mut cmd = Command::new(env!("CARGO"));
+        cmd.args(["build", "--workspace", "--bins", "--all-features"]);
+        // Under cargo-llvm-cov the test binary lives in a different target directory
+        // (e.g. target/llvm-cov-target/).  A plain `cargo build` would place the
+        // binary in target/debug/ instead, where cargo_bin() won't find it.  Point
+        // CARGO_TARGET_DIR at the coverage target directory so the binary ends up
+        // next to the test executable.
+        if cfg!(coverage)
+            && let Some(ref dir) = target_dir
+        {
+            cmd.env("CARGO_TARGET_DIR", dir);
+        }
+        let status = cmd.status().expect("failed to run cargo build");
+        assert!(status.success(), "cargo build --workspace --bins failed");
+        if let (Some(path), Some(token)) = (&stamp_path, &cargo_token) {
+            let _ = std::fs::write(path, token);
+        }
+    });
 }
 
 /// Send SIGTERM and wait. Use instead of Child::kill() so instrumented binaries
@@ -96,12 +123,16 @@ impl TmuxServer {
         let socket = tmpdir.path().join("tmux.sock");
         let result = Command::new("tmux")
             .args([
+                "-f",
+                "/dev/null",
                 "-S",
                 socket.to_str().unwrap(),
                 "new-session",
                 "-d",
                 "-s",
                 "test",
+                "sleep",
+                "infinity",
             ])
             .env_remove("TMUX")
             .env_remove("TMUX_TMPDIR")
@@ -434,13 +465,18 @@ impl TestEnv {
             .env("XDG_CONFIG_HOME", self.config_dir.path())
             .env("HOME", self.config_dir.path())
             .env("RUST_LOG", "warn")
+            .env("SLOPD_TEST_WORKER_THREADS", "2")
+            .env("SLOPD_TEST_RECONCILE_INTERVAL_MS", "250")
+            .env("SLOPD_TEST_TRANSCRIPT_POLL_MS", "20")
+            .env("SLOPD_TEST_SEND_BACKOFF_MS", "40")
             .env_remove("TMUX")
             .env_remove("TMUX_TMPDIR")
             .env_remove("TMPDIR")
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        let child = cmd.spawn().expect("failed to spawn slopd");
         let socket = self.runtime_dir.path().join("slopd/slopd.sock");
+        let _ = std::fs::remove_file(&socket);
+        let child = cmd.spawn().expect("failed to spawn slopd");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
@@ -452,7 +488,7 @@ impl TestEnv {
                     socket.display()
                 );
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(5));
         }
         child
     }
@@ -468,6 +504,10 @@ impl TestEnv {
             .env("XDG_RUNTIME_DIR", self.runtime_dir.path())
             .env("XDG_CONFIG_HOME", self.config_dir.path())
             .env("HOME", self.config_dir.path())
+            .env("SLOPD_TEST_WORKER_THREADS", "2")
+            .env("SLOPD_TEST_RECONCILE_INTERVAL_MS", "250")
+            .env("SLOPD_TEST_TRANSCRIPT_POLL_MS", "20")
+            .env("SLOPD_TEST_SEND_BACKOFF_MS", "40")
             .env_remove("TMUX")
             .env_remove("TMUX_TMPDIR")
             .env_remove("TMPDIR")
@@ -479,9 +519,13 @@ impl TestEnv {
         for (k, v) in extra_envs {
             cmd.env(k, v);
         }
+        // Remove any leftover socket from a previous daemon in this env so the
+        // readiness probe below can only succeed once the newly spawned slopd
+        // has bound its own listener.
+        let socket = self.runtime_dir.path().join("slopd/slopd.sock");
+        let _ = std::fs::remove_file(&socket);
         let child = cmd.spawn().expect("failed to spawn slopd");
         // Wait for slopd to be ready by polling until a connection to its socket succeeds.
-        let socket = self.runtime_dir.path().join("slopd/slopd.sock");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
@@ -493,7 +537,7 @@ impl TestEnv {
                     socket.display()
                 );
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(5));
         }
         child
     }
@@ -513,11 +557,16 @@ impl TestEnv {
             .env("XDG_RUNTIME_DIR", self.runtime_dir.path())
             .env("XDG_CONFIG_HOME", self.config_dir.path())
             .env("HOME", self.config_dir.path())
+            .env("SLOPD_TEST_WORKER_THREADS", "2")
+            .env("SLOPD_TEST_RECONCILE_INTERVAL_MS", "250")
+            .env("SLOPD_TEST_TRANSCRIPT_POLL_MS", "20")
+            .env("SLOPD_TEST_SEND_BACKOFF_MS", "40")
             .env_remove("TMUX")
             .env_remove("TMUX_TMPDIR")
             .env_remove("TMPDIR")
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        let _ = std::fs::remove_file(socket);
         let child = cmd.spawn().expect("failed to spawn slopd");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
@@ -530,7 +579,7 @@ impl TestEnv {
                     socket.display()
                 );
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(5));
         }
         child
     }
@@ -566,7 +615,8 @@ impl TestEnv {
             .env_remove("TMPDIR")
             .env("XDG_RUNTIME_DIR", self.runtime_dir.path())
             .env("XDG_CONFIG_HOME", self.config_dir.path())
-            .env("HOME", self.config_dir.path());
+            .env("HOME", self.config_dir.path())
+            .env("SLOPD_TEST_RUN_SETTLE_MS", "150");
         for (k, v) in envs {
             cmd.env(k, v);
         }

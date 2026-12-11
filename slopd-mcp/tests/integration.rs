@@ -54,6 +54,7 @@ async fn start_mcp_with_public_url(
     token: Option<&str>,
     public_url: Option<String>,
 ) -> SocketAddr {
+    slopd_mcp::set_test_run_settle_ms(350);
     let oauth_state = socket.with_extension("mcp-oauth.jsonl");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mcp");
     let addr = listener.local_addr().expect("local addr");
@@ -78,6 +79,7 @@ async fn start_mcp_with_request_state(
     socket: std::path::PathBuf,
     request_state: std::path::PathBuf,
 ) -> SocketAddr {
+    slopd_mcp::set_test_run_settle_ms(350);
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mcp");
     let addr = listener.local_addr().expect("local addr");
     let config = ServeConfig {
@@ -340,7 +342,9 @@ fn spawn_codex_env() -> Option<(TestEnv, Daemon, libsloptest::tempfile::TempDir)
         mock.to_str().unwrap(),
         codex_home.path().to_str().unwrap(),
     ));
-    let daemon = Daemon(Some(env.spawn_slopd()));
+    let daemon = Daemon(Some(
+        env.spawn_slopd_with_envs(&[("SLOPD_TEST_RECONCILE_INTERVAL_MS", "150")]),
+    ));
     Some((env, daemon, codex_home))
 }
 
@@ -354,7 +358,9 @@ fn spawn_failing_codex_env() -> Option<(TestEnv, Daemon, libsloptest::tempfile::
         "\n[accounts.broken]\nbackend = \"codex\"\nexecutable = \"/usr/bin/false\"\nconfig_dir = {:?}\n",
         codex_home.path().to_str().unwrap(),
     ));
-    let daemon = Daemon(Some(env.spawn_slopd()));
+    let daemon = Daemon(Some(
+        env.spawn_slopd_with_envs(&[("SLOPD_TEST_RECONCILE_INTERVAL_MS", "150")]),
+    ));
     Some((env, daemon, codex_home))
 }
 
