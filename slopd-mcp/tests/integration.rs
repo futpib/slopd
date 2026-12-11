@@ -58,6 +58,7 @@ async fn start_mcp_with_public_url(
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mcp");
     let addr = listener.local_addr().expect("local addr");
     let config = ServeConfig {
+        tag_limits: slopd_mcp::TagLimits::default(),
         memory_state: socket.with_extension(format!("mcp-memory-{}.jsonl", addr.port())),
         request_state: socket.with_extension(format!("mcp-requests-{}.json", addr.port())),
         socket,
@@ -80,6 +81,7 @@ async fn start_mcp_with_request_state(
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mcp");
     let addr = listener.local_addr().expect("local addr");
     let config = ServeConfig {
+        tag_limits: slopd_mcp::TagLimits::default(),
         memory_state: socket.with_extension(format!("mcp-memory-{}.jsonl", addr.port())),
         oauth_state: socket.with_extension(format!("mcp-oauth-{}.jsonl", addr.port())),
         request_state,

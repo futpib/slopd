@@ -1901,6 +1901,21 @@ This applies to `start_new_agent`, `fork_agent`, `recover_agent`, `create_pane`,
 `new_agent: true`; its existing `tag` parameter also remains a selection filter
 when choosing an agent. MCP ownership tags are retained alongside caller tags.
 
+Use `--max-tags` / `SLOPD_MCP_MAX_TAGS` (default `16`) and
+`--max-tag-length` / `SLOPD_MCP_MAX_TAG_LENGTH` (default `64` bytes) to configure
+creation/recovery tag limits. Count applies to distinct tags across `tag` and
+`tags` after trimming; the automatic `slopd-mcp` ownership tag is excluded.
+`--max-tags 0` disables the count limit: tmux has no fixed user-option count
+limit, and slopd stores each tag separately. Length must be `1..=16320` bytes,
+and tag names must match `[A-Za-z0-9_-]+`. The length ceiling reserves room in
+tmux's 16 KiB command message for its headers, `@slopd_tag_`, the longest pane
+ID, and both set/unset commands; it is a slopd transport bound, not a tmux
+option-name storage limit. These settings do not change memory-entry tag
+limits or the explicit pane-tag editing tools.
+
+For example, `slopd-mcp --max-tags 128 --max-tag-length 256` allows up to 128
+distinct caller tags, each up to 256 ASCII characters after trimming.
+
 `slopd-mcp` is a [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-03-26/basic/transports#streamable-http)
 [MCP](https://modelcontextprotocol.io) server. It is a **supervisor**, not a
 second ACP host: MCP clients such as Grok Voice can use slopd's remote control

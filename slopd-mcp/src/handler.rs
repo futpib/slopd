@@ -21,6 +21,7 @@ use tokio::net::UnixStream;
 use tokio::sync::{Notify, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
+use crate::TagLimits;
 use crate::memory::MemoryStore;
 use crate::notifications::{
     AGENT_EVENTS_URI, AgentEventFeed, EventContextCache, Notifications, enrich_record, event_kind,
@@ -28,8 +29,6 @@ use crate::notifications::{
 use crate::request_store::{RequestStore, StoredRequest, StoredStatus};
 
 const MCP_PANE_TAG: &str = "slopd-mcp";
-const MAX_PANE_TAGS: usize = 16;
-const MAX_TAG_LEN: usize = 64;
 const MAILBOX_LIMIT: usize = 100;
 const REQUEST_RESOURCE_PREFIX: &str = "slopd://requests/";
 const MAILBOX_DEDUPE_WINDOW_MS: u64 = 60_000;
@@ -540,6 +539,7 @@ impl Drop for ResourceSubscriptions {
 #[derive(Clone)]
 pub struct SlopdMcp {
     socket: PathBuf,
+    tag_limits: TagLimits,
     memory: Option<MemoryStore>,
     mailbox: Mailbox,
     spawn_lock: Arc<tokio::sync::Mutex<()>>,
@@ -554,6 +554,7 @@ impl SlopdMcp {
     pub fn new(socket: PathBuf) -> Self {
         Self {
             socket,
+            tag_limits: TagLimits::default(),
             memory: None,
             mailbox: Mailbox::default(),
             spawn_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -567,6 +568,12 @@ impl SlopdMcp {
 
     pub(crate) fn start_agent_event_feed(&self) {
         self.agent_events.ensure_started(self.socket.clone());
+    }
+
+    pub fn with_tag_limits(mut self, limits: TagLimits) -> std::io::Result<Self> {
+        limits.validate()?;
+        self.tag_limits = limits;
+        Ok(self)
     }
 
     pub(crate) fn with_memory(mut self, memory: MemoryStore) -> Self {
@@ -1092,7 +1099,7 @@ impl SlopdMcp {
                 spawn.start_directory,
                 spawn.env,
                 spawn.extra_args,
-                creation_tags(arguments)?,
+                creation_tags(arguments, self.tag_limits)?,
                 provider_options(arguments),
             )
             .await;
@@ -1228,7 +1235,7 @@ impl SlopdMcp {
             "recover_agent",
             &["grave_id", "pane_id", "provider_options", "tag", "tags"],
         )?;
-        let tags = creation_tags(arguments)?;
+        let tags = creation_tags(arguments, self.tag_limits)?;
         let grave_id = optional_text(arguments, "grave_id")?;
         let pane_id = optional_text(arguments, "pane_id")?;
         if let Some(pane_id) = &pane_id
@@ -1552,7 +1559,7 @@ impl SlopdMcp {
                 "tags apply to creation; use new_agent=true or add_tag for an existing pane",
             ));
         }
-        let tags = creation_tags(arguments)?;
+        let tags = creation_tags(arguments, self.tag_limits)?;
         let selector_key = agent_selector_key(arguments, explicit_pane_id.as_deref());
         let mut dedupe_key = format!(
             "{selector_key}\ntarget={}\ninterrupt={interrupt}\nmodel={model:?}\neffort={effort:?}\nprompt={prompt}",
@@ -1723,7 +1730,7 @@ impl SlopdMcp {
                 .fork_agent_pane(
                     source,
                     entry,
-                    creation_tags(arguments)?,
+                    creation_tags(arguments, self.tag_limits)?,
                     provider_options(arguments),
                 )
                 .await
@@ -1909,7 +1916,7 @@ impl SlopdMcp {
             Some(name) => Some(parse_backend(&name).map_err(invalid_argument)?),
             None => None,
         };
-        let tags = creation_tags(arguments)?;
+        let tags = creation_tags(arguments, self.tag_limits)?;
         let extra_args = self.launch_args(arguments).await?;
         let mut client = connect(&self.socket).await?;
         if account.is_none()
@@ -2564,7 +2571,7 @@ impl SlopdMcp {
                 target,
                 boot,
                 env,
-                creation_tags(arguments)?,
+                creation_tags(arguments, self.tag_limits)?,
                 provider_options(arguments),
             )
             .await;
@@ -2603,7 +2610,7 @@ impl SlopdMcp {
                 spawn.env,
                 account,
                 backend,
-                creation_tags(arguments)?,
+                creation_tags(arguments, self.tag_limits)?,
                 provider_options(arguments),
             )
             .await;
@@ -4892,36 +4899,26 @@ fn effort_args(backend: libslop::Backend, effort: &str) -> Result<Vec<String>, S
     Ok(args)
 }
 
-fn validate_tag(raw: &str) -> Result<String, McpError> {
+fn validate_tag(raw: &str, limits: TagLimits) -> Result<String, McpError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_TAG_LEN {
+    if trimmed.is_empty() || trimmed.len() > limits.max_tag_length {
         return Err(invalid_argument(format!(
-            "tag must be 1..={MAX_TAG_LEN} characters"
+            "tag must be 1..={} bytes after trimming",
+            limits.max_tag_length
         )));
     }
     libslop::tag_option_name(trimmed).map_err(invalid_argument)?;
     Ok(trimmed.to_string())
 }
 
-fn optional_tags(arguments: Option<&Map<String, Value>>) -> Result<Vec<String>, McpError> {
-    let raw = optional_string_array(arguments, "tags")?;
-    if raw.len() > MAX_PANE_TAGS {
-        return Err(invalid_argument(format!(
-            "tags may contain at most {MAX_PANE_TAGS} entries"
-        )));
-    }
-    let mut out = Vec::with_capacity(raw.len());
-    for item in raw {
-        let tag = validate_tag(&item)?;
-        if !out.contains(&tag) {
-            out.push(tag);
-        }
-    }
-    Ok(out)
-}
-
-fn creation_tags(arguments: Option<&Map<String, Value>>) -> Result<Vec<String>, McpError> {
-    let mut tags = optional_tags(arguments)?;
+fn creation_tags(
+    arguments: Option<&Map<String, Value>>,
+    limits: TagLimits,
+) -> Result<Vec<String>, McpError> {
+    let mut tags = optional_string_array(arguments, "tags")?
+        .iter()
+        .map(|tag| validate_tag(tag, limits))
+        .collect::<Result<Vec<_>, _>>()?;
     if let Some(value) = arguments.and_then(|args| args.get("tag"))
         && !value.is_null()
     {
@@ -4929,12 +4926,18 @@ fn creation_tags(arguments: Option<&Map<String, Value>>) -> Result<Vec<String>, 
             .as_str()
             .ok_or_else(|| invalid_argument("tag must be a string"))?;
         if !tag.trim().is_empty() {
-            tags.push(validate_tag(tag)?);
+            tags.push(validate_tag(tag, limits)?);
         }
     }
     tags.push(MCP_PANE_TAG.into());
     tags.sort();
     tags.dedup();
+    if limits.max_tags != 0 && tags.len() - 1 > limits.max_tags {
+        return Err(invalid_argument(format!(
+            "tag and tags may contain at most {} distinct caller tags",
+            limits.max_tags
+        )));
+    }
     Ok(tags)
 }
 
@@ -6654,27 +6657,62 @@ mod tests {
 
     #[test]
     fn creation_tags_handles_null_empty_and_enforces_limits() {
+        let limits = crate::TagLimits::default();
         let args = json!({ "tag": null, "tags": ["  alpha ", "alpha"] });
         assert_eq!(
-            super::creation_tags(args.as_object()).unwrap(),
+            super::creation_tags(args.as_object(), limits).unwrap(),
             vec!["alpha".to_string(), super::MCP_PANE_TAG.to_string()]
         );
 
         let empty_tag = json!({ "tag": "   " });
         assert_eq!(
-            super::creation_tags(empty_tag.as_object()).unwrap(),
+            super::creation_tags(empty_tag.as_object(), limits).unwrap(),
             vec![super::MCP_PANE_TAG.to_string()]
         );
 
         let bad_type = json!({ "tag": 123 });
-        assert!(super::creation_tags(bad_type.as_object()).is_err());
+        assert!(super::creation_tags(bad_type.as_object(), limits).is_err());
 
         let too_many = json!({
-            "tags": (0..=super::MAX_PANE_TAGS).map(|i| format!("t{i}")).collect::<Vec<_>>()
+            "tags": (0..=limits.max_tags).map(|i| format!("t{i}")).collect::<Vec<_>>()
         });
-        assert!(super::creation_tags(too_many.as_object()).is_err());
+        assert!(super::creation_tags(too_many.as_object(), limits).is_err());
 
-        let too_long = json!({ "tag": "a".repeat(super::MAX_TAG_LEN + 1) });
-        assert!(super::creation_tags(too_long.as_object()).is_err());
+        let too_long = json!({ "tag": "a".repeat(limits.max_tag_length + 1) });
+        assert!(super::creation_tags(too_long.as_object(), limits).is_err());
+    }
+
+    #[test]
+    fn creation_tags_count_distinct_caller_tags_with_configured_limits() {
+        let limits = crate::TagLimits {
+            max_tags: 32,
+            max_tag_length: 128,
+        };
+        let long_tag = "a".repeat(limits.max_tag_length);
+        let mut tags: Vec<_> = (0..31).map(|i| format!("t{i}")).collect();
+        tags.extend(["t0".into(), super::MCP_PANE_TAG.into()]);
+        let mut args = json!({"tag":format!(" {long_tag} "), "tags":tags});
+        assert_eq!(
+            super::creation_tags(args.as_object(), limits)
+                .unwrap()
+                .len(),
+            33
+        );
+        args["tags"].as_array_mut().unwrap().push(json!("extra"));
+        assert!(super::creation_tags(args.as_object(), limits).is_err());
+        let unlimited = crate::TagLimits {
+            max_tags: 0,
+            ..limits
+        };
+        assert_eq!(
+            super::creation_tags(args.as_object(), unlimited)
+                .unwrap()
+                .len(),
+            34
+        );
+        args["tag"] = json!("a".repeat(129));
+        assert!(super::creation_tags(args.as_object(), unlimited).is_err());
+        args["tag"] = json!("invalid tag");
+        assert!(super::creation_tags(args.as_object(), unlimited).is_err());
     }
 }

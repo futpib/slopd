@@ -5,7 +5,7 @@ use std::sync::Arc;
 use clap::Parser;
 use tokio::net::TcpListener;
 
-use slopd_mcp::{ServeConfig, default_allowed_hosts, is_loopback, router};
+use slopd_mcp::{ServeConfig, TagLimits, default_allowed_hosts, is_loopback, router};
 
 #[derive(Parser)]
 #[command(
@@ -63,6 +63,14 @@ struct Cli {
     /// Defaults below $XDG_STATE_HOME/slopd.
     #[arg(long, env = "SLOPD_MCP_REQUEST_STATE", value_name = "PATH")]
     request_state: Option<PathBuf>,
+
+    /// Maximum distinct caller tags per creation/recovery request (0 disables the limit).
+    #[arg(long, env = "SLOPD_MCP_MAX_TAGS", default_value_t = TagLimits::default().max_tags)]
+    max_tags: usize,
+
+    /// Maximum bytes per caller tag after trimming (1..=16320, bounded by tmux commands).
+    #[arg(long, env = "SLOPD_MCP_MAX_TAG_LENGTH", default_value_t = TagLimits::default().max_tag_length)]
+    max_tag_length: usize,
 }
 
 #[tokio::main]
@@ -159,6 +167,10 @@ async fn run(cli: Cli) -> Result<(), String> {
         allowed_hosts,
         path,
         public_url,
+        tag_limits: TagLimits {
+            max_tags: cli.max_tags,
+            max_tag_length: cli.max_tag_length,
+        },
     })
     .map_err(|error| error.to_string())?;
     axum::serve(listener, router)

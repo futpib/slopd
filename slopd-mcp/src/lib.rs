@@ -3,6 +3,7 @@ mod memory;
 mod notifications;
 mod oauth;
 mod request_store;
+mod tag_limits;
 mod tools;
 
 use std::net::SocketAddr;
@@ -25,6 +26,7 @@ static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 use handler::ToolSurface;
 pub use handler::{SlopdMcp, parse_backend};
+pub use tag_limits::TagLimits;
 
 #[derive(Clone)]
 pub struct ServeConfig {
@@ -36,6 +38,7 @@ pub struct ServeConfig {
     pub allowed_hosts: Vec<String>,
     pub path: String,
     pub public_url: Option<String>,
+    pub tag_limits: TagLimits,
 }
 
 #[derive(Clone)]
@@ -105,6 +108,7 @@ pub fn router(config: ServeConfig) -> std::io::Result<Router> {
         ));
     }
     let handler = SlopdMcp::new(config.socket.clone())
+        .with_tag_limits(config.tag_limits)?
         .with_memory(memory::MemoryStore::open(config.memory_state)?)
         .with_request_store(config.request_state)?;
     handler.start_agent_event_feed();

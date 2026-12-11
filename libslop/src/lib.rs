@@ -282,7 +282,7 @@ impl TmuxOption {
 }
 
 /// Validate a user-supplied tag name and return the full tmux option name.
-/// Tag names must match `[A-Za-z0-9_-]+` (what tmux accepts in option names).
+/// slopd restricts tag names to `[A-Za-z0-9_-]+`.
 pub fn tag_option_name(tag: &str) -> Result<String, String> {
     if tag.is_empty() {
         return Err("tag name must not be empty".to_string());
