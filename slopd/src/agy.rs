@@ -8,15 +8,19 @@
 use serde_json::{Value, json};
 
 /// Map an agy hook into slopd's hook vocabulary. The payload keeps agy's own
-/// fields and gains `session_id` (agy's `conversationId`) and
-/// `transcript_path` (its `transcriptPath`). `Stop` becomes
-/// `Stop`, `StopFailure` or `StopCancelled` by its `terminationReason`; a
-/// failure also gets `error_code`, the lowercased reason.
+/// fields and gains `session_id` (agy's `conversationId`),
+/// `transcript_path` (its `transcriptPath`), `parent_conversation_id` (its
+/// `parentConversationId`), and `root_conversation_id` (its
+/// `rootConversationId`). `Stop` becomes `Stop`, `StopFailure` or
+/// `StopCancelled` by its `terminationReason`; a failure also gets
+/// `error_code`, the lowercased reason.
 pub fn normalize_hook(event: String, mut payload: Value) -> (String, Value) {
     if let Some(object) = payload.as_object_mut() {
         for (agy_key, key) in [
             ("conversationId", "session_id"),
             ("transcriptPath", "transcript_path"),
+            ("parentConversationId", "parent_conversation_id"),
+            ("rootConversationId", "root_conversation_id"),
         ] {
             if let Some(value) = object.get(agy_key).cloned() {
                 object.insert(key.to_string(), value);
@@ -47,6 +51,115 @@ pub fn normalize_hook(event: String, mut payload: Value) -> (String, Value) {
         object.insert("error_code".to_string(), Value::String(code));
     }
     (event.to_string(), payload)
+}
+
+/// Extract the conversation ID from an agy transcript path (`.../brain/<id>/...`).
+pub fn conversation_id_from_transcript_path(path: &str) -> Option<&str> {
+    let mut parts = std::path::Path::new(path)
+        .components()
+        .map(|part| part.as_os_str());
+    parts.find(|part| *part == "brain")?;
+    parts.next()?.to_str().filter(|id| !id.is_empty())
+}
+
+/// Return the `.../brain` directory containing an agy transcript path.
+fn brain_dir_from_transcript_path(path: &str) -> Option<std::path::PathBuf> {
+    let mut brain_dir = std::path::PathBuf::new();
+    for component in std::path::Path::new(path).components() {
+        brain_dir.push(component.as_os_str());
+        if component.as_os_str() == "brain" {
+            return Some(brain_dir);
+        }
+    }
+    None
+}
+
+/// Return `true` when `child_session_id` is registered on disk as a subagent of
+/// `parent_session_id` under the same `brain/` directory as `transcript_path`.
+pub fn is_registered_subagent_of(
+    parent_session_id: &str,
+    child_session_id: &str,
+    transcript_path: &str,
+) -> bool {
+    if parent_session_id.is_empty()
+        || child_session_id.is_empty()
+        || parent_session_id == child_session_id
+    {
+        return false;
+    }
+    let Some(brain_dir) = brain_dir_from_transcript_path(transcript_path) else {
+        return false;
+    };
+    brain_dir
+        .join(parent_session_id)
+        .join(".system_generated")
+        .join("subagents")
+        .join(format!("{child_session_id}.json"))
+        .is_file()
+}
+
+/// Return `true` when an agy hook payload belongs to a subagent/child
+/// conversation rather than the pane's top-level conversation.
+///
+/// agy subagents inherit `TMUX_PANE` and emit the same lifecycle hooks
+/// (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostInvocation`, `Stop`)
+/// as the main conversation. Modern agy sets `parentConversationId` and
+/// `rootConversationId` (differing from `conversationId`) in every hook's
+/// `HookArgsCommon`; when those fields are absent, fall back to checking the
+/// bound parent conversation's on-disk `.system_generated/subagents/` registry.
+pub fn is_subagent_hook(payload: &Value, bound_session_id: Option<&str>) -> bool {
+    let field = |snake: &str, camel: &str| {
+        payload
+            .get(snake)
+            .or_else(|| payload.get(camel))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    let session_id = field("session_id", "conversationId");
+    if let Some(parent_id) = field("parent_conversation_id", "parentConversationId")
+        && session_id.is_none_or(|sid| parent_id != sid)
+    {
+        return true;
+    }
+    if let Some(root_id) = field("root_conversation_id", "rootConversationId")
+        && session_id.is_some_and(|sid| root_id != sid)
+    {
+        return true;
+    }
+    if let (Some(bound), Some(child), Some(transcript_path)) = (
+        bound_session_id.filter(|id| !id.is_empty()),
+        session_id,
+        field("transcript_path", "transcriptPath"),
+    ) && is_registered_subagent_of(bound, child, transcript_path)
+    {
+        return true;
+    }
+    false
+}
+
+/// Resolve an agy pane's session ID during daemon recovery.
+///
+/// - If `@slopd_session_id` is missing, recover it from `@slopd_transcript_path`
+///   (`.../brain/<id>/...`).
+/// - If `@slopd_session_id` was previously hijacked by a subagent of the
+///   conversation named in `@slopd_transcript_path`, heal it back to the parent.
+pub fn recover_session_id(
+    session_id: Option<&str>,
+    transcript_path: Option<&str>,
+) -> Option<String> {
+    let session_id = session_id.map(str::trim).filter(|id| !id.is_empty());
+    let transcript_id = transcript_path.and_then(conversation_id_from_transcript_path);
+    match (session_id, transcript_id, transcript_path) {
+        (None, Some(tid), _) => Some(tid.to_string()),
+        (Some(sid), Some(tid), Some(tp))
+            if sid != tid && is_registered_subagent_of(tid, sid, tp) =>
+        {
+            Some(tid.to_string())
+        }
+        (Some(sid), _, _) => Some(sid.to_string()),
+        (None, None, _) => None,
+    }
 }
 
 /// The slopd event for agy's `Stop.terminationReason`. A cancel by the user is
@@ -398,6 +511,100 @@ mod tests {
         assert_eq!(payload["session_id"], "c1");
         assert_eq!(payload["conversationId"], "c1");
         assert_eq!(payload["transcript_path"], "/t.jsonl");
+
+        let (_, subagent) = normalize_hook(
+            "SessionStart".into(),
+            json!({
+                "conversationId": "child-1",
+                "parentConversationId": "parent-1",
+                "rootConversationId": "root-1",
+                "transcriptPath": "/brain/child-1/.system_generated/logs/transcript_full.jsonl",
+            }),
+        );
+        assert_eq!(subagent["session_id"], "child-1");
+        assert_eq!(subagent["parent_conversation_id"], "parent-1");
+        assert_eq!(subagent["root_conversation_id"], "root-1");
+    }
+
+    #[test]
+    fn is_subagent_hook_detects_payload_lineage_and_on_disk_registry() {
+        let dir = tempfile_dir();
+        let brain = dir.join(".gemini/antigravity-cli/brain");
+        let main_tp = brain
+            .join("main-1/.system_generated/logs/transcript_full.jsonl")
+            .to_string_lossy()
+            .into_owned();
+        let child_tp = brain
+            .join("sub-1/.system_generated/logs/transcript_full.jsonl")
+            .to_string_lossy()
+            .into_owned();
+
+        // Top-level conversation: rootConversationId == conversationId, no parentConversationId.
+        let main_payload = json!({
+            "session_id": "main-1",
+            "conversationId": "main-1",
+            "rootConversationId": "main-1",
+            "transcript_path": main_tp,
+        });
+        assert!(!is_subagent_hook(&main_payload, None));
+        assert!(!is_subagent_hook(&main_payload, Some("main-1")));
+
+        // Forked/promoted subagent with agentName but no parent and root == self is NOT a subagent.
+        let forked_research = json!({
+            "session_id": "fork-1",
+            "conversationId": "fork-1",
+            "rootConversationId": "fork-1",
+            "agentName": "research",
+            "transcript_path": child_tp,
+        });
+        assert!(!is_subagent_hook(&forked_research, None));
+
+        // Direct subagent via parentConversationId (works even when pane is unbound).
+        let with_parent = json!({
+            "session_id": "sub-1",
+            "conversationId": "sub-1",
+            "parentConversationId": "main-1",
+            "rootConversationId": "main-1",
+            "transcript_path": child_tp,
+        });
+        assert!(is_subagent_hook(&with_parent, None));
+        assert!(is_subagent_hook(&with_parent, Some("main-1")));
+
+        // Nested subagent detected via rootConversationId != conversationId alone.
+        let nested_root_only = json!({
+            "session_id": "sub-2",
+            "rootConversationId": "main-1",
+        });
+        assert!(is_subagent_hook(&nested_root_only, None));
+
+        // Legacy agy payload without parent/root fields: detected via on-disk registry.
+        let legacy_sub = json!({
+            "session_id": "sub-1",
+            "transcript_path": child_tp,
+        });
+        assert!(!is_subagent_hook(&legacy_sub, Some("main-1")));
+        let reg_dir = brain.join("main-1/.system_generated/subagents");
+        std::fs::create_dir_all(&reg_dir).unwrap();
+        std::fs::write(reg_dir.join("sub-1.json"), r#"{"conversationId":"sub-1"}"#).unwrap();
+        assert!(is_subagent_hook(&legacy_sub, Some("main-1")));
+        assert!(!is_subagent_hook(&legacy_sub, Some("other-parent")));
+
+        // Recovery heals missing session_id and subagent-hijacked session_id, while preserving
+        // non-subagent switches.
+        assert_eq!(
+            recover_session_id(None, Some(&main_tp)).as_deref(),
+            Some("main-1")
+        );
+        assert_eq!(
+            recover_session_id(Some("sub-1"), Some(&main_tp)).as_deref(),
+            Some("main-1")
+        );
+        assert_eq!(
+            recover_session_id(Some("new-top-level"), Some(&main_tp)).as_deref(),
+            Some("new-top-level")
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

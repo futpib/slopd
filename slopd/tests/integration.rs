@@ -20173,3 +20173,277 @@ fn agy_fork_acp_errors_never_spawn_a_pane_or_change_the_source() {
         kill_slopd(slopd);
     }
 }
+
+#[test]
+fn agy_subagent_hooks_do_not_hijack_session_or_fork_and_recovery_heals_split_brain() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    build_bin("slopd");
+    build_bin("slopctl");
+    build_bin("mock_agy");
+    let mock_agy = cargo_bin("mock_agy");
+    let slopctl = cargo_bin("slopctl");
+    let workdir = tempfile::tempdir().unwrap();
+    let env =
+        TestEnv::new_full(None, Some(slopctl.to_str().unwrap()), None).expect("tmux required");
+    let home = env.config_dir.path().to_path_buf();
+    assert!(
+        env.tmux
+            .tmux()
+            .args(["set-environment", "-g", "HOME", home.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    env.append_config(&format!(
+        "\n[accounts.agy]\nbackend = \"agy\"\nexecutable = [{mock:?}]\n",
+        mock = mock_agy.to_str().unwrap(),
+    ));
+    let pane_info = |id: &str| -> libslop::PaneInfo {
+        let ps: Vec<libslop::PaneInfo> =
+            serde_json::from_slice(&env.slopctl(&["ps", "--json"]).stdout).unwrap();
+        ps.into_iter().find(|pane| pane.pane_id == id).unwrap()
+    };
+    let wait_state = |pane: &str, want: libslop::PaneDetailedState, what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (_, detailed) = env.pane_state(pane);
+            if detailed == want {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{what}: pane {pane} is {detailed:?}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    let tmux_env = String::from_utf8_lossy(
+        &env.tmux
+            .tmux()
+            .args(["display-message", "-p", "#{socket_path},#{pid},0"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    let fire_hook = |pane_id: &str, event: &str, payload: &serde_json::Value| {
+        let mut child = Command::new(&slopctl)
+            .args([
+                "--config",
+                env.config_path().to_str().unwrap(),
+                "--socket",
+                env.socket_path().to_str().unwrap(),
+                "hook",
+                "--backend",
+                "agy",
+                event,
+            ])
+            .env("TMUX", &tmux_env)
+            .env("TMUX_PANE", pane_id)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "slopctl hook {event} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    let slopd = env.spawn_slopd();
+    let run = env.slopctl_raw(&[
+        "run",
+        "--account",
+        "agy",
+        "-c",
+        workdir.path().to_str().unwrap(),
+        "--ready-timeout",
+        "20",
+    ]);
+    assert!(
+        run.status.success(),
+        "agy run failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let source = String::from_utf8_lossy(&run.stdout).trim().to_string();
+
+    assert!(
+        env.slopctl(&["send", &source, "parent prompt"])
+            .status
+            .success()
+    );
+    wait_state(&source, libslop::PaneDetailedState::Ready, "parent turn");
+    let source_session = pane_info(&source).session_id.expect("source session bound");
+    let source_transcript = home
+        .join(".gemini/antigravity-cli/brain")
+        .join(&source_session)
+        .join(".system_generated/logs/transcript_full.jsonl");
+    assert_eq!(
+        pane_info(&source).transcript_path.as_deref(),
+        Some(source_transcript.to_str().unwrap())
+    );
+
+    // Start a busy parent turn so we can also verify subagent Stop does not
+    // prematurely mark the parent pane Ready.
+    assert!(
+        env.slopctl(&["send", &source, "::mock tool"])
+            .status
+            .success()
+    );
+    wait_state(
+        &source,
+        libslop::PaneDetailedState::BusyToolUse,
+        "parent busy turn",
+    );
+
+    // 1. Subagent with parentConversationId + rootConversationId (modern agy).
+    let sub1 = "subagent-research-1";
+    let sub1_transcript = home
+        .join(".gemini/antigravity-cli/brain")
+        .join(sub1)
+        .join(".system_generated/logs/transcript_full.jsonl");
+    std::fs::create_dir_all(sub1_transcript.parent().unwrap()).unwrap();
+    std::fs::write(
+        &sub1_transcript,
+        "{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\",\"content\":\"subagent\"}\n",
+    )
+    .unwrap();
+    for event in ["SessionStart", "PreInvocation", "PreToolUse", "Stop"] {
+        fire_hook(
+            &source,
+            event,
+            &serde_json::json!({
+                "conversationId": sub1,
+                "parentConversationId": source_session,
+                "rootConversationId": source_session,
+                "agentName": "research",
+                "transcriptPath": sub1_transcript,
+                "terminationReason": "NO_TOOL_CALL",
+            }),
+        );
+    }
+
+    // 2. Subagent without parent/root fields, registered on disk under the parent.
+    let sub2 = "subagent-legacy-2";
+    let sub2_transcript = home
+        .join(".gemini/antigravity-cli/brain")
+        .join(sub2)
+        .join(".system_generated/logs/transcript_full.jsonl");
+    std::fs::create_dir_all(sub2_transcript.parent().unwrap()).unwrap();
+    std::fs::write(&sub2_transcript, "{}\n").unwrap();
+    let reg_dir = home
+        .join(".gemini/antigravity-cli/brain")
+        .join(&source_session)
+        .join(".system_generated/subagents");
+    std::fs::create_dir_all(&reg_dir).unwrap();
+    std::fs::write(
+        reg_dir.join(format!("{sub2}.json")),
+        serde_json::json!({"conversationId": sub2}).to_string(),
+    )
+    .unwrap();
+    for event in ["SessionStart", "PreInvocation", "Stop"] {
+        fire_hook(
+            &source,
+            event,
+            &serde_json::json!({
+                "conversationId": sub2,
+                "transcriptPath": sub2_transcript,
+                "terminationReason": "NO_TOOL_CALL",
+            }),
+        );
+    }
+
+    // Parent must remain bound to source_session, tailing source_transcript,
+    // and still busy (subagent Stop was ignored).
+    let info = pane_info(&source);
+    assert_eq!(info.session_id.as_deref(), Some(source_session.as_str()));
+    assert_eq!(
+        info.transcript_path.as_deref(),
+        Some(source_transcript.to_str().unwrap())
+    );
+    assert_eq!(
+        info.detailed_state,
+        libslop::PaneDetailedState::BusyToolUse,
+        "subagent Stop must not mark busy parent Ready"
+    );
+
+    assert!(env.slopctl(&["interrupt", &source]).status.success());
+    wait_state(
+        &source,
+        libslop::PaneDetailedState::Ready,
+        "parent turn interrupted",
+    );
+
+    // Forking the parent pane must fork source_session, never a subagent.
+    let fork_out = env.slopctl_raw(&["fork", &source, "--ready-timeout", "20"]);
+    assert!(
+        fork_out.status.success(),
+        "agy fork after subagent failed: {}",
+        String::from_utf8_lossy(&fork_out.stderr)
+    );
+    let fork = String::from_utf8_lossy(&fork_out.stdout).trim().to_string();
+    let acp_requests: Vec<serde_json::Value> =
+        std::fs::read_to_string(home.join("mock-agy-acp-requests.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+    let fork_req = acp_requests
+        .iter()
+        .find(|entry| entry["request"]["method"] == "session/fork")
+        .expect("session/fork request recorded");
+    assert_eq!(fork_req["request"]["params"]["sessionId"], source_session);
+    assert!(env.slopctl(&["kill", &fork]).status.success());
+
+    // Recover both a subagent-hijacked identity and a missing identity from
+    // the parent's transcript path, and persist the repair in tmux.
+    kill_slopd(slopd);
+    for stale_session in [Some(sub2), None] {
+        let mut set_option = env.tmux.tmux();
+        set_option.args(["set-option", "-p", "-t", &source]);
+        if let Some(stale_session) = stale_session {
+            set_option.args(["@slopd_session_id", stale_session]);
+        } else {
+            set_option.args(["-u", "@slopd_session_id"]);
+        }
+        assert!(set_option.status().unwrap().success());
+        let slopd = env.spawn_slopd();
+        let recovered = pane_info(&source);
+        assert_eq!(
+            recovered.session_id.as_deref(),
+            Some(source_session.as_str()),
+            "daemon recovery must heal @slopd_session_id {stale_session:?}"
+        );
+        let stored = env
+            .tmux
+            .tmux()
+            .args([
+                "show-option",
+                "-p",
+                "-v",
+                "-t",
+                &source,
+                "@slopd_session_id",
+            ])
+            .output()
+            .unwrap();
+        assert!(stored.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&stored.stdout).trim(),
+            source_session
+        );
+        kill_slopd(slopd);
+    }
+}

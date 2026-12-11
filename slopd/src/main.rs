@@ -2621,6 +2621,35 @@ async fn load_managed_panes(
         // freshly-spawned one (the death record's only other source, the pane's
         // options, is gone by the time it dies). The live pane path also gives
         // reconnecting companion transports such as Grok ACP the same cwd.
+        let recovered_session_id = if recovered_backend == libslop::Backend::Agy {
+            agy::recover_session_id(opts.session_id.as_deref(), transcript_path.as_deref())
+        } else {
+            opts.session_id
+                .as_ref()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        if let Some(sid) = recovered_session_id.as_deref()
+            && opts.session_id.as_deref() != Some(sid)
+        {
+            info!(
+                "recovering agy pane {} @slopd_session_id {:?} -> {:?}",
+                pane_id, opts.session_id, sid
+            );
+            if let Err(e) = tmux_set_pane_option(
+                config,
+                pane_id,
+                libslop::TmuxOption::SlopdSessionId.as_str(),
+                sid,
+            )
+            .await
+            {
+                warn!(
+                    "failed to update recovered @slopd_session_id on pane {}: {}",
+                    pane_id, e
+                );
+            }
+        }
         {
             let state = panes.get_or_insert(pane_id);
             let mut id = state.identity.lock().unwrap();
@@ -2633,8 +2662,8 @@ async fn load_managed_panes(
             id.parent_pane_id = opts.ancestor_panes.first().cloned();
             id.created_at = opts.created_at;
             id.working_dir = Some(pane_working_dir.to_string_lossy().into_owned());
-            if let Some(sid) = opts.session_id.as_ref().filter(|s| !s.is_empty()) {
-                id.session_id = Some(sid.clone());
+            if let Some(sid) = recovered_session_id {
+                id.session_id = Some(sid);
             }
         }
 
@@ -5186,11 +5215,21 @@ fn hook_transcript_path<'a>(
         .and_then(|value| value.as_str())
 }
 
-/// Codex helpers inherit `TMUX_PANE`. Maintenance sessions use a different
-/// session id, while subagents use the root session id and their own agent id.
-/// SubagentStart/Stop are parent notifications whose agent id names the child;
-/// other child hooks must not affect the parent's transcript or lifecycle.
-/// Only a main SessionStart with a real transcript may rebind an existing pane.
+/// Codex and Antigravity (`agy`) helpers/subagents inherit `TMUX_PANE`.
+///
+/// - Codex maintenance sessions use a different session id, while subagents use
+///   the root session id and their own agent id. SubagentStart/Stop are parent
+///   notifications whose agent id names the child; other child hooks must not
+///   affect the parent's transcript or lifecycle.
+/// - agy subagents create a child conversation (`parentConversationId` set,
+///   `rootConversationId != conversationId`, and registered under the parent's
+///   `.system_generated/subagents/`) and emit the same lifecycle hooks
+///   (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostInvocation`, `Stop`).
+///   Child hooks must never bind the pane, overwrite `@slopd_session_id` /
+///   `@slopd_transcript_path`, or drive parent turn state.
+///
+/// Only a main `SessionStart` with a real transcript may rebind an existing
+/// Codex or agy pane.
 fn hook_belongs_to_bound_session(
     backend: libslop::Backend,
     bound_session_id: Option<&str>,
@@ -5201,6 +5240,25 @@ fn hook_belongs_to_bound_session(
     // inherited or colliding pane IDs must not overwrite its recovery state.
     if !backend.uses_injected_hooks() {
         return false;
+    }
+    if backend == libslop::Backend::Agy {
+        if agy::is_subagent_hook(payload, bound_session_id) {
+            return false;
+        }
+        let Some(bound_session_id) = bound_session_id else {
+            return true;
+        };
+        let Some(hook_session_id) = payload
+            .get("session_id")
+            .or_else(|| payload.get("conversationId"))
+            .and_then(|value| value.as_str())
+            .filter(|id| !id.is_empty())
+        else {
+            return true;
+        };
+        return hook_session_id == bound_session_id
+            || (event == "SessionStart"
+                && hook_transcript_path(backend, event, payload).is_some());
     }
     if backend != libslop::Backend::Codex {
         return true;
@@ -6006,15 +6064,23 @@ async fn handle_request(
                 (event, payload)
             };
             // Serialize an actual session switch with retry delivery. Matching
-            // startup hooks must remain free to acknowledge an in-flight send.
+            // startup hooks and ignored foreign/subagent hooks must remain free
+            // without contending on an in-flight send.
             let previous_session = pane_state.identity.lock().unwrap().session_id.clone();
+            let hook_backend_hint = pane_state.runtime().backend();
             let switching = event == "SessionStart"
                 && previous_session.as_deref().is_some_and(|previous| {
                     payload
                         .get("session_id")
                         .and_then(|value| value.as_str())
                         .is_some_and(|next| next != previous)
-                });
+                })
+                && hook_belongs_to_bound_session(
+                    hook_backend_hint,
+                    previous_session.as_deref(),
+                    &event,
+                    &payload,
+                );
             let _typing = if switching {
                 Some(pane_state.type_mutex.lock().await)
             } else {
@@ -6175,6 +6241,29 @@ async fn handle_request(
                     .session_started
                     .store(true, std::sync::atomic::Ordering::Release);
                 pane_state.session_started_notify.notify_waiters();
+            } else if hook_backend == libslop::Backend::Agy
+                && bound_session_id.is_none()
+                && let Some(session_id) = payload
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|id| !id.is_empty())
+            {
+                let pane_state = panes.get_or_insert(pane);
+                debug!(
+                    "Agy {}: binding unbound pane {} to session_id={}",
+                    event, pane, session_id
+                );
+                pane_state.note_session_id(session_id);
+                if let Err(e) = tmux_set_pane_option(
+                    config,
+                    pane,
+                    libslop::TmuxOption::SlopdSessionId.as_str(),
+                    session_id,
+                )
+                .await
+                {
+                    warn!("failed to set @slopd_session_id on pane {}: {}", pane, e);
+                }
             }
             if event == "UserPromptSubmit" {
                 debug!(
@@ -8727,6 +8816,129 @@ mod tests {
             Some("root-session"),
             "PreToolUse",
             &payload
+        ));
+    }
+
+    #[test]
+    fn agy_subagent_and_foreign_hooks_cannot_bind_or_change_the_parent() {
+        let dir = libsloptest::tempfile::tempdir().unwrap();
+        let brain = dir.path().join(".gemini/antigravity-cli/brain");
+        let parent_tp = brain
+            .join("main-conv/.system_generated/logs/transcript_full.jsonl")
+            .to_string_lossy()
+            .into_owned();
+        let child_tp = brain
+            .join("sub-conv/.system_generated/logs/transcript_full.jsonl")
+            .to_string_lossy()
+            .into_owned();
+        let next_tp = brain
+            .join("next-conv/.system_generated/logs/transcript_full.jsonl")
+            .to_string_lossy()
+            .into_owned();
+
+        let subagent_payload = serde_json::json!({
+            "session_id": "sub-conv",
+            "conversationId": "sub-conv",
+            "parentConversationId": "main-conv",
+            "rootConversationId": "main-conv",
+            "transcript_path": child_tp,
+        });
+        for bound in [None, Some("main-conv")] {
+            for event in [
+                "SessionStart",
+                "PreInvocation",
+                "PostInvocation",
+                "PreToolUse",
+                "PostToolUse",
+                "Stop",
+                "StopFailure",
+                "StopCancelled",
+            ] {
+                assert!(
+                    !hook_belongs_to_bound_session(
+                        libslop::Backend::Agy,
+                        bound,
+                        event,
+                        &subagent_payload,
+                    ),
+                    "agy subagent {event} must be rejected with bound={bound:?}"
+                );
+            }
+        }
+
+        // Legacy subagent payload (no parent/root fields) registered on disk under main-conv.
+        let reg_dir = brain.join("main-conv/.system_generated/subagents");
+        std::fs::create_dir_all(&reg_dir).unwrap();
+        std::fs::write(
+            reg_dir.join("sub-conv.json"),
+            r#"{"conversationId":"sub-conv"}"#,
+        )
+        .unwrap();
+        let legacy_subagent = serde_json::json!({
+            "session_id": "sub-conv",
+            "transcript_path": child_tp,
+        });
+        assert!(!hook_belongs_to_bound_session(
+            libslop::Backend::Agy,
+            Some("main-conv"),
+            "SessionStart",
+            &legacy_subagent,
+        ));
+        assert!(!hook_belongs_to_bound_session(
+            libslop::Backend::Agy,
+            Some("main-conv"),
+            "Stop",
+            &legacy_subagent,
+        ));
+
+        // Foreign non-SessionStart hooks from another conversation cannot flip parent state.
+        let foreign_stop = serde_json::json!({
+            "session_id": "other-conv",
+            "rootConversationId": "other-conv",
+            "transcript_path": next_tp,
+        });
+        for event in ["PreInvocation", "PreToolUse", "PostInvocation", "Stop"] {
+            assert!(!hook_belongs_to_bound_session(
+                libslop::Backend::Agy,
+                Some("main-conv"),
+                event,
+                &foreign_stop,
+            ));
+        }
+        // Foreign SessionStart without a transcript cannot rebind.
+        let no_transcript_start = serde_json::json!({
+            "session_id": "helper-conv",
+            "rootConversationId": "helper-conv",
+        });
+        assert!(!hook_belongs_to_bound_session(
+            libslop::Backend::Agy,
+            Some("main-conv"),
+            "SessionStart",
+            &no_transcript_start,
+        ));
+
+        // Legitimate main-conversation hooks and top-level /new SessionStart are allowed.
+        let main_hook = serde_json::json!({
+            "session_id": "main-conv",
+            "rootConversationId": "main-conv",
+            "transcript_path": parent_tp,
+        });
+        assert!(hook_belongs_to_bound_session(
+            libslop::Backend::Agy,
+            Some("main-conv"),
+            "Stop",
+            &main_hook,
+        ));
+        let new_top_level = serde_json::json!({
+            "session_id": "next-conv",
+            "rootConversationId": "next-conv",
+            "transcript_path": next_tp,
+        });
+        assert!(hook_belongs_to_bound_session(
+            libslop::Backend::Agy,
+            Some("main-conv"),
+            "SessionStart",
+            &new_top_level,
         ));
     }
 
