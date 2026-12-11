@@ -1916,6 +1916,47 @@ limits or the explicit pane-tag editing tools.
 For example, `slopd-mcp --max-tags 128 --max-tag-length 256` allows up to 128
 distinct caller tags, each up to 256 ASCII characters after trimming.
 
+Agent scopes group live panes by `scope-<name>` tags. Use `list_scopes` to see
+members and counts, `set_scope {"scope":"work"}` to focus an MCP session, and
+`add_to_scope` / `remove_from_scope` with `scope` and `pane_id` (or `pane_ids`)
+to change membership. An agent can belong to several scopes. Names are trimmed
+and lowercased, start with a letter or digit, and contain only letters, digits,
+`-`, or `_`. Directly supplied pane tags must use the canonical lowercase
+`scope-<name>` spelling to be recognized as scopes.
+
+Stateful MCP sessions remember their selection independently. Stateless clients
+pass `scope: "work"` on each scoped tool call. `set_scope` with null clears a
+session's selection; `scope: "*"` overrides it for one call. Scoped overviews,
+pane listings, closed-agent listings, latest request results, and event feeds
+show matching agents. Messaging, interrupting, closing, forking, and recovering
+an explicitly selected agent reject an out-of-scope target. Agent creation and
+forking automatically add the selected scope tag. Scopes organize an owner's
+agents; they are not access-control boundaries, and memories remain shared.
+
+Scope tags added by creation, `add_to_scope`, or `rename_scope` must fit
+`--max-tag-length`, including the six bytes of `scope-` (58-byte names with the
+default limit). A limit below seven bytes prevents adding scope membership.
+Automatic scope tags, like the ownership tag, do not consume the caller's
+`--max-tags` allowance. Reading or removing an existing scope remains possible
+after lowering the configured length limit.
+
+`rename_scope {"name":"work","new_name":"archive"}` migrates tags on live
+panes and switches active sessions after all edits succeed; renaming into an
+existing scope combines their live members. `delete_scope {"name":"archive"}`
+removes the tag without closing agents. A failed edit returns an MCP tool error
+with per-pane `failures` and the successful edits, so it can be retried. Rename
+adds the replacement before removing the old tag. These operations affect live
+panes only; closed-agent history keeps its original tags. Deleting a scope
+leaves sessions focused on that now-empty name; creating an agent there
+recreates membership.
+
+Scopes with no live members are absent from `list_scopes`, but can still be
+selected. Membership survives adapter restarts through pane tags; active
+session selections and notification watches do not. Subscribe to
+`slopd://scopes/work/events` for a fixed scope feed, or `slopd://events/agents`
+for the session's current scope. Events keep their membership at observation
+time, and their sequence numbers can have gaps after filtering.
+
 `slopd-mcp` is a [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-03-26/basic/transports#streamable-http)
 [MCP](https://modelcontextprotocol.io) server. It is a **supervisor**, not a
 second ACP host: MCP clients such as Grok Voice can use slopd's remote control

@@ -23,6 +23,7 @@ pub(crate) struct Notifications(Arc<Mutex<VecDeque<Arc<Watch>>>>);
 
 pub(crate) struct Watch {
     pub(crate) id: String,
+    pub(crate) scope: Option<String>,
     pub(crate) state: watch::Sender<Value>,
     task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -43,6 +44,7 @@ impl Drop for Watch {
 impl Notifications {
     pub(crate) fn create(
         &self,
+        scope: Option<String>,
         configuration: Value,
         duration_seconds: u64,
     ) -> Result<Arc<Watch>, &'static str> {
@@ -69,6 +71,7 @@ impl Notifications {
             }))
             .0,
             id,
+            scope,
             task: Mutex::new(None),
         });
         watches.push_back(Arc::clone(&watch));
@@ -88,11 +91,12 @@ impl Notifications {
         self.get(uri.strip_prefix(PREFIX)?)
     }
 
-    pub(crate) fn resources(&self) -> Vec<Resource> {
+    pub(crate) fn resources_for_scope(&self, scope: Option<&str>) -> Vec<Resource> {
         self.0
             .lock()
             .unwrap_or_else(|lock| lock.into_inner())
             .iter()
+            .filter(|watch| scope.is_none_or(|want| watch.scope.as_deref() == Some(want)))
             .map(|watch| watch.resource())
             .collect()
     }
@@ -347,6 +351,7 @@ pub(crate) struct AgentEventFeed {
 struct AgentEventFeedInner {
     pub(crate) state: watch::Sender<Value>,
     started: AtomicBool,
+    panes: Mutex<HashMap<String, libslop::PaneInfo>>,
     task: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -375,6 +380,7 @@ impl Default for AgentEventFeed {
                 }))
                 .0,
                 started: AtomicBool::new(false),
+                panes: Mutex::default(),
                 task: Mutex::new(None),
             }),
         }
@@ -386,9 +392,46 @@ impl AgentEventFeed {
         Resource::new(AGENT_EVENTS_URI, "Live agent events")
             .with_title("Live agent events")
             .with_description(
-                "Live lifecycle events for all slopd-managed agents (local panes and session providers): completed turns, terminal failures, awaiting_input prompts, and closed panes. Subscribe for notifications/resources/updated, then read and deduplicate by sequence.",
+                "Live lifecycle events for slopd-managed agents (filtered to your active session scope): completed turns, terminal failures, awaiting_input prompts, and closed panes. Subscribe for notifications/resources/updated, then read and deduplicate by sequence.",
             )
             .with_mime_type("application/json")
+    }
+
+    pub(crate) fn scoped_resource(scope_name: &str) -> Resource {
+        Resource::new(
+            crate::scopes::scope_events_uri(scope_name),
+            format!("Live agent events ({scope_name})"),
+        )
+        .with_title(format!("Live agent events for scope {scope_name}"))
+        .with_description(format!(
+            "Live lifecycle events filtered to agents in scope {scope_name:?}. Subscribe for notifications/resources/updated, then read and deduplicate by sequence."
+        ))
+        .with_mime_type("application/json")
+    }
+
+    pub(crate) fn cached_pane(&self, pane_id: &str) -> Option<libslop::PaneInfo> {
+        self.inner
+            .panes
+            .lock()
+            .unwrap_or_else(|lock| lock.into_inner())
+            .get(pane_id)
+            .cloned()
+    }
+
+    pub(crate) fn remember_panes(&self, panes: &[libslop::PaneInfo]) {
+        let mut cache = self
+            .inner
+            .panes
+            .lock()
+            .unwrap_or_else(|lock| lock.into_inner());
+        for pane in panes {
+            cache.insert(pane.pane_id.clone(), pane.clone());
+        }
+        if cache.len() > 1000 {
+            let live: std::collections::HashSet<_> =
+                panes.iter().map(|pane| &pane.pane_id).collect();
+            cache.retain(|id, _| live.contains(id));
+        }
     }
 
     pub(crate) fn snapshot(&self) -> Value {
@@ -665,7 +708,7 @@ mod tests {
     #[test]
     fn retention_is_bounded_without_reusing_event_sequences() {
         let watches = Notifications::default();
-        let watch = watches.create(json!({}), 3600).unwrap();
+        let watch = watches.create(None, json!({}), 3600).unwrap();
         for n in 0..150 {
             watch.push(json!({"kind":"completed","n":n}));
         }
@@ -675,11 +718,11 @@ mod tests {
         assert_eq!(state["sequence"], 150);
         drop(state);
         for _ in 1..LIMIT {
-            watches.create(json!({}), 3600).unwrap();
+            watches.create(None, json!({}), 3600).unwrap();
         }
-        assert!(watches.create(json!({}), 3600).is_err());
+        assert!(watches.create(None, json!({}), 3600).is_err());
         watch.stop();
-        assert!(watches.create(json!({}), 3600).is_ok());
+        assert!(watches.create(None, json!({}), 3600).is_ok());
         assert!(watches.get(&watch.id).is_none());
     }
 }

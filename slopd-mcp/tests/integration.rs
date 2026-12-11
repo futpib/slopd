@@ -575,6 +575,12 @@ async fn lists_supervisor_tools_and_requires_bearer() {
             "restore_backup",
             "list_dead_panes",
             "revive_pane",
+            "list_scopes",
+            "set_scope",
+            "rename_scope",
+            "delete_scope",
+            "add_to_scope",
+            "remove_from_scope",
             "discover_tools",
             "dispatch_tool",
         ]
@@ -810,6 +816,12 @@ async fn natural_surface_separates_new_and_existing_agents() {
             "recover_agent",
             "get_agent_result",
             "read_agent_reply",
+            "list_scopes",
+            "set_scope",
+            "rename_scope",
+            "delete_scope",
+            "add_to_scope",
+            "remove_from_scope",
             "discover_tools",
             "dispatch_tool",
         ]
@@ -893,7 +905,7 @@ async fn natural_surface_separates_new_and_existing_agents() {
             .as_object()
             .unwrap()
             .len(),
-        2
+        3
     );
 
     let hidden = call_tool_at(

@@ -23,6 +23,8 @@ pub(crate) struct StoredRequest {
     pub pane_id: Option<String>,
     pub prompt: String,
     #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
     pub selector_key: String,
     #[serde(default)]
     pub dedupe_key: String,
@@ -149,6 +151,7 @@ mod tests {
             request_id: id.into(),
             pane_id: Some("%7".into()),
             prompt: "hello".into(),
+            tags: vec!["scope-work".into()],
             selector_key: "selector".into(),
             dedupe_key: "dedupe".into(),
             created_at_unix_ms: 1,

@@ -122,6 +122,44 @@ async fn creation_tag_limits_from_cli_and_env_round_trip_through_tmux() {
                 .lines()
                 .any(|line| line.starts_with(&option))
         );
+        // Scope membership uses the same configured length, including its prefix.
+        let scope = if use_flags {
+            "s".repeat(200)
+        } else {
+            "work".into()
+        };
+        let joined = call(420, "add_to_scope", json!({"pane_id":pane, "scope":scope})).await;
+        if use_flags {
+            assert_eq!(tool_payload(&joined)["scope"]["name"], scope);
+            let renamed = call(
+                421,
+                "rename_scope",
+                json!({"name":scope, "new_name":"r".repeat(201)}),
+            )
+            .await;
+            assert_eq!(tool_payload(&renamed)["renamed"], true);
+            let removed = call(
+                422,
+                "remove_from_scope",
+                json!({"pane_id":pane, "scope":"r".repeat(201)}),
+            )
+            .await;
+            assert_eq!(tool_payload(&removed)["untagged_panes"], json!([pane]));
+        } else {
+            assert_eq!(joined["error"]["code"], -32602, "{joined}");
+            // An existing tag can still be removed after lowering the limit.
+            let tagged = call(423, "add_tag", json!({"pane_id":pane,"tag":"scope-work"})).await;
+            assert!(tagged.get("error").is_none(), "{tagged}");
+            let renamed = call(
+                424,
+                "rename_scope",
+                json!({"name":"work","new_name":"pets"}),
+            )
+            .await;
+            assert_eq!(renamed["error"]["code"], -32602, "{renamed}");
+            let deleted = call(425, "delete_scope", json!({"name":"work"})).await;
+            assert_eq!(tool_payload(&deleted)["untagged_panes"], json!([pane]));
+        }
         let killed = call(414, "kill_pane", json!({"pane_id":pane})).await;
         assert!(killed.get("error").is_none(), "{killed}");
     }

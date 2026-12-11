@@ -20,6 +20,12 @@ const SIMPLE_NAMES: &[&str] = &[
     "read_agent_reply",
     "configure_notifications",
     "switch_tmux_focus",
+    "list_scopes",
+    "set_scope",
+    "rename_scope",
+    "delete_scope",
+    "add_to_scope",
+    "remove_from_scope",
     "discover_tools",
     "dispatch_tool",
 ];
@@ -342,6 +348,86 @@ pub fn all() -> Vec<Tool> {
             }),
         ),
         tool(
+            "list_scopes",
+            "List all active agent scopes (derived from pane tags) with their matching live agents, counts, state counts, and event resource URI, plus your current active scope and any unscoped agents.",
+            empty_schema(),
+        ),
+        tool(
+            "set_scope",
+            "Focus this caller on one named agent scope, or unscope to see all agents (default). Omit scope or pass null or \"*\" to unscope. Stateful MCP sessions keep the active scope; stateless callers pass scope on subsequent calls.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "scope": {
+                        "type": ["string", "null"],
+                        "description": "Scope name to activate, or null / \"*\" / omitted to unscope and see every agent."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "rename_scope",
+            "Rename an agent scope by migrating its tag on live panes to the new name and updating active sessions.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": scope_name_schema(),
+                    "new_name": scope_name_schema()
+                },
+                "required": ["name", "new_name"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "delete_scope",
+            "Delete an agent scope by stripping its tag from live panes without stopping or closing any agents.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": scope_name_schema()
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "add_to_scope",
+            "Add one or more live agents (by pane_id or pane_ids) to a scope by tagging them. Creates the scope if none carried it yet; agents can belong to multiple scopes.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "scope": scope_name_schema(),
+                    "pane_id": pane_id_schema(),
+                    "pane_ids": { "type": "array", "items": pane_id_schema(), "minItems": 1, "maxItems": 100 }
+                },
+                "required": ["scope"],
+                "anyOf": [
+                    { "required": ["pane_id"] },
+                    { "required": ["pane_ids"] }
+                ],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "remove_from_scope",
+            "Remove one or more live agents (by pane_id or pane_ids) from a scope by stripping its tag.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "scope": scope_name_schema(),
+                    "pane_id": pane_id_schema(),
+                    "pane_ids": { "type": "array", "items": pane_id_schema(), "minItems": 1, "maxItems": 100 }
+                },
+                "required": ["scope"],
+                "anyOf": [
+                    { "required": ["pane_id"] },
+                    { "required": ["pane_ids"] }
+                ],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
             "discover_tools",
             "List current tools and full schemas, including ones added after this chat started; use when a tool or parameter seems missing. Your own tool list was fixed when the conversation began; this discovers and inspects every tool definition this endpoint has now.",
             empty_schema(),
@@ -405,6 +491,32 @@ fn tool(name: &'static str, description: &'static str, mut input_schema: Value) 
             });
         }
     }
+    if matches!(
+        name,
+        "get_work_overview"
+            | "list_closed_agents"
+            | "start_new_agent"
+            | "fork_agent"
+            | "message_existing_agent"
+            | "interrupt_agent"
+            | "close_agent"
+            | "configure_notifications"
+            | "get_agent_result"
+            | "recover_agent"
+            | "list_panes"
+            | "ask_or_tell_agent"
+            | "send_prompt"
+            | "interrupt_pane"
+            | "kill_pane"
+            | "fork_pane"
+            | "create_pane"
+            | "revive_pane"
+    ) {
+        input_schema["properties"]["scope"] = json!({
+            "type": "string",
+            "description": "Optional agent scope name to filter or target; pass \"*\" for an explicit unscoped call."
+        });
+    }
     let (title, read_only, destructive, idempotent) = metadata(name);
     Tool::new(name, description, schema(input_schema))
         .with_title(title)
@@ -455,6 +567,12 @@ fn metadata(name: &str) -> (&'static str, bool, bool, bool) {
         "restore_backup" => ("Restore backup", false, false, true),
         "list_dead_panes" => ("List dead panes", true, false, true),
         "revive_pane" => ("Revive pane", false, false, false),
+        "list_scopes" => ("List agent scopes", true, false, true),
+        "set_scope" => ("Set active agent scope", false, false, true),
+        "rename_scope" => ("Rename agent scope", false, false, true),
+        "delete_scope" => ("Delete agent scope", false, true, false),
+        "add_to_scope" => ("Add agents to scope", false, false, true),
+        "remove_from_scope" => ("Remove agents from scope", false, true, true),
         "discover_tools" => ("Discover current tools", true, false, true),
         "dispatch_tool" => ("Call a tool by name", false, true, false),
         _ => unreachable!("missing MCP tool metadata for {name}"),
@@ -629,6 +747,38 @@ fn output_schema(name: &str) -> Value {
         "revive_pane" => json!({
             "pane_id": pane_id_schema(),
             "grave_id": { "type": "string" }
+        }),
+        "list_scopes" => json!({
+            "current_scope": { "type": ["string", "null"] },
+            "stateless_client": { "type": "boolean" },
+            "count": { "type": "integer" },
+            "scopes": { "type": "array", "items": scope_summary_schema() },
+            "unscoped_count": { "type": "integer" },
+            "unscoped_agents": { "type": "array", "items": scope_agent_schema() }
+        }),
+        "set_scope" => json!({
+            "scope": { "type": ["string", "null"] },
+            "scoped": { "type": "boolean" },
+            "persisted_in_session": { "type": "boolean" },
+            "stateless_client": { "type": "boolean" },
+            "mode": { "type": "string", "enum": ["session", "explicit_arg"] },
+            "instruction": { "type": "string" },
+            "events_resource_uri": { "type": ["string", "null"] },
+            "live_count": { "type": "integer" },
+            "agents": { "type": "array", "items": scope_agent_schema() }
+        }),
+        "rename_scope" | "add_to_scope" | "remove_from_scope" => json!({
+            "scope": scope_summary_schema(),
+            "renamed": { "type": "boolean" },
+            "failures": { "type": "array", "items": { "type": "object" } },
+            "tagged_panes": { "type": "array", "items": pane_id_schema() },
+            "untagged_panes": { "type": "array", "items": pane_id_schema() }
+        }),
+        "delete_scope" => json!({
+            "name": { "type": "string" },
+            "deleted": { "type": "boolean" },
+            "failures": { "type": "array", "items": { "type": "object" } },
+            "untagged_panes": { "type": "array", "items": pane_id_schema() }
         }),
         "discover_tools" => json!({
             "tools": { "type": "array", "items": { "type": "object" }, "description": "The current tools/list definitions for this endpoint." },
@@ -805,6 +955,55 @@ fn transcript_schema() -> Value {
         },
         "required": ["pane_id"],
         "additionalProperties": false
+    })
+}
+
+fn scope_name_schema() -> Value {
+    json!({
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$",
+        "description": "Scope name slug, for example \"work\" or \"pets\". Names are lowercased; new membership tags must fit max-tag-length including the scope- prefix."
+    })
+}
+
+fn scope_agent_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "pane_id": pane_id_schema(),
+            "title": { "type": ["string", "null"] },
+            "state": { "type": "string", "enum": ["busy", "ready", "awaiting_input", "booting_up"] },
+            "backend": backend_schema(),
+            "account": { "type": "string" },
+            "tags": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["pane_id", "title", "state", "backend", "account", "tags"],
+        "additionalProperties": false
+    })
+}
+
+fn scope_summary_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "name": { "type": "string" },
+            "events_resource_uri": { "type": "string" },
+            "live_count": { "type": "integer" },
+            "state_counts": {
+                "type": "object",
+                "properties": {
+                    "busy": { "type": "integer" },
+                    "ready": { "type": "integer" },
+                    "awaiting_input": { "type": "integer" },
+                    "booting_up": { "type": "integer" }
+                },
+                "required": ["busy", "ready", "awaiting_input", "booting_up"],
+                "additionalProperties": false
+            },
+            "agents": { "type": "array", "items": scope_agent_schema() }
+        },
+        "required": ["name", "events_resource_uri", "live_count", "state_counts", "agents"],
+        "additionalProperties": true
     })
 }
 

@@ -3,6 +3,7 @@ mod memory;
 mod notifications;
 mod oauth;
 mod request_store;
+mod scopes;
 mod tag_limits;
 mod tools;
 
