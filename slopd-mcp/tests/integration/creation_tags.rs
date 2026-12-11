@@ -39,6 +39,17 @@ async fn creation_tools_apply_tags_and_validate_before_launching() {
         let rejected = call(index as u64 + 300, name, arguments).await;
         assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
     }
+    for (index, arguments) in [
+        json!({"tag":123}),
+        json!({"tag":"a".repeat(65)}),
+        json!({"tags":(0..17).map(|i| format!("t{i}")).collect::<Vec<_>>()}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rejected = call(303 + index as u64, "create_pane", arguments).await;
+        assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    }
     let empty = tool_payload(&call(310, "list_panes", json!({})).await);
     assert_eq!(empty["count"], 0);
 
@@ -46,7 +57,7 @@ async fn creation_tools_apply_tags_and_validate_before_launching() {
         &call(
             311,
             "create_pane",
-            json!({"tag":"project-a", "tags":["worker", "worker"]}),
+            json!({"tag":" project-a ", "tags":[" worker ", "worker"]}),
         )
         .await,
     );
@@ -55,7 +66,7 @@ async fn creation_tools_apply_tags_and_validate_before_launching() {
         &call(
             312,
             "fork_pane",
-            json!({"pane_id":source, "tags":["review"]}),
+            json!({"pane_id":source, "tag":null, "tags":["review"]}),
         )
         .await,
     );
@@ -109,7 +120,7 @@ async fn creation_tools_apply_tags_and_validate_before_launching() {
         &call(
             316,
             "recover_agent",
-            json!({"grave_id":revived["grave_id"], "tags":["already-open"]}),
+            json!({"grave_id":revived["grave_id"], "tag":"  ", "tags":["already-open"]}),
         )
         .await,
     );

@@ -28,6 +28,8 @@ use crate::notifications::{
 use crate::request_store::{RequestStore, StoredRequest, StoredStatus};
 
 const MCP_PANE_TAG: &str = "slopd-mcp";
+const MAX_PANE_TAGS: usize = 16;
+const MAX_TAG_LEN: usize = 64;
 const MAILBOX_LIMIT: usize = 100;
 const REQUEST_RESOURCE_PREFIX: &str = "slopd://requests/";
 const MAILBOX_DEDUPE_WINDOW_MS: u64 = 60_000;
@@ -4890,16 +4892,45 @@ fn effort_args(backend: libslop::Backend, effort: &str) -> Result<Vec<String>, S
     Ok(args)
 }
 
+fn validate_tag(raw: &str) -> Result<String, McpError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_TAG_LEN {
+        return Err(invalid_argument(format!(
+            "tag must be 1..={MAX_TAG_LEN} characters"
+        )));
+    }
+    libslop::tag_option_name(trimmed).map_err(invalid_argument)?;
+    Ok(trimmed.to_string())
+}
+
+fn optional_tags(arguments: Option<&Map<String, Value>>) -> Result<Vec<String>, McpError> {
+    let raw = optional_string_array(arguments, "tags")?;
+    if raw.len() > MAX_PANE_TAGS {
+        return Err(invalid_argument(format!(
+            "tags may contain at most {MAX_PANE_TAGS} entries"
+        )));
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        let tag = validate_tag(&item)?;
+        if !out.contains(&tag) {
+            out.push(tag);
+        }
+    }
+    Ok(out)
+}
+
 fn creation_tags(arguments: Option<&Map<String, Value>>) -> Result<Vec<String>, McpError> {
-    let mut tags = optional_string_array(arguments, "tags")?;
-    if let Some(value) = arguments.and_then(|args| args.get("tag")) {
+    let mut tags = optional_tags(arguments)?;
+    if let Some(value) = arguments.and_then(|args| args.get("tag"))
+        && !value.is_null()
+    {
         let tag = value
             .as_str()
             .ok_or_else(|| invalid_argument("tag must be a string"))?;
-        tags.push(tag.to_string());
-    }
-    for tag in &tags {
-        libslop::tag_option_name(tag).map_err(invalid_argument)?;
+        if !tag.trim().is_empty() {
+            tags.push(validate_tag(tag)?);
+        }
     }
     tags.push(MCP_PANE_TAG.into());
     tags.sort();
@@ -6619,5 +6650,31 @@ mod tests {
                 .message
                 .contains("belongs to the agent closed in pane %169")
         );
+    }
+
+    #[test]
+    fn creation_tags_handles_null_empty_and_enforces_limits() {
+        let args = json!({ "tag": null, "tags": ["  alpha ", "alpha"] });
+        assert_eq!(
+            super::creation_tags(args.as_object()).unwrap(),
+            vec!["alpha".to_string(), super::MCP_PANE_TAG.to_string()]
+        );
+
+        let empty_tag = json!({ "tag": "   " });
+        assert_eq!(
+            super::creation_tags(empty_tag.as_object()).unwrap(),
+            vec![super::MCP_PANE_TAG.to_string()]
+        );
+
+        let bad_type = json!({ "tag": 123 });
+        assert!(super::creation_tags(bad_type.as_object()).is_err());
+
+        let too_many = json!({
+            "tags": (0..=super::MAX_PANE_TAGS).map(|i| format!("t{i}")).collect::<Vec<_>>()
+        });
+        assert!(super::creation_tags(too_many.as_object()).is_err());
+
+        let too_long = json!({ "tag": "a".repeat(super::MAX_TAG_LEN + 1) });
+        assert!(super::creation_tags(too_long.as_object()).is_err());
     }
 }
