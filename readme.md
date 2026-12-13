@@ -660,7 +660,15 @@ uses each recorded backend's native resume path (`claude --resume`, `opencode
 directory, tags, and parent/child ancestry (remapped to the new pane IDs). On
 an ordinary daemon restart the tmux session still exists, so slopd recovers
 live panes from tmux and does not duplicate them. `slopctl restore` performs
-the same operation on demand and skips sessions that are already running.
+the same operation on demand and reuses sessions that are already running.
+
+slopd checks that the resumed panes are live, bound to the saved sessions, and
+past startup before it marks the restore complete. For OpenCode 2 this includes
+waiting for the private server to find the conversation and the TUI to open.
+If another process holds the SQLite database lock during startup, slopd retries
+the server up to four times within the original 30-second startup deadline.
+With automatic backups enabled, slopd checkpoints the recovered set before
+closing the previous restore point, even if the next reboot comes immediately.
 
 **Pending restore (with `auto_restore` off).** When slopd starts into a fresh
 generation and `auto_restore` is off, it does *not* resurrect the panes. The
@@ -671,10 +679,14 @@ state survives daemon crashes and restarts without a shared marker file.
 `slopctl restore` resolves it by bringing the panes back; `slopctl backup`
 resolves it by explicitly choosing the current live set.
 
-Restore never starts two agents on one backend session: it skips a session ID
-that is already running or that it has already restored in the same pass. It is
-otherwise best-effort — a pane whose session can no longer be resumed simply
-fails without preventing the other panes from being restored.
+**Partial restore.** A failed session stays pending while the other panes
+remain usable. `slopctl status` shows how many still need recovery. Automatic
+backups pause to protect the original checkpoint across daemon restarts and
+reboots. After fixing the cause, run `slopctl restore` to retry the missing
+sessions. A retry skips sessions already running and avoids duplicates in
+the same pass. Reviving the last missing session with `slopctl revive` also
+resumes automatic backups. Use `slopctl backup` only if you want to replace
+the unresolved checkpoint with the current live set.
 
 A manual restore within the current tmux generation keeps that generation's
 checkpoint eligible for recovery after the next reboot. Only restoring or
@@ -1005,7 +1017,8 @@ slopctl backup
 
 Re-spawn panes from the pending or latest checkpoint, regardless of `[backup]
 auto_restore`. Sessions already running are skipped, so this is safe against a
-live daemon. Prints how many panes were re-spawned.
+live daemon. Prints how many panes resumed successfully. If any sessions remain
+pending, the command reports their count and exits with a nonzero status.
 
 ```bash
 slopctl restore
@@ -1278,15 +1291,17 @@ fixture, without provider credentials. It covers native session switching,
 daemon restart during a tool lasting over 30 seconds, fork independence, large
 multiline input, interruption, and restoration of both histories after losing
 the tmux server. V2 also checks saved-tab suppression, explicit tab opt-in,
-unchanged user config/tab storage, permission polling, and private-server cleanup:
+unchanged user config/tab storage, permission polling, and private-server cleanup.
+The v2 reboot test uses the `sqlite3` CLI to hold a real database lock during
+automatic restore, then checks the original history and sends a new prompt.
 
 ```sh
 OPENCODE_TEST_BINARY=/path/to/opencode cargo test -p slopd --all-features \
   --test opencode_live -- --ignored --nocapture
 ```
 
-Set `OPENCODE_TEST_UPGRADE_BINARY=/path/to/opencode-v2` while testing a v1 binary
-to also verify restoring those histories through OpenCode's v1-to-v2 migration.
+Set `OPENCODE_TEST_UPGRADE_BINARY=/path/to/opencode-v2` to test restoration with
+a newer version, including OpenCode's v1-to-v2 history migration.
 Resuming a missing v2 session fails explicitly rather than creating an empty
 conversation with the saved ID.
 

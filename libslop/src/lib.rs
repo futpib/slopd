@@ -2801,6 +2801,10 @@ impl Default for SlopdRunConfig {
     }
 }
 
+/// Allow OpenCode's 30s private-server startup and 60s history migration
+/// before timing out a batch of resumed panes.
+pub const RESTORE_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(95);
+
 /// Backup and restore of the managed-pane set across reboots (the `[backup]`
 /// config section).
 ///

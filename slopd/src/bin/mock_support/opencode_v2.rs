@@ -49,6 +49,13 @@ pub fn run() {
     }
     if server {
         assert!(args.iter().any(|arg| arg == "--stdio"));
+        #[cfg(feature = "testing")]
+        if let Ok(path) = std::env::var("MOCK_OPENCODE_LOCK_ONCE")
+            && std::fs::remove_file(path).is_ok()
+        {
+            eprintln!("SQLiteError: database is locked");
+            std::process::exit(1);
+        }
         let port = argument("--port").expect("v2 server requires --port");
         serve(&format!("127.0.0.1:{port}"));
     } else {
@@ -62,6 +69,10 @@ pub fn run() {
 fn serve(address: &str) {
     let listener = TcpListener::bind(address).unwrap();
     let state = Arc::new(Mutex::new(State::default()));
+    #[cfg(feature = "testing")]
+    if let Ok(id) = std::env::var("MOCK_OPENCODE_SAVED_SESSION") {
+        state.lock().unwrap().sessions.insert(id, Vec::new());
+    }
     let request = reqwest::Client::new()
         .get(format!("http://{address}"))
         .basic_auth(
@@ -141,6 +152,11 @@ fn handle(state: Arc<Mutex<State>>, mut stream: TcpStream, authorization: &str) 
     let session = path.strip_prefix("/api/session/").unwrap_or("");
     let (id, suffix) = session.split_once('/').unwrap_or((session, ""));
     let data = match (method, path) {
+        ("GET", "/api/experimental/migration/v1") => {
+            let _ =
+                stream.write_all(super::json_response(200, r#"{"status":"completed"}"#).as_bytes());
+            return;
+        }
         ("GET", "/api/session/active") => json!({}),
         ("GET", "/api/session") => json!(
             state

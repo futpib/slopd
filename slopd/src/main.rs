@@ -2842,13 +2842,19 @@ struct RecentHooks {
 type HookLog = Arc<std::sync::Mutex<RecentHooks>>;
 /// How recently a tmux hook must have fired to be attributed to a vanished pane.
 const HOOK_CORRELATION_WINDOW: std::time::Duration = std::time::Duration::from_secs(3);
-/// A restore point inherited from an older tmux session generation.
+/// Sessions from a checkpoint that still need to be resumed.
 #[derive(Clone)]
 struct PendingRestoreState {
     source: journal::GenerationKey,
     panes: Vec<libslop::PaneInfo>,
 }
-type PendingRestore = Arc<std::sync::Mutex<Option<PendingRestoreState>>>;
+#[derive(Default)]
+struct Recovery {
+    // A backup must not race a partial restore. Hooks and status queries must
+    // still work while the backends are starting.
+    operation: Arc<Mutex<()>>,
+    pending: std::sync::Mutex<Option<PendingRestoreState>>,
+}
 
 /// How long to wait for a pane to be registered before concluding that a hook
 /// came from a genuinely unmanaged (external) pane.  The race window is
@@ -3863,7 +3869,7 @@ async fn async_main() {
     // then split by tmux server boot id + session id.
     let auto_backup = config.backup.auto_backup;
     let auto_restore = config.backup.auto_restore;
-    let pending_restore: PendingRestore = Arc::new(std::sync::Mutex::new(None));
+    let recovery = Arc::new(Recovery::default());
     let generation = tmux_generation(&config).await.unwrap_or_else(|e| {
         error!("failed to identify tmux session generation: {e}");
         std::process::exit(1);
@@ -3943,6 +3949,10 @@ async fn async_main() {
         }
     }
 
+    // Queue early SessionStart hooks while we register the resumed panes.
+    let _ = tokio::fs::remove_file(&socket_path).await;
+    let listener = UnixListener::bind(&socket_path).unwrap();
+
     // A checkpoint in an older, unresolved generation is the restore point.
     // The journal carries its resolution, so pending state survives daemon
     // restarts without a shared `<manifest>.pending` marker.
@@ -3962,7 +3972,7 @@ async fn async_main() {
                     missing_executables.join(", "),
                 );
             }
-            *pending_restore.lock().unwrap() = Some(PendingRestoreState {
+            *recovery.pending.lock().unwrap() = Some(PendingRestoreState {
                 source,
                 panes: restore_panes_info,
             });
@@ -3976,7 +3986,8 @@ async fn async_main() {
                 count,
                 source.display()
             );
-            restore_panes(
+            let guard = recovery.operation.clone().lock_owned().await;
+            let batch = restore_panes(
                 &config,
                 &managed_panes,
                 &panes,
@@ -3988,14 +3999,32 @@ async fn async_main() {
                 &[],
             )
             .await;
-            if let Err(e) = lifecycle.resolve_restore(&source, "auto_restore") {
-                warn!("backup: failed to mark auto-restore resolved: {e}");
-            }
+            // The listener must serve hooks before hook-driven panes can
+            // confirm startup. Keep the old checkpoint until that happens.
+            let recovery = recovery.clone();
+            let config = config.clone();
+            let managed = managed_panes.clone();
+            let panes = panes.clone();
+            let lifecycle = lifecycle.clone();
+            tokio::spawn(async move {
+                let _guard = guard;
+                let result = batch.confirm(&config, &managed, &panes).await;
+                if let Err(message) = recovery
+                    .finish(
+                        &config,
+                        &managed,
+                        &lifecycle,
+                        source,
+                        result,
+                        "auto_restore",
+                    )
+                    .await
+                {
+                    warn!("backup: {message}");
+                }
+            });
         }
     }
-    let _ = tokio::fs::remove_file(&socket_path).await;
-
-    let listener = UnixListener::bind(&socket_path).unwrap();
     info!("listening on {}", socket_path.display());
 
     let providers = ProviderManager::new((*event_tx).clone());
@@ -4082,10 +4111,11 @@ async fn async_main() {
             _ = backup_interval.tick(), if auto_backup => {
                 // Skip while a restore is pending so automatic activity cannot
                 // resolve or supersede the user's older recovery choice.
-                let pending = pending_restore.lock().unwrap().is_some();
-                if !pending {
+                if let Ok(_guard) = recovery.operation.try_lock()
+                    && recovery.pending.lock().unwrap().is_none()
+                {
                     let config_snapshot = config_rx.borrow().clone();
-                    if let Err(e) = backup_panes(&config_snapshot, &managed_panes, &lifecycle).await {
+                    if let Err(e) = backup_panes(&config_snapshot, &managed_panes, &lifecycle, &[]).await {
                         warn!("backup: periodic checkpoint failed: {e}");
                     }
                 }
@@ -4103,7 +4133,7 @@ async fn async_main() {
                 let (stream, _addr) = result.unwrap();
                 debug!("accepted connection");
                 let config_snapshot = config_rx.borrow().clone();
-                tokio::spawn(handle_connection(stream, start_time, config_snapshot, panes.clone(), managed_panes.clone(), event_tx.clone(), pane_registered.clone(), session_lock.clone(), config_generation.clone(), pending_restore.clone(), hook_log.clone(), lifecycle.clone(), leases.clone(), providers.clone()));
+                tokio::spawn(handle_connection(stream, start_time, config_snapshot, panes.clone(), managed_panes.clone(), event_tx.clone(), pane_registered.clone(), session_lock.clone(), config_generation.clone(), recovery.clone(), hook_log.clone(), lifecycle.clone(), leases.clone(), providers.clone()));
             }
             _ = sigterm.recv() => {
                 info!("received SIGTERM, shutting down");
@@ -4154,10 +4184,12 @@ async fn async_main() {
     // after the select loop has exited, so it never races the periodic backup.
     // Skipped while a restore is pending, so an unresolved restore point survives
     // another shutdown (e.g. a second reboot before the user restored).
-    let restore_pending = pending_restore.lock().unwrap().is_some();
-    if auto_backup && !restore_pending {
+    if auto_backup
+        && let Ok(_guard) = recovery.operation.try_lock()
+        && recovery.pending.lock().unwrap().is_none()
+    {
         let config_snapshot = config_rx.borrow().clone();
-        if let Err(e) = backup_panes(&config_snapshot, &managed_panes, &lifecycle).await {
+        if let Err(e) = backup_panes(&config_snapshot, &managed_panes, &lifecycle, &[]).await {
             warn!("backup: shutdown checkpoint failed: {e}");
         }
     }
@@ -4261,7 +4293,7 @@ async fn handle_connection(
     pane_registered: PaneRegistered,
     session_lock: SessionLock,
     config_generation: Arc<std::sync::atomic::AtomicU64>,
-    pending_restore: PendingRestore,
+    recovery: Arc<Recovery>,
     hook_log: HookLog,
     lifecycle: LifecycleJournal,
     leases: LeaseRegistry,
@@ -4485,7 +4517,7 @@ async fn handle_connection(
                 let pane_registered = pane_registered.clone();
                 let session_lock = session_lock.clone();
                 let config_generation = config_generation.clone();
-                let pending_restore = pending_restore.clone();
+                let recovery = recovery.clone();
                 let hook_log = hook_log.clone();
                 let lifecycle = lifecycle.clone();
                 let leases = leases.clone();
@@ -4504,7 +4536,7 @@ async fn handle_connection(
                             &pane_registered,
                             &session_lock,
                             &config_generation,
-                            &pending_restore,
+                            &recovery,
                             &hook_log,
                             &lifecycle,
                             &leases,
@@ -4527,7 +4559,7 @@ async fn handle_connection(
                     &pane_registered,
                     &session_lock,
                     &config_generation,
-                    &pending_restore,
+                    &recovery,
                     &hook_log,
                     &lifecycle,
                     &leases,
@@ -4767,8 +4799,17 @@ async fn list_panes(
     let metadata_format = format!(
         "#{{pane_id}}{FIELD_SEPARATOR}#{{window_activity}}{FIELD_SEPARATOR}#{{pane_current_path}}{FIELD_SEPARATOR}#{{pane_title}}"
     );
+    // remain-on-exit preserves a crash screen until reconciliation. It is
+    // not a running copy of the session for backup or restore deduplication.
     let metadata_out = tmux(config)
-        .args(["list-panes", "-a", "-F", &metadata_format])
+        .args([
+            "list-panes",
+            "-a",
+            "-f",
+            "#{==:#{pane_dead},0}",
+            "-F",
+            &metadata_format,
+        ])
         .output()
         .await;
     let mut metadata = std::collections::HashMap::new();
@@ -4952,17 +4993,24 @@ async fn backup_panes(
     config: &libslop::SlopdConfig,
     managed_panes: &ManagedPanes,
     lifecycle: &LifecycleJournal,
+    required: &[RestoreTarget],
 ) -> Result<usize, String> {
     let panes = list_panes(config, managed_panes)
         .await
         .map_err(|e| format!("failed to enumerate panes: {e}"))?;
-    // Only panes with a recorded backend session id are restorable; a pane still
-    // booting before its first SessionStart has none and would just be skipped on
-    // restore. Keep the checkpoint to resumable panes.
-    let panes: Vec<libslop::PaneInfo> = panes
-        .into_iter()
-        .filter(|p| p.session_id.is_some())
-        .collect();
+    // Enumeration can race a pane exit or a failed tmux option read. Never
+    // replace a recovery point with a snapshot missing a confirmed session.
+    for target in required {
+        if !panes
+            .iter()
+            .any(|p| p.pane_id == target.id && p.session_id == target.saved.session_id)
+        {
+            return Err(format!(
+                "pane {} missing from the recovery checkpoint",
+                target.id
+            ));
+        }
+    }
     refresh_lifecycle_generation(config, lifecycle).await?;
     let count = lifecycle.checkpoint(panes)?;
     debug!(
@@ -5484,8 +5532,157 @@ async fn hook_belongs_to_tmux_server(config: &libslop::SlopdConfig, origin: Opti
                 .is_some_and(|(origin, target)| origin == target))
 }
 
-/// Re-spawn the panes recorded in a checkpoint after a reboot, each via
-/// `claude --resume <session_id>` in its original working dir and account.
+struct RestoreTarget {
+    id: String,
+    saved: libslop::PaneInfo,
+    spawned: bool,
+}
+
+#[derive(Default)]
+struct RestoreBatch {
+    targets: Vec<RestoreTarget>,
+    failed: Vec<libslop::PaneInfo>,
+}
+
+impl RestoreBatch {
+    // Check the entire batch in parallel. Never type a readiness probe into
+    // a restored conversation. OpenCode 2 opens its alternate screen only
+    // after the private server has found the requested session.
+    async fn confirm(
+        mut self,
+        config: &libslop::SlopdConfig,
+        managed: &ManagedPanes,
+        panes: &PaneMap,
+    ) -> Self {
+        let deadline = tokio::time::Instant::now() + libslop::RESTORE_READY_TIMEOUT;
+        while !self.targets.is_empty() {
+            let listing = tmux(config)
+                .args([
+                    "list-panes",
+                    "-a",
+                    "-F",
+                    "#{pane_id} #{pane_dead} #{alternate_on} #{@slopd_detailed_state} #{@slopd_session_id}",
+                ])
+                .output()
+                .await;
+            let listing = listing
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            let live: std::collections::HashMap<_, _> = listing
+                .lines()
+                .filter_map(|line| line.split_once(' '))
+                .collect();
+            // Recheck even the fast starters until all survivors are ready
+            // together. A pane may exit while its peers are still booting.
+            let mut waiting = false;
+            self.targets.retain(|target| {
+                let id = &target.id;
+                let pane = &target.saved;
+                let mut fields = live
+                    .get(id.as_str())
+                    .copied()
+                    .unwrap_or_default()
+                    .splitn(4, ' ');
+                let dead = fields.next() == Some("1");
+                let alternate = fields.next() == Some("1");
+                let started = fields
+                    .next()
+                    .and_then(libslop::PaneDetailedState::from_str)
+                    .is_some_and(|state| state != libslop::PaneDetailedState::BootingUp);
+                let session = fields.next();
+                let ready = started
+                    && session == pane.session_id.as_deref()
+                    && (pane.backend != libslop::Backend::Opencode
+                        || panes
+                            .get(id)
+                            .and_then(|state| state.opencode())
+                            .is_some_and(|oc| {
+                                Some(oc.session_id.as_str()) == session
+                                    && (!oc.client.v2 || alternate)
+                            }));
+                if dead || !managed.contains(id) {
+                    warn!("backup: pane {id} exited before resuming {}", pane.pane_id);
+                } else if ready {
+                    return true;
+                } else if tokio::time::Instant::now() < deadline {
+                    waiting = true;
+                    return true;
+                } else {
+                    warn!(
+                        "backup: timed out confirming pane {id} for {}",
+                        pane.pane_id
+                    );
+                }
+                self.failed.push(pane.clone());
+                false
+            });
+            if !waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        for target in self.targets.iter().filter(|target| target.spawned) {
+            info!(
+                "backup: restored pane {} -> {} (session {})",
+                target.saved.pane_id,
+                target.id,
+                target.saved.session_id.as_deref().unwrap()
+            );
+        }
+        self
+    }
+}
+
+impl Recovery {
+    async fn finish(
+        &self,
+        config: &libslop::SlopdConfig,
+        managed: &ManagedPanes,
+        lifecycle: &LifecycleJournal,
+        source: journal::GenerationKey,
+        result: RestoreBatch,
+        action: &str,
+    ) -> Result<usize, String> {
+        let RestoreBatch { targets, failed } = result;
+        let restored = targets.iter().filter(|target| target.spawned).count();
+        if !failed.is_empty() {
+            let count = failed.len();
+            *self.pending.lock().unwrap() = Some(PendingRestoreState {
+                source,
+                panes: failed,
+            });
+            return Err(format!(
+                "restored {restored} pane(s), {count} still pending. Automatic backups paused. Run `slopctl restore` to retry or `slopctl backup` to keep only live panes"
+            ));
+        }
+        // A second reboot can arrive before the first periodic backup. Sync
+        // the new generation before consuming its predecessor.
+        let resolved = async {
+            if config.backup.auto_backup && lifecycle.current_generation() != source {
+                backup_panes(config, managed, lifecycle, &targets).await?;
+            }
+            lifecycle.resolve_restore(&source, action)
+        }
+        .await;
+        if let Err(error) = resolved {
+            *self.pending.lock().unwrap() = Some(PendingRestoreState {
+                source,
+                panes: targets.into_iter().map(|target| target.saved).collect(),
+            });
+            return Err(format!(
+                "could not finish recovery: {error}. Run `slopctl restore` to retry"
+            ));
+        }
+        *self.pending.lock().unwrap() = None;
+        info!("backup: restored {restored} pane(s)");
+        Ok(restored)
+    }
+}
+
+/// Launch the panes recorded in a checkpoint in their original working
+/// directories and accounts. The caller confirms startup before resolving it.
 ///
 /// Panes are restored parents-first so that ancestry can be remapped from the
 /// old (pre-reboot) tmux pane ids to the freshly-assigned ones. Panes with no
@@ -5504,13 +5701,16 @@ async fn restore_panes(
     lifecycle: &LifecycleJournal,
     manifest: Vec<libslop::PaneInfo>,
     extra_env: &[(String, String)],
-) -> usize {
+) -> RestoreBatch {
     if let Err(e) = refresh_or_recreate_lifecycle_generation(config, session_lock, lifecycle).await
     {
         warn!("backup: failed to identify restore generation: {e}");
-        return 0;
+        return RestoreBatch {
+            targets: Vec::new(),
+            failed: manifest,
+        };
     }
-    let total = manifest.len();
+    let mut batch = RestoreBatch::default();
     // Only panes with a backend session id can be resumed.
     let (resumable, skipped): (Vec<libslop::PaneInfo>, Vec<libslop::PaneInfo>) =
         manifest.into_iter().partition(|p| p.session_id.is_some());
@@ -5601,25 +5801,32 @@ async fn restore_panes(
     // Two manifest entries can also share a session id — e.g. an in-pane
     // `claude --resume` overwrites a pane's recorded id — so add each session as
     // we restore it and resume every session at most once.
-    let mut seen_sessions: std::collections::HashSet<String> =
-        live_by_session.into_keys().collect();
-    let mut restored = 0usize;
-
+    let mut seen_sessions = std::collections::HashSet::new();
     for p in ordered {
-        let old_id = p.pane_id;
-        let account = p.account;
+        let old_id = &p.pane_id;
+        let account = &p.account;
         let created_at = p.created_at;
-        let tags = p.tags;
-        let parent = p.parent_pane_id;
-        let session_id = p.session_id.expect("resumable panes have a session id");
-        let working_dir = p.working_dir;
-        let transcript_path = p.transcript_path;
+        let tags = &p.tags;
+        let parent = &p.parent_pane_id;
+        let session_id = p
+            .session_id
+            .as_ref()
+            .expect("resumable panes have a session id");
+        let working_dir = &p.working_dir;
+        let transcript_path = &p.transcript_path;
 
         if !seen_sessions.insert(session_id.clone()) {
-            info!(
-                "backup: skipping pane {} — session {} already running or restored",
-                old_id, session_id
-            );
+            info!("backup: skipping duplicate session {session_id} in pane {old_id}");
+            continue;
+        }
+        if let Some(id) = live_by_session.get(session_id) {
+            // A previous daemon may have stopped while the pane was still
+            // booting. Reuse it, but verify it before clearing recovery.
+            batch.targets.push(RestoreTarget {
+                id: id.clone(),
+                saved: p,
+                spawned: false,
+            });
             continue;
         }
 
@@ -5629,16 +5836,16 @@ async fn restore_panes(
         // on the default account must restore as opencode even though the default
         // account now resolves to claude).
         let manifest_backend = p.backend;
-        let resolved = resolve_restore_account(config, &account, manifest_backend);
+        let resolved = resolve_restore_account(config, account, manifest_backend);
         // Resume the recorded session. Claude: `claude --resume` from the launch
         // cwd. OpenCode: `opencode -s <id>` over a freshly-allocated HTTP port,
         // then reattach the status-poll driver.
         let new_id = match backend_lifecycle(resolved.backend)
             .restore(RestoreContext {
-                old_pane_id: &old_id,
-                session_id: &session_id,
-                working_dir: &working_dir,
-                transcript_path: &transcript_path,
+                old_pane_id: old_id,
+                session_id,
+                working_dir,
+                transcript_path,
                 resolved: &resolved,
                 config,
                 session_lock,
@@ -5651,6 +5858,7 @@ async fn restore_panes(
             Ok(id) => id,
             Err(error) => {
                 warn!("backup: {}", error);
+                batch.failed.push(p);
                 continue;
             }
         };
@@ -5662,6 +5870,18 @@ async fn restore_panes(
             "true",
         )
         .await;
+        // A backend may die before the first checkpoint. Preserve its
+        // recovery identity for the graveyard even in that window.
+        *panes.get_or_insert(&new_id).identity.lock().unwrap() = PaneIdentity {
+            backend: resolved.backend,
+            account: Some(resolved.name.clone()),
+            session_id: Some(session_id.clone()),
+            parent_pane_id: parent.as_ref().and_then(|id| old_to_new.get(id)).cloned(),
+            tags: tags.clone(),
+            working_dir: working_dir.clone(),
+            created_at: Some(created_at),
+            title: p.pane_title.clone(),
+        };
         managed_panes.insert(new_id.clone());
         // Wake any hook handler that arrived before the insert (the resumed pane
         // fires SessionStart as soon as the window opens).
@@ -5688,7 +5908,7 @@ async fn restore_panes(
             config,
             &new_id,
             libslop::TmuxOption::SlopdSessionId.as_str(),
-            &session_id,
+            session_id,
         )
         .await;
 
@@ -5719,7 +5939,7 @@ async fn restore_panes(
         ancestors_of_new.insert(new_id.clone(), new_ancestors);
 
         // Re-apply tags.
-        for tag in &tags {
+        for tag in tags {
             let opt = format!("{}{}", libslop::TAG_OPTION_PREFIX, tag);
             let _ = tmux_set_pane_option(config, &new_id, &opt, "1").await;
         }
@@ -5771,15 +5991,13 @@ async fn restore_panes(
         }
 
         old_to_new.insert(old_id.clone(), new_id.clone());
-        restored += 1;
-        info!(
-            "backup: restored pane {} -> {} (session {})",
-            old_id, new_id, session_id
-        );
+        batch.targets.push(RestoreTarget {
+            id: new_id,
+            saved: p,
+            spawned: true,
+        });
     }
-
-    info!("backup: restored {}/{} recorded pane(s)", restored, total);
-    restored
+    batch
 }
 
 fn merge_spawn_env(
@@ -6043,7 +6261,7 @@ async fn handle_request(
     pane_registered: &PaneRegistered,
     session_lock: &SessionLock,
     config_generation: &Arc<std::sync::atomic::AtomicU64>,
-    pending_restore: &PendingRestore,
+    recovery: &Arc<Recovery>,
     hook_log: &HookLog,
     lifecycle: &LifecycleJournal,
     leases: &LeaseRegistry,
@@ -6096,7 +6314,8 @@ async fn handle_request(
                     uptime_secs: now.saturating_sub(start_time),
                     subscriber_count: event_tx.receiver_count() as u64,
                     config_generation: config_generation.load(std::sync::atomic::Ordering::Relaxed),
-                    pending_restore: pending_restore
+                    pending_restore: recovery
+                        .pending
                         .lock()
                         .unwrap()
                         .as_ref()
@@ -6834,7 +7053,7 @@ async fn handle_request(
                 pane_registered,
                 session_lock,
                 config_generation,
-                pending_restore,
+                recovery,
                 hook_log,
                 lifecycle,
                 leases,
@@ -8359,11 +8578,12 @@ async fn handle_request(
         }
 
         libslop::RequestBody::Backup => {
+            let _guard = recovery.operation.lock().await;
             // A manual checkpoint explicitly chooses the current live set over
             // an older pending restore point.
-            match backup_panes(config, managed_panes, lifecycle).await {
+            match backup_panes(config, managed_panes, lifecycle, &[]).await {
                 Ok(count) => {
-                    let pending = pending_restore.lock().unwrap().take();
+                    let pending = recovery.pending.lock().unwrap().take();
                     if let Some(pending) = pending
                         && let Err(e) = lifecycle.resolve_restore(&pending.source, "backup")
                     {
@@ -8376,10 +8596,11 @@ async fn handle_request(
         }
 
         libslop::RequestBody::Restore { tags } => {
+            let _guard = recovery.operation.lock().await;
             // Prefer the unresolved pre-reboot checkpoint. With no pending
             // generation, use the latest checkpoint so backup→kill→restore
             // retains its historical behavior.
-            let pending = pending_restore.lock().unwrap().clone();
+            let pending = recovery.pending.lock().unwrap().clone();
             let source = match pending {
                 Some(pending) => Some((pending.source, pending.panes)),
                 None => match lifecycle.manual_restore_source() {
@@ -8397,7 +8618,7 @@ async fn handle_request(
                     }
                 }
             }
-            let restored = restore_panes(
+            let batch = restore_panes(
                 config,
                 managed_panes,
                 panes,
@@ -8409,11 +8630,21 @@ async fn handle_request(
                 &[],
             )
             .await;
-            if let Err(e) = lifecycle.resolve_restore(&source, "manual_restore") {
-                warn!("backup: failed to mark manual restore resolved: {e}");
+            let result = batch.confirm(config, managed_panes, panes).await;
+            match recovery
+                .finish(
+                    config,
+                    managed_panes,
+                    lifecycle,
+                    source,
+                    result,
+                    "manual_restore",
+                )
+                .await
+            {
+                Ok(restored) => libslop::ResponseBody::Restored { restored },
+                Err(message) => libslop::ResponseBody::Error { message },
             }
-            pending_restore.lock().unwrap().take();
-            libslop::ResponseBody::Restored { restored }
         }
 
         libslop::RequestBody::Graveyard {
@@ -8471,6 +8702,7 @@ async fn handle_request(
                     Err(message) => libslop::ResponseBody::Error { message },
                 };
             }
+            let _guard = recovery.operation.lock().await;
             if let Err(message) =
                 refresh_or_recreate_lifecycle_generation(config, session_lock, lifecycle).await
             {
@@ -8491,42 +8723,26 @@ async fn handle_request(
                 };
             };
 
-            // A session can already be live even though this particular pane
-            // died (for example after an earlier manual restore). Reuse it
-            // instead of spawning a second agent on the same conversation.
-            let mut revived_as = list_panes(config, managed_panes)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .find(|pane| pane.session_id.as_deref() == Some(session_id))
-                .map(|pane| pane.pane_id);
-            if revived_as.is_none() {
-                let env = match merge_spawn_env(config, env) {
-                    Ok(env) => env,
-                    Err(message) => return libslop::ResponseBody::Error { message },
-                };
-                let restored = restore_panes(
-                    config,
-                    managed_panes,
-                    panes,
-                    event_tx,
-                    pane_registered,
-                    session_lock,
-                    lifecycle,
-                    vec![grave.pane.clone()],
-                    &env,
-                )
-                .await;
-                if restored > 0 {
-                    revived_as = list_panes(config, managed_panes)
-                        .await
-                        .unwrap_or_default()
-                        .into_iter()
-                        .find(|pane| pane.session_id.as_deref() == Some(session_id))
-                        .map(|pane| pane.pane_id);
-                }
-            }
-            let Some(pane_id) = revived_as else {
+            let env = match merge_spawn_env(config, env) {
+                Ok(env) => env,
+                Err(message) => return libslop::ResponseBody::Error { message },
+            };
+            // Use the same deduplication and readiness checks for a revived
+            // session, including one that is already running.
+            let batch = restore_panes(
+                config,
+                managed_panes,
+                panes,
+                event_tx,
+                pane_registered,
+                session_lock,
+                lifecycle,
+                vec![grave.pane.clone()],
+                &env,
+            )
+            .await;
+            let result = batch.confirm(config, managed_panes, panes).await;
+            let Some(pane_id) = result.targets.first().map(|target| target.id.clone()) else {
                 return libslop::ResponseBody::Error {
                     message: format!(
                         "failed to revive grave {} (session {})",
@@ -8539,6 +8755,36 @@ async fn handle_request(
             }
             if let Err(message) = lifecycle.record_revived(&grave.grave_id, &pane_id) {
                 return libslop::ResponseBody::Error { message };
+            }
+            // Reviving the last missing conversation also completes a
+            // partial reboot recovery and lets automatic backups resume.
+            let pending = recovery.pending.lock().unwrap().clone();
+            if let Some(mut pending) = pending
+                && pending
+                    .panes
+                    .iter()
+                    .any(|p| p.session_id.as_deref() == Some(session_id))
+            {
+                pending
+                    .panes
+                    .retain(|p| p.session_id.as_deref() != Some(session_id));
+                if pending.panes.is_empty() {
+                    if let Err(e) = recovery
+                        .finish(
+                            config,
+                            managed_panes,
+                            lifecycle,
+                            pending.source,
+                            result,
+                            "revive",
+                        )
+                        .await
+                    {
+                        warn!("backup: {e}");
+                    }
+                } else {
+                    *recovery.pending.lock().unwrap() = Some(pending);
+                }
             }
             libslop::ResponseBody::Revived {
                 pane_id,

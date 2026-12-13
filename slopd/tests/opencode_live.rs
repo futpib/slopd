@@ -7,7 +7,7 @@ use provider::Provider;
 use reqwest::Method;
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -113,6 +113,20 @@ impl Live {
     }
     fn tmux(&self, args: &[&str]) -> String {
         self.sandbox.tmux(args)
+    }
+    fn start_tmux(&self) {
+        self.tmux(&[
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-s",
+            "test",
+            "-x",
+            "160",
+            "-y",
+            "50",
+        ]);
     }
     fn rows(&self) -> Vec<Value> {
         serde_json::from_str(&self.cli(&["ps", "--json"])).unwrap()
@@ -279,6 +293,125 @@ fn find_tabs(directory: &Path, session: &str) -> Option<PathBuf> {
     None
 }
 
+fn is_v2(binary: &str) -> bool {
+    let version = run(Command::new(binary).arg("--version"));
+    println!("Real OpenCode: {version}");
+    version
+        .split_whitespace()
+        .any(|word| word.trim_start_matches('v').starts_with("2."))
+}
+
+/// Exercise real SQLite contention across a full tmux and daemon restart.
+#[test]
+#[ignore = "requires a real OpenCode 2 binary and the sqlite3 CLI"]
+fn opencode_live_reboot_during_database_lock() {
+    build_bin("slopd");
+    build_bin("slopctl");
+    let binary = std::env::var("OPENCODE_TEST_BINARY").expect("OPENCODE_TEST_BINARY required");
+    if !is_v2(&binary) {
+        eprintln!("skipping private-server lock test on OpenCode 1");
+        return;
+    }
+    let mut live = Live::new(&binary, true);
+    let db = live.sandbox.path("opencode.db");
+    live.sandbox
+        .env
+        .insert("OPENCODE_DB".into(), db.clone().into_os_string());
+    let config = live.sandbox.path("slopd.toml");
+    let contents = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        contents
+            .replace("auto_backup = false", "auto_backup = true")
+            .replace("auto_restore = false", "auto_restore = true"),
+    )
+    .unwrap();
+    live.start_tmux();
+    live.start_daemon();
+    live.pane = live.cli(&["run", "--ready-timeout", "60"]);
+    live.bind_api();
+    let session = live.session(&live.pane);
+    wait("local test model selection", 30, || {
+        live.screen(&live.pane).contains("Test")
+    });
+    live.cli(&["send", &live.pane, "SLOPD_COLD_START before reboot"]);
+    wait("saved conversation", 30, || {
+        live.transcript(&live.pane).contains("SLOPD_LIVE_DONE")
+            && live.info(&live.pane)["state"] == "ready"
+    });
+    live.daemon.take();
+    live.tmux(&["kill-server"]);
+    wait("original server exit", 15, || {
+        TcpStream::connect(("127.0.0.1", live.port)).is_err()
+    });
+    if let Ok(upgrade) = std::env::var("OPENCODE_TEST_UPGRADE_BINARY") {
+        assert!(is_v2(&upgrade));
+        let before = fs::read_to_string(&config).unwrap();
+        let after = before.replace(
+            &json!(["env", binary]).to_string(),
+            &json!(["env", upgrade]).to_string(),
+        );
+        assert_ne!(before, after);
+        fs::write(&config, after).unwrap();
+    }
+    assert!(db.is_file());
+    let mut lock = Process(
+        live.sandbox
+            .command("sqlite3")
+            .args(["-batch", "-bail", "-init", "/dev/null"])
+            .arg(&db)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    writeln!(lock.0.stdin.as_mut().unwrap(),
+        "PRAGMA busy_timeout=5000; PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;\n.once locked\nSELECT 1;").unwrap();
+    wait("exclusive database lock", 10, || {
+        live.sandbox.path("locked").exists()
+    });
+
+    live.start_tmux();
+    live.start_daemon();
+    live.pane = wait_for("restoring pane", 10, || {
+        live.rows()
+            .into_iter()
+            .find(|row| row["session_id"] == session)
+            .map(|row| row["pane_id"].as_str().unwrap().to_owned())
+    });
+    let log = || fs::read_to_string(live.sandbox.path("slopd.log")).unwrap();
+    wait("retry after real SQLite lock", 20, || {
+        live.screen(&live.pane).contains("retrying startup")
+    });
+    assert!(!log().contains("backup: restored pane"));
+    drop(lock);
+    wait("automatic recovery", 60, || {
+        log().contains("backup: restored pane")
+    });
+    let rows = live.rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["session_id"], session);
+    assert_eq!(rows[0]["state"], "ready");
+    live.pane = rows[0]["pane_id"].as_str().unwrap().into();
+    assert!(
+        live.transcript(&live.pane)
+            .contains("SLOPD_COLD_START before reboot")
+    );
+    assert_eq!(live.cli(&["restore"]), "restored 0 pane(s)");
+    wait("restored test model", 30, || {
+        live.screen(&live.pane).contains("Test")
+    });
+    live.cli(&["send", &live.pane, "SLOPD_COLD_START after reboot"]);
+    wait("restored TUI response", 30, || {
+        live.transcript(&live.pane)
+            .matches("SLOPD_LIVE_DONE")
+            .count()
+            >= 2
+    });
+    assert_eq!(live.rows().len(), 1);
+    println!("OpenCode resumed the original history and accepted input after database contention");
+}
+
 /// Real TUI + embedded API + shell tool, with a deterministic local model.
 /// Run explicitly with OPENCODE_TEST_BINARY=/path/to/opencode and --ignored.
 #[test]
@@ -287,24 +420,9 @@ fn opencode_live_native_session_switch() {
     build_bin("slopd");
     build_bin("slopctl");
     let binary = std::env::var("OPENCODE_TEST_BINARY").expect("OPENCODE_TEST_BINARY required");
-    let version = run(Command::new(&binary).arg("--version"));
-    let v2 = version
-        .split_whitespace()
-        .any(|word| word.trim_start_matches('v').starts_with("2."));
-    println!("Real OpenCode: {version}");
+    let v2 = is_v2(&binary);
     let mut live = Live::new(&binary, v2);
-    live.tmux(&[
-        "-f",
-        "/dev/null",
-        "new-session",
-        "-d",
-        "-s",
-        "test",
-        "-x",
-        "160",
-        "-y",
-        "50",
-    ]);
+    live.start_tmux();
     live.start_daemon();
     let cli_config = live.sandbox.path("config/opencode/cli.json");
     let saved_config = "{\"animations\":false,\"session\":{\"sidebar\":\"show\"}}\n";

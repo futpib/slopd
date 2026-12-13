@@ -4,8 +4,8 @@ use crate::opencode::OpencodeClient;
 use serde_json::{Value, json};
 use std::{collections::HashMap, path::Path, process::Stdio, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    process::Command,
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStderr, Command},
 };
 
 pub async fn detect(
@@ -184,6 +184,59 @@ fn cli_config(content: Option<&str>) -> Result<String, String> {
     serde_json::to_string(config).map_err(|e| e.to_string())
 }
 
+// Keep diagnostics visible in the pane. A SQLite error can straddle reads,
+// and the server can write more than a pipe buffer before announcing its URL.
+async fn forward_server_errors(mut source: ChildStderr) -> bool {
+    const LOCKED: &[u8] = b"database is locked";
+    let mut output = tokio::io::stderr();
+    let mut buffer = [0; 4096];
+    let mut kept = 0;
+    while let Ok(n) = source.read(&mut buffer[kept..]).await {
+        if n == 0 {
+            break;
+        }
+        let end = kept + n;
+        let _ = output.write_all(&buffer[kept..end]).await;
+        if buffer[..end].windows(LOCKED.len()).any(|w| w == LOCKED) {
+            let _ = tokio::io::copy(&mut source, &mut output).await;
+            return true;
+        }
+        kept = end.min(LOCKED.len() - 1);
+        buffer.copy_within(end - kept..end, 0);
+    }
+    false
+}
+
+// Concurrent OpenCode servers can race during SQLite WAL recovery, before
+// OpenCode sets its busy timeout. Retry only a confirmed pre-handshake lock.
+async fn start_server(command: &mut Command, url: &str) -> Result<Child, String> {
+    let mut delays = [250, 500, 1000, 2000].into_iter();
+    loop {
+        let mut server = command.spawn().map_err(|e| e.to_string())?;
+        let errors = tokio::spawn(forward_server_errors(server.stderr.take().unwrap()));
+        let mut lines = BufReader::new(server.stdout.take().unwrap()).lines();
+        if let Some(ready) = lines.next_line().await.map_err(|e| e.to_string())? {
+            let ready: Value = serde_json::from_str(&ready)
+                .map_err(|e| format!("invalid server readiness: {e}"))?;
+            if ready["url"].as_str() != Some(url) {
+                return Err("unexpected private server address".into());
+            }
+            tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+            return Ok(server);
+        }
+        let status = server.wait().await.map_err(|e| e.to_string())?;
+        let locked = errors.await.unwrap_or(false);
+        let Some(delay) = delays
+            .next()
+            .filter(|_| locked && status.code().is_some_and(|code| code != 0))
+        else {
+            return Err(format!("private server exited before readiness ({status})"));
+        };
+        eprintln!("OpenCode 2: database is locked, retrying startup in {delay}ms");
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+}
+
 /// A pipe leases the server to this process. Even SIGKILL or a tmux-server crash
 /// closes the pipe, so the private server cannot survive its pane owner.
 pub async fn run(
@@ -196,7 +249,8 @@ pub async fn run(
     let token = std::env::var("SLOPD_OPENCODE_TOKEN").map_err(|e| e.to_string())?;
     let program = command.first().ok_or("missing OpenCode executable")?;
     let cli_config = cli_config(std::env::var("OPENCODE_CLI_CONFIG_CONTENT").ok().as_deref())?;
-    let mut server = Command::new(program)
+    let mut command_line = Command::new(program);
+    command_line
         .args(server_args)
         .args([
             "serve",
@@ -210,37 +264,30 @@ pub async fn run(
         .env("OPENCODE_PASSWORD", &token)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let lease = server.stdin.take();
-    let mut lines = BufReader::new(server.stdout.take().ok_or("missing server stdout")?).lines();
-    let ready = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
-        .await
-        .map_err(|_| "private server startup timed out")?
-        .map_err(|e| e.to_string())?
-        .ok_or("private server exited before readiness")?;
-    let ready: Value = serde_json::from_str(&ready)
-        .map_err(|e| format!("invalid server readiness: {e}: {ready}"))?;
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     let url = format!("http://127.0.0.1:{port}");
-    if ready["url"].as_str() != Some(&url) {
-        return Err(format!("unexpected private server address: {ready}"));
-    }
-    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+    let mut server = tokio::time::timeout(
+        Duration::from_secs(30),
+        start_server(&mut command_line, &url),
+    )
+    .await
+    .map_err(|_| "private server startup timed out")??;
+    let lease = server.stdin.take();
     let mut client = OpencodeClient::new(port, Some(token.clone()));
     client.v2 = true;
-    if !create_session {
+    if create_session {
+        client
+            .create_v2_session(
+                session,
+                &std::env::current_dir()
+                    .map_err(|e| e.to_string())?
+                    .to_string_lossy(),
+            )
+            .await?;
+    } else {
         client.wait_v2_session(session).await?;
     }
-    client
-        .create_v2_session(
-            session,
-            &std::env::current_dir()
-                .map_err(|e| e.to_string())?
-                .to_string_lossy(),
-        )
-        .await?;
     let mut tui = Command::new(program)
         .args(&command[1..])
         .args(["--server", &url, "--session", session])

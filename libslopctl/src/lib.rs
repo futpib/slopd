@@ -899,7 +899,16 @@ impl<R: tokio::io::AsyncRead + Unpin + Send + 'static, W: tokio::io::AsyncWrite 
         &mut self,
         body: libslop::RequestBody,
     ) -> Result<libslop::ResponseBody, Error> {
-        let timeout = Self::request_timeout();
+        // These operations can queue behind automatic recovery. Restore
+        // and revive then wait for their own resumed panes to start.
+        let timeout = Self::request_timeout()
+            + match &body {
+                libslop::RequestBody::Backup => libslop::RESTORE_READY_TIMEOUT,
+                libslop::RequestBody::Restore { .. } | libslop::RequestBody::Revive { .. } => {
+                    libslop::RESTORE_READY_TIMEOUT * 2
+                }
+                _ => std::time::Duration::ZERO,
+            };
         self.request_with_timeout(body, timeout).await
     }
 

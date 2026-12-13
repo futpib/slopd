@@ -18893,6 +18893,189 @@ fn run_backend_flag_overrides_to_opencode_without_an_account() {
     kill_slopd(slopd);
 }
 
+fn set_mock_opencode_env(env: &TestEnv, key: &str, value: &str) {
+    assert!(
+        env.tmux
+            .tmux()
+            .args(["set-environment", "-g", key, value])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+fn opencode_reboot_fixture() -> (TestEnv, tempfile::TempDir, String) {
+    let (env, home) = backup_env("[backup]\nauto_restore = true").expect("tmux required");
+    build_bin("mock_opencode");
+    env.append_config(&format!(
+        "\n[accounts.oc]\nbackend = \"opencode\"\nexecutable = [{:?}, \"--mock-v2\"]\n",
+        cargo_bin("mock_opencode").to_str().unwrap(),
+    ));
+    let daemon = env.spawn_slopd();
+    run_and_wait(&env);
+    let run = env.slopctl_raw(&["run", "--account", "oc", "--tag", "saved"]);
+    assert!(run.status.success(), "{run:?}");
+    sigint_child(daemon);
+    let saved = latest_lifecycle_checkpoint(&env);
+    assert_eq!(saved.len(), 2);
+    let session = saved
+        .into_iter()
+        .find(|p| p.backend == libslop::Backend::Opencode)
+        .unwrap()
+        .session_id
+        .unwrap();
+    reboot_tmux(&env);
+    (env, home, session)
+}
+
+#[test]
+fn opencode_reboot_retries_locked_database_before_resolving_checkpoint() {
+    let (env, home, session) = opencode_reboot_fixture();
+    let lock = home.path().join("startup.lock");
+    let log = home.path().join("launches.jsonl");
+    std::fs::write(&lock, "").unwrap();
+    set_mock_opencode_env(&env, "MOCK_OPENCODE_LOCK_ONCE", lock.to_str().unwrap());
+    set_mock_opencode_env(&env, "MOCK_OPENCODE_LAUNCH_LOG", log.to_str().unwrap());
+    set_mock_opencode_env(&env, "MOCK_OPENCODE_SAVED_SESSION", &session);
+    let daemon = env.spawn_slopd();
+    let journal = latest_lifecycle_journal(&env);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let events = std::fs::read_to_string(&journal).unwrap();
+        if let Some((before, _)) = events.split_once("restore_resolved") {
+            assert!(before.contains("\"event\":\"checkpoint\""), "{events}");
+            assert_eq!(checkpoint_from_journal(&journal).len(), 2);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "restore never completed: {events}"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let launches = std::fs::read_to_string(&log).unwrap_or_default();
+    assert_eq!(launches.matches("\"server\"").count(), 2, "{launches}");
+    assert_eq!(launches.matches("\"tui\"").count(), 1, "{launches}");
+    let rows: Vec<libslop::PaneInfo> =
+        serde_json::from_slice(&env.slopctl(&["ps", "--json"]).stdout).unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let restored = rows
+        .iter()
+        .find(|p| p.session_id.as_ref() == Some(&session))
+        .unwrap();
+    assert_eq!(restored.detailed_state, libslop::PaneDetailedState::Ready);
+    assert_eq!(restored.tags, ["saved"]);
+    assert_eq!(count_panes_with_session(&env, MOCK_SID), 1);
+    assert!(
+        env.slopctl(&["send", &restored.pane_id, "after reboot"])
+            .status
+            .success()
+    );
+    sigint_child(daemon);
+    assert_eq!(latest_lifecycle_checkpoint(&env).len(), 2);
+}
+
+fn wait_for_partial_restore(env: &TestEnv, session: &str) {
+    let journal = latest_lifecycle_journal(env);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let events = std::fs::read_to_string(&journal).unwrap();
+        assert!(
+            !events.contains("restore_resolved"),
+            "lost failed session: {events}"
+        );
+        let status = String::from_utf8(env.slopctl(&["status"]).stdout).unwrap();
+        if status.contains("pending_restore: 1 pane") && count_panes_with_session(env, session) == 0
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing pending restore: {events}"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert_eq!(count_panes_with_session(env, MOCK_SID), 1);
+    assert!(checkpoint_from_journal(&journal).is_empty());
+}
+
+#[test]
+fn opencode_reboot_keeps_failed_session_pending_through_manual_retry() {
+    let (env, _home, session) = opencode_reboot_fixture();
+    // The private server starts but its database cannot supply this conversation.
+    let daemon = env.spawn_slopd_with_envs(&[("SLOPD_TEST_BACKUP_INTERVAL_MS", "50")]);
+    let status = || String::from_utf8(env.slopctl(&["status"]).stdout).unwrap();
+    let journal = latest_lifecycle_journal(&env);
+    wait_for_partial_restore(&env, &session);
+    let retry = env.slopctl(&["restore"]);
+    assert!(!retry.status.success(), "false success: {retry:?}");
+    assert!(status().contains("pending_restore: 1 pane"));
+    assert!(
+        !std::fs::read_to_string(&journal)
+            .unwrap()
+            .contains("restore_resolved")
+    );
+    set_mock_opencode_env(&env, "MOCK_OPENCODE_SAVED_SESSION", &session);
+    // Restore needs the server's startup budget in addition to the ordinary
+    // RPC timeout, even when the latter is shorter than the driver's poll.
+    let retry = env.slopctl_raw_envs(&["restore"], &[("SLOPCTL_TEST_REQUEST_TIMEOUT_MS", "50")]);
+    assert!(retry.status.success(), "{retry:?}");
+    assert!(String::from_utf8_lossy(&retry.stdout).contains("restored 1"));
+    assert_eq!(count_panes_with_session(&env, &session), 1);
+    assert_eq!(count_panes_with_session(&env, MOCK_SID), 1);
+    assert!(!status().contains("pending_restore"));
+    sigint_child(daemon);
+    assert_eq!(latest_lifecycle_checkpoint(&env).len(), 2);
+}
+
+#[test]
+fn opencode_reboot_can_finish_with_revive_after_a_second_restart() {
+    let (env, _home, session) = opencode_reboot_fixture();
+    let daemon = env.spawn_slopd();
+    wait_for_partial_restore(&env, &session);
+    let graves = || -> Vec<libslop::GraveEntry> {
+        serde_json::from_slice(&env.slopctl(&["graveyard", "--boot", "0", "--json"]).stdout)
+            .unwrap()
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let grave = loop {
+        if let Some(grave) = graves()
+            .into_iter()
+            .find(|g| g.pane.session_id.as_ref() == Some(&session))
+        {
+            break grave;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing grave for failed session"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(grave.pane.tags, ["saved"]);
+    let revive = || env.slopctl(&["revive", &grave.grave_id]);
+    assert!(!revive().status.success());
+    assert!(graves().iter().all(|g| g.revived_as.is_none()));
+    sigint_child(daemon);
+    assert!(latest_lifecycle_checkpoint(&env).is_empty());
+
+    let daemon = env.spawn_slopd();
+    wait_for_partial_restore(&env, &session);
+    set_mock_opencode_env(&env, "MOCK_OPENCODE_SAVED_SESSION", &session);
+    let revived = revive();
+    assert!(revived.status.success(), "{revived:?}");
+    let id = String::from_utf8(revived.stdout).unwrap();
+    let entry = graves()
+        .into_iter()
+        .find(|g| g.grave_id == grave.grave_id)
+        .unwrap();
+    assert_eq!(entry.revived_as.as_deref(), Some(id.trim()));
+    assert_eq!(count_panes_with_session(&env, &session), 1);
+    assert_eq!(count_panes_with_session(&env, MOCK_SID), 1);
+    assert!(!String::from_utf8_lossy(&env.slopctl(&["status"]).stdout).contains("pending_restore"));
+    assert_eq!(latest_lifecycle_checkpoint(&env).len(), 2);
+    sigint_child(daemon);
+}
+
 #[test]
 fn opencode_pane_restores_across_reboot() {
     // A pane created via `--backend opencode` is backed up with backend=opencode,
