@@ -2249,51 +2249,60 @@ async fn transcript_needs_reopen(
     }
 }
 
-/// Read the last `n` JSON records from a transcript JSONL file.
-/// Returns `(records, file_len)` where each record is `(byte_offset, parsed_json)`,
-/// ordered oldest-first, and `file_len` is the file size at read time.
-async fn read_raw_transcript_tail(
+/// Read recent records without parsing a whole rollout on daemon startup
+/// or on the first transcript request after restore. Cursors are byte offsets
+/// of line starts. Read forward within each range so a line spanning several
+/// ranges is decoded exactly once, in the range where it starts.
+async fn read_transcript_window<T>(
     path: &std::path::Path,
-    n: u64,
-) -> std::io::Result<(Vec<(u64, serde_json::Value)>, u64)> {
-    use tokio::io::AsyncBufReadExt;
+    before: Option<u64>,
+    limit: u64,
+    decode: impl Fn(u64, serde_json::Value) -> Option<T>,
+) -> std::io::Result<(Vec<T>, u64)> {
+    use tokio::io::{AsyncBufReadExt, AsyncSeekExt};
 
     let file = tokio::fs::File::open(path).await?;
     let file_len = file.metadata().await?.len();
-    if n == 0 {
-        return Ok((Vec::new(), file_len));
-    }
-    let mut reader = tokio::io::BufReader::new(file);
-    let mut line = String::new();
-    let mut byte_pos: u64 = 0;
-    let n = n as usize;
-
-    // Sliding window: keep only the last N valid records.
-    let mut window = std::collections::VecDeque::with_capacity(n + 1);
-
-    loop {
-        line.clear();
-        match reader.read_line(&mut line).await? {
-            0 => break,
-            bytes_read => {
-                let line_start = byte_pos;
-                byte_pos += bytes_read as u64;
-
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Ok(record) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                    if window.len() == n {
-                        window.pop_front();
-                    }
-                    window.push_back((line_start, record));
-                }
-            }
+    let mut reader = tokio::io::BufReader::with_capacity(64 * 1024, file);
+    let mut end = before.unwrap_or(file_len).min(file_len);
+    let mut span = 64 * 1024;
+    let mut result = Vec::new();
+    let mut line = Vec::new();
+    while end > 0 && (result.len() as u64) < limit {
+        let start = end.saturating_sub(span);
+        // Include the preceding byte to keep a record starting exactly on
+        // the boundary. Otherwise discard the fragment of the previous line.
+        let mut pos = reader
+            .seek(std::io::SeekFrom::Start(start.saturating_sub(1)))
+            .await?;
+        if start > 0 {
+            line.clear();
+            pos += reader.read_until(b'\n', &mut line).await? as u64;
         }
+        let remaining = limit - result.len() as u64;
+        let mut recent = std::collections::VecDeque::new();
+        while pos < end {
+            line.clear();
+            let n = reader.read_until(b'\n', &mut line).await?;
+            if n == 0 {
+                break;
+            }
+            if let Ok(record) = serde_json::from_slice(&line)
+                && let Some(item) = decode(pos, record)
+            {
+                if recent.len() as u64 == remaining {
+                    recent.pop_front();
+                }
+                recent.push_back(item);
+            }
+            pos += n as u64;
+        }
+        result.extend(recent.into_iter().rev());
+        end = start;
+        span = span.saturating_mul(2);
     }
-
-    Ok((window.into(), file_len))
+    result.reverse();
+    Ok((result, file_len))
 }
 
 fn decode_transcript_record(
@@ -2349,31 +2358,10 @@ async fn read_transcript_tail(
             .collect();
         return Ok((decoded, file_len));
     }
-    use tokio::io::AsyncBufReadExt;
-
-    let file = tokio::fs::File::open(path).await?;
-    let file_len = file.metadata().await?.len();
-    if n == 0 {
-        return Ok((Vec::new(), file_len));
-    }
-    let mut reader = tokio::io::BufReader::new(file);
-    let mut line = String::new();
-    let mut byte_pos = 0_u64;
-    let mut window = std::collections::VecDeque::with_capacity(n as usize + 1);
-    while reader.read_line(&mut line).await? != 0 {
-        let line_start = byte_pos;
-        byte_pos += line.len() as u64;
-        if let Ok(raw) = serde_json::from_str::<serde_json::Value>(line.trim())
-            && let Some((event_type, payload)) = decode_transcript_record(backend, &raw)
-        {
-            if window.len() == n as usize {
-                window.pop_front();
-            }
-            window.push_back((line_start, event_type, payload));
-        }
-        line.clear();
-    }
-    Ok((window.into(), file_len))
+    read_transcript_window(path, None, n, |offset, raw| {
+        decode_transcript_record(backend, &raw).map(|(kind, data)| (offset, kind, data))
+    })
+    .await
 }
 
 /// Read up to `limit` public transcript records that start
@@ -2416,49 +2404,16 @@ async fn read_transcript_before(
             .collect();
         return Ok((decoded, at_beginning));
     }
-    use tokio::io::AsyncBufReadExt;
-
-    let file = tokio::fs::File::open(path).await?;
-    if limit == 0 {
-        return Ok((Vec::new(), before_offset == 0));
-    }
-    let mut reader = tokio::io::BufReader::new(file);
-    let mut line = String::new();
-    let mut byte_pos: u64 = 0;
-    let limit = limit as usize;
-
-    let mut window = std::collections::VecDeque::with_capacity(limit + 1);
-
-    loop {
-        line.clear();
-        match reader.read_line(&mut line).await? {
-            0 => break,
-            bytes_read => {
-                let line_start = byte_pos;
-                byte_pos += bytes_read as u64;
-
-                if line_start >= before_offset {
-                    break;
-                }
-
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Ok(record) = serde_json::from_str::<serde_json::Value>(trimmed)
-                    && let Some((event_type, payload)) = decode_transcript_record(backend, &record)
-                {
-                    if window.len() == limit {
-                        window.pop_front();
-                    }
-                    window.push_back((line_start, event_type, payload));
-                }
-            }
-        }
-    }
-
-    let at_beginning = window.front().is_none_or(|(offset, _, _)| *offset == 0);
-    Ok((window.into(), at_beginning))
+    let (window, _) = read_transcript_window(path, Some(before_offset), limit, |offset, raw| {
+        decode_transcript_record(backend, &raw).map(|(kind, data)| (offset, kind, data))
+    })
+    .await?;
+    let at_beginning = if limit == 0 {
+        before_offset == 0
+    } else {
+        window.first().is_none_or(|(offset, _, _)| *offset == 0)
+    };
+    Ok((window, at_beginning))
 }
 
 /// Map of tmux pane ID → per-pane shared state.
@@ -2833,7 +2788,9 @@ async fn recover_state_from_transcript(
         return None;
     }
     let path = std::path::Path::new(transcript_path);
-    let (records, _) = read_raw_transcript_tail(path, 100).await.ok()?;
+    let (records, _) = read_transcript_window(path, None, 100, |_, raw| Some(raw))
+        .await
+        .ok()?;
     if records.is_empty() {
         return None;
     }
@@ -2841,7 +2798,7 @@ async fn recover_state_from_transcript(
     // Replay records through the reducer starting from BootingUp.
     let mut state = libslop::PaneDetailedState::BootingUp;
     let mut recovered = false;
-    for (_offset, record) in &records {
+    for record in &records {
         let record_type = record
             .get("type")
             .and_then(|v| v.as_str())
@@ -9402,6 +9359,52 @@ mod tests {
             "SessionStart",
             &new_top_level,
         ));
+    }
+
+    #[tokio::test]
+    async fn transcript_window_stops_at_a_complete_page_and_keeps_byte_cursors() {
+        let dir = libsloptest::tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let mut data = String::from("1\n");
+        data.push_str(&format!("\"{}\"\n", "λ".repeat(130_000)));
+        let boundary = data.len() as u64;
+        data.push_str("2\n");
+        data.push_str(&" ".repeat(64 * 1024 - 4));
+        data.push('\n');
+        let last = data.len() as u64;
+        data.push('3');
+        std::fs::write(&path, &data).unwrap();
+
+        // The first matching record starts exactly at the 64 KiB boundary.
+        let (recent, len) = read_transcript_window(&path, None, 2, |pos, value| {
+            assert!(pos >= boundary, "decoded older history unnecessarily");
+            Some((pos, value.as_u64()?))
+        })
+        .await
+        .unwrap();
+        assert_eq!(len, data.len() as u64);
+        assert_eq!(recent, [(boundary, 2), (last, 3)]);
+
+        // A filtered record spans multiple ranges. A cursor inside a line
+        // includes that line, while a cursor at its start excludes it.
+        for (before, expected) in [
+            (0, vec![]),
+            (boundary, vec![(0, 1)]),
+            (boundary + 1, vec![(0, 1), (boundary, 2)]),
+            (last, vec![(0, 1), (boundary, 2)]),
+            (u64::MAX, vec![(0, 1), (boundary, 2), (last, 3)]),
+        ] {
+            let (page, _) = read_transcript_window(&path, Some(before), 10, |pos, value| {
+                Some((pos, value.as_u64()?))
+            })
+            .await
+            .unwrap();
+            assert_eq!(page, expected);
+        }
+        let (all, _) = read_transcript_window(&path, None, 4, |pos, _| Some(pos))
+            .await
+            .unwrap();
+        assert_eq!(all, [0, 2, boundary, last]);
     }
 
     #[tokio::test]
