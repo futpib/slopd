@@ -1836,19 +1836,57 @@ fn extract_sse_data(block: &str) -> Option<String> {
     }
 }
 
-/// Tail a transcript .jsonl file, broadcasting each new JSON record as an event.
-/// Reads from `offset` (the byte position after any content that existed before
-/// we started watching) and polls for new data until cancelled.
-async fn tail_transcript(
+struct TranscriptTail {
     path: std::path::PathBuf,
+    offset: u64,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+fn start_transcript_tail(
+    config: &Arc<libslop::SlopdConfig>,
+    panes: &PaneMap,
+    event_tx: &EventTx,
+    pane_id: &str,
+    state: &Arc<PaneState>,
+    path: &str,
+    offset: u64,
+) {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    {
+        let mut previous = state.transcript_cancel.lock().unwrap();
+        previous.cancel();
+        *previous = cancel.clone();
+    }
+    *state.transcript_path.lock().unwrap() = Some(path.to_string());
+    tokio::spawn(tail_transcript(
+        TranscriptTail {
+            path: path.into(),
+            offset,
+            cancel,
+        },
+        pane_id.to_string(),
+        state.clone(),
+        config.clone(),
+        panes.clone(),
+        event_tx.clone(),
+    ));
+}
+
+/// Tail a transcript .jsonl file, broadcasting each new record as an event.
+async fn tail_transcript(
+    tail: TranscriptTail,
     pane_id: String,
     pane_state: Arc<PaneState>,
     config: Arc<libslop::SlopdConfig>,
     panes: PaneMap,
     event_tx: EventTx,
-    cancel: tokio_util::sync::CancellationToken,
 ) {
-    use tokio::io::AsyncBufReadExt;
+    use tokio::io::{AsyncBufReadExt, AsyncSeekExt};
+    let TranscriptTail {
+        path,
+        offset,
+        cancel,
+    } = tail;
 
     let poll_interval = {
         #[cfg(feature = "testing")]
@@ -1889,8 +1927,14 @@ async fn tail_transcript(
         .map(|metadata| metadata.len())
         .unwrap_or(0);
     let mut reader = tokio::io::BufReader::new(file);
+    let mut byte_pos = offset.min(live_boundary);
+    if byte_pos != 0
+        && let Err(error) = reader.seek(std::io::SeekFrom::Start(byte_pos)).await
+    {
+        warn!("failed to seek transcript {}: {error}", path.display());
+        return;
+    }
     let mut line = String::new();
-    let mut byte_pos: u64 = 0;
     let mut grok_event_ids = std::collections::HashSet::new();
     let mut grok_event_order = std::collections::VecDeque::new();
 
@@ -2743,18 +2787,15 @@ async fn load_managed_panes(
         // Start the transcript tailer if we have a path.
         if let Some(transcript_path) = transcript_path {
             let state = panes.get_or_insert(pane_id);
-            let new_cancel = tokio_util::sync::CancellationToken::new();
-            *state.transcript_cancel.lock().unwrap() = new_cancel.clone();
-            *state.transcript_path.lock().unwrap() = Some(transcript_path.clone());
-            tokio::spawn(tail_transcript(
-                std::path::PathBuf::from(transcript_path),
-                pane_id.to_string(),
-                state.clone(),
-                config.clone(),
-                panes.clone(),
-                event_tx.clone(),
-                new_cancel,
-            ));
+            start_transcript_tail(
+                config,
+                panes,
+                event_tx,
+                pane_id,
+                &state,
+                &transcript_path,
+                0,
+            );
         }
 
         if let Err(error) = backend_lifecycle(recovered_backend)
@@ -5872,7 +5913,8 @@ async fn restore_panes(
         .await;
         // A backend may die before the first checkpoint. Preserve its
         // recovery identity for the graveyard even in that window.
-        *panes.get_or_insert(&new_id).identity.lock().unwrap() = PaneIdentity {
+        let state = panes.get_or_insert(&new_id);
+        *state.identity.lock().unwrap() = PaneIdentity {
             backend: resolved.backend,
             account: Some(resolved.name.clone()),
             session_id: Some(session_id.clone()),
@@ -5882,6 +5924,25 @@ async fn restore_panes(
             created_at: Some(created_at),
             title: p.pane_title.clone(),
         };
+        // Codex may defer SessionStart until the next prompt. Expose the
+        // saved history immediately, without replaying pre-reboot events
+        // into the fresh TUI. A later hook can still replace the binding.
+        if resolved.backend == libslop::Backend::Codex
+            && let Some(path) = transcript_path.as_deref()
+            && let Some(offset) = codex::resume_offset(path, session_id)
+        {
+            if let Err(error) = tmux_set_pane_option(
+                config,
+                &new_id,
+                libslop::TmuxOption::SlopdTranscriptPath.as_str(),
+                path,
+            )
+            .await
+            {
+                warn!("failed to restore transcript path on {new_id}: {error}");
+            }
+            start_transcript_tail(config, panes, event_tx, &new_id, &state, path, offset);
+        }
         managed_panes.insert(new_id.clone());
         // Wake any hook handler that arrived before the insert (the resumed pane
         // fires SessionStart as soon as the window opens).
@@ -6541,23 +6602,15 @@ async fn handle_request(
                             pane, e
                         );
                     }
-                    // Cancel any previous tailer and swap in a fresh token.
-                    let new_cancel = tokio_util::sync::CancellationToken::new();
-                    {
-                        let mut cancel_guard = state.transcript_cancel.lock().unwrap();
-                        cancel_guard.cancel();
-                        *cancel_guard = new_cancel.clone();
-                    }
-                    *state.transcript_path.lock().unwrap() = Some(transcript_path.to_string());
-                    tokio::spawn(tail_transcript(
-                        std::path::PathBuf::from(transcript_path),
-                        pane.to_string(),
-                        state.clone(),
-                        config.clone(),
-                        panes.clone(),
-                        event_tx.clone(),
-                        new_cancel,
-                    ));
+                    start_transcript_tail(
+                        config,
+                        panes,
+                        event_tx,
+                        pane,
+                        &state,
+                        transcript_path,
+                        0,
+                    );
                 }
             }
 
@@ -9352,6 +9405,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resumed_codex_tail_starts_after_the_saved_history() {
+        let dir = libsloptest::tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let message = |text: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "response_item",
+                    "payload": {"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}
+                })
+            )
+        };
+        let old = message("old turn");
+        let offset = old.len() as u64;
+        std::fs::write(&path, old + &message("first new turn")).unwrap();
+        let panes = PaneMap::new();
+        let state = panes.get_or_insert("%0");
+        state.set_runtime(PaneRuntime::Codex(CodexState));
+        let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn(tail_transcript(
+            TranscriptTail {
+                path,
+                offset,
+                cancel: cancel.clone(),
+            },
+            "%0".to_string(),
+            state,
+            Arc::new(libslop::SlopdConfig::default()),
+            panes,
+            Arc::new(tx),
+        ));
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        cancel.cancel();
+        task.await.unwrap();
+        assert_eq!(event.cursor, Some(offset));
+        assert!(event.payload.to_string().contains("first new turn"));
+    }
+
+    #[tokio::test]
     async fn historical_codex_records_cannot_cancel_a_live_retry() {
         let dir = libsloptest::tempfile::tempdir().unwrap();
         let path = dir.path().join("history.jsonl");
@@ -9378,13 +9474,16 @@ mod tests {
         let mut config = libslop::SlopdConfig::default();
         config.tmux.socket = Some(dir.path().join("nonexistent.sock"));
         let task = tokio::spawn(tail_transcript(
-            path,
+            TranscriptTail {
+                path,
+                offset: 0,
+                cancel: cancel.clone(),
+            },
             "%0".to_string(),
             state.clone(),
             Arc::new(config),
             panes,
             Arc::new(tx),
-            cancel.clone(),
         ));
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
@@ -9431,13 +9530,16 @@ mod tests {
         let mut config = libslop::SlopdConfig::default();
         config.tmux.socket = Some(dir.path().join("nonexistent.sock"));
         let task = tokio::spawn(tail_transcript(
-            path,
+            TranscriptTail {
+                path,
+                offset: 0,
+                cancel: cancel.clone(),
+            },
             "%0".to_string(),
             state.clone(),
             Arc::new(config),
             panes,
             Arc::new(tx),
-            cancel.clone(),
         ));
         tokio::task::yield_now().await;
         cancel.cancel();

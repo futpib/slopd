@@ -1385,6 +1385,10 @@ executable = ["codex", "--dangerously-bypass-approvals-and-sandbox"]
 
 slopd passes configured executable arguments to every standalone launch,
 including the fork API helper and backup restore via `codex resume`.
+When restoring a saved session, slopd checks the thread ID in the saved
+rollout's `session_meta` record. If it matches, `slopctl transcript` can read
+the history before the first new prompt. The live event stream starts at the
+end of the saved file so earlier turns stay in the history.
 
 `send` always types into the visible Codex TUI in tmux, so both new prompts and
 in-flight steering follow the same UI path as a person at the terminal.

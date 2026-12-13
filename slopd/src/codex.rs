@@ -8,6 +8,21 @@ use serde_json::{Value, json};
 
 pub type TranscriptRecord = (String, Value);
 
+/// A saved path may point at a different thread, including a child rollout.
+/// Only bind a resumed pane to a file whose header identifies that session.
+pub fn resume_offset(path: &str, session_id: &str) -> Option<u64> {
+    use std::io::{BufRead, BufReader, Read};
+    let file = std::fs::File::open(path).ok()?;
+    let end = file.metadata().ok()?.len();
+    let first = BufReader::new(file)
+        .take(4 * 1024 * 1024)
+        .lines()
+        .next()?
+        .ok()?;
+    let meta: Value = serde_json::from_str(&first).ok()?;
+    (meta["type"] == "session_meta" && meta["payload"]["id"] == session_id).then_some(end)
+}
+
 /// Create a durable fork through Codex's public app-server protocol, then close
 /// the helper before the standalone TUI takes ownership with `codex resume`.
 /// No turn is started and no shared daemon is needed.
@@ -418,6 +433,20 @@ pub fn prompt_submitted(record: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_offset_requires_the_main_rollout_identity() {
+        let dir = libsloptest::tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let path = path.to_str().unwrap();
+        assert_eq!(resume_offset(path, "main"), None);
+        let contents = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"main\"}}\n{}\n";
+        std::fs::write(path, contents).unwrap();
+        assert_eq!(resume_offset(path, "main"), Some(contents.len() as u64));
+        assert_eq!(resume_offset(path, "child"), None);
+        std::fs::write(path, "invalid\n").unwrap();
+        assert_eq!(resume_offset(path, "main"), None);
+    }
 
     #[test]
     fn normalizes_messages_without_exposing_instructions() {

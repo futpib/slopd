@@ -17842,6 +17842,23 @@ fn fresh_codex_is_ready_before_lazy_session_start_and_interrupt_does_not_exit() 
         Some(pane_id.as_str()),
         "partial restore must preserve a parent that is already live"
     );
+    let expected_path = codex_home
+        .path()
+        .join(format!("sessions/rollout-{fork_session}.jsonl"));
+    assert_eq!(restored.transcript_path.as_deref(), expected_path.to_str());
+    let history = env.slopctl(&["transcript", &restored.pane_id, "--limit", "10"]);
+    assert!(history.status.success());
+    assert!(
+        String::from_utf8_lossy(&history.stdout).contains("forked first prompt"),
+        "restored Codex history should be readable before any new input"
+    );
+    assert!(env.slopctl(&["backup"]).status.success());
+    let saved = latest_lifecycle_checkpoint(&env);
+    let fork = saved
+        .iter()
+        .find(|pane| pane.session_id.as_ref() == Some(&fork_session))
+        .unwrap();
+    assert_eq!(fork.transcript_path, restored.transcript_path);
     assert!(
         env.slopctl(&["send", &restored.pane_id, "restored first prompt"])
             .status
