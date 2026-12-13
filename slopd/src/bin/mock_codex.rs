@@ -393,6 +393,7 @@ fn main() {
     let mut quota_failures_remaining = 0;
     let mut busy_after_quota = false;
     println!("mock Codex session: {session_id}");
+    println!("\r› ");
     loop {
         match stdin.read(&mut byte) {
             Ok(0) | Err(_) => break,

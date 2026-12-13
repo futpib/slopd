@@ -663,7 +663,10 @@ live panes from tmux and does not duplicate them. `slopctl restore` performs
 the same operation on demand and reuses sessions that are already running.
 
 slopd checks that the resumed panes are live, bound to the saved sessions, and
-past startup before it marks the restore complete. For OpenCode 2 this includes
+past startup before it marks the restore complete. For Codex it waits for
+the input prompt to finish loading. If workspace routing discovery times out
+during startup, slopd retries the same command in the same pane up to four
+times within the restore deadline. For OpenCode 2 this includes
 waiting for the private server to find the conversation and the TUI to open.
 If another process holds the SQLite database lock during startup, slopd retries
 the server up to four times within the original 30-second startup deadline.

@@ -82,6 +82,24 @@ fn tmux(config: &libslop::SlopdConfig) -> tokio::process::Command {
     cmd
 }
 
+fn raw_terminal(path: &str) -> bool {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    let mut term = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: the fd stays open; tcgetattr initializes term on success.
+    unsafe {
+        libc::tcgetattr(file.as_raw_fd(), term.as_mut_ptr()) == 0
+            && term.assume_init().c_lflag & libc::ICANON == 0
+    }
+}
+
 const TMUX_SERVER_BOOT_OPTION: &str = "@slopd_server_boot_id";
 
 /// Resolve the current tmux session incarnation. The server UUID is installed
@@ -1031,6 +1049,9 @@ struct PaneState {
     /// so the visible TUI becomes the leader's session driver first.
     session_started: std::sync::atomic::AtomicBool,
     session_started_notify: Notify,
+    /// While Codex is opening a saved thread, its startup watcher owns
+    /// transient exits. Reconciliation must leave the tmux pane in place.
+    codex_resuming: std::sync::atomic::AtomicBool,
     /// Cached detailed state, kept in sync by set_pane_detailed_state.
     detailed_state: std::sync::Mutex<libslop::PaneDetailedState>,
     /// Cancels the transcript tail task when the pane is killed or the tailer is restarted.
@@ -1084,6 +1105,7 @@ impl PaneState {
             session_bound: Notify::new(),
             session_started: std::sync::atomic::AtomicBool::new(false),
             session_started_notify: Notify::new(),
+            codex_resuming: std::sync::atomic::AtomicBool::new(false),
             detailed_state: std::sync::Mutex::new(libslop::PaneDetailedState::BootingUp),
             transcript_cancel: std::sync::Mutex::new(tokio_util::sync::CancellationToken::new()),
             transcript_path: std::sync::Mutex::new(None),
@@ -3511,6 +3533,22 @@ async fn handle_dead_pane(
     pane_id: &str,
     exit_status: Option<i64>,
 ) {
+    if let Some(state) = panes.get(pane_id)
+        && state.runtime().backend() == libslop::Backend::Codex
+    {
+        // A retry may have succeeded since the reconciler listed this pane.
+        if state
+            .codex_resuming
+            .load(std::sync::atomic::Ordering::Acquire)
+            || !tmux(config)
+                .args(["display-message", "-p", "-t", pane_id, "#{pane_dead}"])
+                .output()
+                .await
+                .is_ok_and(|out| out.stdout == b"1\n")
+        {
+            return;
+        }
+    }
     // Multiple lifecycle hooks can reconcile the same dead pane concurrently.
     // Claim it once before doing any async capture or cleanup.
     if !managed_panes.remove(pane_id) {
@@ -5095,6 +5133,17 @@ async fn spawn_pane(
     session_lock: &SessionLock,
     spec: &SpawnSpec,
 ) -> Result<String, String> {
+    spawn_pane_with_env(config, session_lock, spec)
+        .await
+        .map(|(id, _)| id)
+}
+
+/// tmux retains a dead pane's command and cwd, but drops its -e overrides.
+async fn spawn_pane_with_env(
+    config: &Arc<libslop::SlopdConfig>,
+    session_lock: &SessionLock,
+    spec: &SpawnSpec,
+) -> Result<(String, Vec<String>), String> {
     let lookup_cwd = spec
         .working_dir
         .as_deref()
@@ -5205,27 +5254,27 @@ async fn spawn_pane(
             if let Some(ref dir) = spec.working_dir {
                 cmd.args(["-c", dir]);
             }
-            cmd.args([
-                "-e",
-                &format!("XDG_RUNTIME_DIR={}", xdg_runtime_dir.display()),
-            ])
-            .args(["-e", &format!("SLOPCTL={}", config.run.slopctl)]);
+            let mut env = vec![
+                format!("XDG_RUNTIME_DIR={}", xdg_runtime_dir.display()),
+                format!("SLOPCTL={}", config.run.slopctl),
+            ];
             if let Some(ref dir) = spec.config_dir {
-                cmd.args([
-                    "-e",
-                    &format!("{}={}", spec.backend.config_dir_env_var(), dir.display()),
-                ]);
+                env.push(format!(
+                    "{}={}",
+                    spec.backend.config_dir_env_var(),
+                    dir.display()
+                ));
             }
             // Forward LLVM_PROFILE_FILE so instrumented child binaries (e.g.
             // mock_claude) write coverage data even when launched in a tmux window.
             if let Some(ref pf) = profile_file {
-                cmd.args(["-e", &format!("LLVM_PROFILE_FILE={}", pf)]);
+                env.push(format!("LLVM_PROFILE_FILE={pf}"));
             }
-            for (k, v) in &spec.extra_env {
-                cmd.args(["-e", &format!("{}={}", k, v)]);
+            for (key, value) in spec.extra_env.iter().chain(&policy_env) {
+                env.push(format!("{key}={value}"));
             }
-            for (key, value) in &policy_env {
-                cmd.args(["-e", &format!("{key}={value}")]);
+            for value in &env {
+                cmd.args(["-e", value]);
             }
             // Spawn the resolved absolute path, not the bare program name, so
             // the launch never depends on the pane's own PATH.
@@ -5266,7 +5315,7 @@ async fn spawn_pane(
             }
 
             match cmd.output().await {
-                Ok(out) if out.status.success() => Ok(pane_id),
+                Ok(out) if out.status.success() => Ok((pane_id, env)),
                 Ok(out) => {
                     let _ = tmux(config)
                         .args(["kill-pane", "-t", &pane_id])
@@ -5554,6 +5603,21 @@ impl RestoreBatch {
     ) -> Self {
         let deadline = tokio::time::Instant::now() + libslop::RESTORE_READY_TIMEOUT;
         while !self.targets.is_empty() {
+            // Take a fresh snapshot after Codex startup retries. A dead
+            // process observed mid-retry can already have a live successor.
+            if tokio::time::Instant::now() < deadline
+                && self.targets.iter().any(|t| {
+                    t.saved.backend == libslop::Backend::Codex
+                        && panes.get(&t.id).is_some_and(|state| {
+                            state
+                                .codex_resuming
+                                .load(std::sync::atomic::Ordering::Acquire)
+                        })
+                })
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
             let listing = tmux(config)
                 .args([
                     "list-panes",
@@ -5962,15 +6026,10 @@ async fn restore_panes(
             let _ = tmux_set_pane_option(config, &new_id, &opt, "1").await;
         }
 
-        // A resumed Codex or agy TUI is usable as soon as its history is
-        // rendered, but (like a fresh/forked TUI) does not fire SessionStart
-        // until the next prompt. Mark it ready now so send can cause that hook.
-        // Claude still uses SessionStart as its boot authority; OpenCode's HTTP
-        // driver owns its initial state and may already have advanced it.
-        if matches!(
-            resolved.backend,
-            libslop::Backend::Codex | libslop::Backend::Agy
-        ) {
+        // agy defers SessionStart until the next prompt. Codex also defers
+        // this hook, but can spend seconds loading account data before its
+        // composer is usable. Its resume watcher sets Ready after that.
+        if resolved.backend == libslop::Backend::Agy {
             let current = panes
                 .get_or_insert(&new_id)
                 .detailed_state

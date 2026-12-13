@@ -8,6 +8,134 @@ use serde_json::{Value, json};
 
 pub type TranscriptRecord = (String, Value);
 
+/// A local session id and a raw terminal are both available while Codex is
+/// still displaying "Resuming session…". That account lookup can time out
+/// during boot. Wait for the composer without ever submitting a test prompt.
+pub(super) fn watch_resume(context: &super::RestoreContext<'_>, id: &str, env: Vec<String>) {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let state = context.panes.get_or_insert(id);
+    state.codex_resuming.store(true, Ordering::Release);
+    let id = id.to_owned();
+    let session = context.session_id.to_owned();
+    let config = context.config.clone();
+    let panes = context.panes.clone();
+    let events = context.event_tx.clone();
+    tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + libslop::RESTORE_READY_TIMEOUT;
+        let mut retries = 0;
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            if !panes
+                .get(&id)
+                .is_some_and(|current| std::sync::Arc::ptr_eq(&state, &current))
+            {
+                break;
+            }
+            let Ok(info) = super::tmux(&config)
+                .args([
+                    "display-message",
+                    "-p",
+                    "-t",
+                    &id,
+                    "#{pane_dead} #{pane_dead_status} #{pane_tty} #{@slopd_session_id}",
+                ])
+                .output()
+                .await
+            else {
+                break;
+            };
+            if !info.status.success() {
+                break;
+            }
+            let fields = String::from_utf8_lossy(&info.stdout);
+            let mut fields = fields.trim_end().splitn(4, ' ');
+            let dead = fields.next() == Some("1");
+            let status = fields.next();
+            let tty = fields.next().unwrap_or_default();
+            let Some(bound) = fields.next() else { continue };
+            if bound != session {
+                break;
+            }
+            if !dead && !super::raw_terminal(tty) {
+                continue;
+            }
+            let mut capture = super::tmux(&config);
+            capture.args(["capture-pane", "-p", "-t", &id]);
+            if dead {
+                capture.args(["-S", "-20"]);
+            }
+            let Ok(out) = capture.output().await else {
+                break;
+            };
+            if !out.status.success() {
+                break;
+            }
+            let screen = String::from_utf8_lossy(&out.stdout);
+            if dead {
+                // Never restart a completed session, a different error, or a
+                // process the user has already interacted with.
+                if status != Some("1")
+                    || retries >= 4
+                    || *state.detailed_state.lock().unwrap()
+                        != libslop::PaneDetailedState::BootingUp
+                    || !routing_timeout(&screen)
+                {
+                    break;
+                }
+                retries += 1;
+                tracing::warn!(
+                    "backup: Codex routing timed out on {id}, retrying resume ({retries}/4)"
+                );
+                // Without -k tmux refuses to replace a process that is live.
+                let mut cmd = super::tmux(&config);
+                cmd.args(["respawn-pane", "-t", &id]);
+                for value in &env {
+                    cmd.args(["-e", value]);
+                }
+                if !cmd.output().await.is_ok_and(|out| out.status.success()) {
+                    break;
+                }
+                continue;
+            }
+            if composer_ready(&screen) {
+                super::set_pane_detailed_state(
+                    &config,
+                    &id,
+                    &libslop::PaneDetailedState::Ready,
+                    Some(&libslop::PaneDetailedState::BootingUp),
+                    &events,
+                    &panes,
+                )
+                .await;
+                break;
+            }
+        }
+        state.codex_resuming.store(false, Ordering::Release);
+    });
+}
+
+fn composer_ready(screen: &str) -> bool {
+    let mut lines = screen.lines().rev().map(str::trim);
+    lines
+        .find(|line| line.starts_with('›'))
+        .is_some_and(|prompt| !prompt.starts_with("› Error:"))
+        && !lines.any(|line| matches!(line, "Resuming session…" | "Resuming session..."))
+}
+
+fn routing_timeout(screen: &str) -> bool {
+    // tmux may wrap the diagnostic in the middle of a word.
+    let compact: String = super::dead_pane_output_tail(screen)
+        .split_whitespace()
+        .collect();
+    compact.rsplit_once("Error:").is_some_and(|(_, error)| {
+        error.starts_with(
+            "account/readfailed:account/readfailed:workspaceroutingdiscoverytimedout(code-32603)",
+        )
+    })
+}
+
 /// A saved path may point at a different thread, including a child rollout.
 /// Only bind a resumed pane to a file whose header identifies that session.
 pub fn resume_offset(path: &str, session_id: &str) -> Option<u64> {
@@ -433,6 +561,21 @@ pub fn prompt_submitted(record: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_waits_for_loading_and_ignores_an_older_routing_failure() {
+        assert!(!composer_ready(
+            "  Resuming session…\n────\n› \n ? for shortcuts"
+        ));
+        assert!(composer_ready("  open thread\n────\n› \n ? for shortcuts"));
+        let failure = "› Error: account/read failed: account/read failed: workspace routing discovery t\nimed out (code -32603)";
+        assert!(!composer_ready(failure));
+        assert!(routing_timeout(failure));
+        assert!(!routing_timeout(&format!(
+            "{failure}\nError: missing session"
+        )));
+        assert!(!routing_timeout("Error: sign in required"));
+    }
 
     #[test]
     fn resume_offset_requires_the_main_rollout_identity() {

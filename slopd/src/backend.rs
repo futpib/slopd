@@ -928,7 +928,7 @@ impl BackendLifecycle for CodexBackend {
             .as_deref()
             .and_then(transcript_launch_cwd)
             .or_else(|| context.working_dir.clone());
-        let id = spawn_pane(
+        let (id, env) = spawn_pane_with_env(
             context.config,
             context.session_lock,
             &SpawnSpec {
@@ -970,6 +970,7 @@ impl BackendLifecycle for CodexBackend {
             .panes
             .get_or_insert(&id)
             .set_runtime(PaneRuntime::Codex(CodexState));
+        codex::watch_resume(&context, &id, env);
         Ok(id)
     }
 }

@@ -18946,6 +18946,88 @@ fn opencode_reboot_fixture() -> (TestEnv, tempfile::TempDir, String) {
 }
 
 #[test]
+fn codex_reboot_waits_for_the_composer_and_retries_routing_in_place() {
+    build_bin("mock_codex");
+    let (env, home) = backup_env("[backup]\nauto_restore = true\ninterval_secs = 1").unwrap();
+    let wrapper = home.path().join("codex.sh");
+    let dir = home.path().join("codex");
+    // Match the actual boot failure including raw input, the visible prompt
+    // during discovery, and the error wrapping in the middle of a word.
+    std::fs::write(&wrapper, r#"
+        set -eu
+        case " $* " in
+        *" resume "*)
+            printf '%s\n' "$TMUX_PANE" >> "$CODEX_HOME/attempts"
+            if [ ! -e "$CODEX_HOME/retry" ]; then
+                stty raw
+                printf '  Resuming session…\r\n› \r\n'
+                while [ ! -e "$CODEX_HOME/retry" ]; do sleep 0.05; done
+                printf '› Error: account/read failed: account/read failed: workspace routing discovery t\r\nimed out (code -32603)\r\n'
+                exit 1
+            fi
+            ;;
+        esac
+        exec "$@"
+    "#).unwrap();
+    env.append_config(&format!(
+        "\n[accounts.routing]\nbackend = \"codex\"\nconfig_dir = {dir:?}\nexecutable = [\"/bin/sh\", {wrapper:?}, {:?}, \"--mock-session-start=lazy\"]\n",
+        cargo_bin("mock_codex"),
+    ));
+    let daemon = env.spawn_slopd();
+    let run = env.slopctl_raw(&["run", "--account", "routing", "--tag", "saved"]);
+    assert!(run.status.success(), "{run:?}");
+    let pane = String::from_utf8(run.stdout).unwrap();
+    assert!(
+        env.slopctl(&["send", pane.trim(), "hello"])
+            .status
+            .success()
+    );
+    sigint_child(daemon);
+    let saved = latest_lifecycle_checkpoint(&env);
+    assert_eq!(saved.len(), 1);
+    reboot_tmux(&env);
+    let daemon = env.spawn_slopd();
+    let journal = latest_lifecycle_journal(&env);
+    let attempts = dir.join("attempts");
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while !attempts.exists() {
+        assert!(Instant::now() < deadline, "resume never started");
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    std::thread::sleep(Duration::from_millis(800));
+    let first = std::fs::read_to_string(&attempts).unwrap();
+    assert_eq!(
+        env.pane_state(first.trim()).0,
+        libslop::PaneState::BootingUp
+    );
+    assert!(
+        !std::fs::read_to_string(&journal)
+            .unwrap()
+            .contains("restore_resolved")
+    );
+    std::fs::write(dir.join("retry"), "").unwrap();
+    while !std::fs::read_to_string(&journal)
+        .unwrap()
+        .contains("restore_resolved")
+    {
+        assert!(Instant::now() < deadline, "retry did not finish");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(std::fs::read_to_string(&attempts).unwrap(), first.repeat(2));
+    let restored = checkpoint_from_journal(&journal);
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].session_id, saved[0].session_id);
+    assert_eq!(restored[0].tags, ["saved"]);
+    assert_eq!(env.pane_state(first.trim()).0, libslop::PaneState::Ready);
+    assert!(
+        env.slopctl(&["send", first.trim(), "after reboot"])
+            .status
+            .success()
+    );
+    sigint_child(daemon);
+}
+
+#[test]
 fn opencode_reboot_retries_locked_database_before_resolving_checkpoint() {
     let (env, home, session) = opencode_reboot_fixture();
     let lock = home.path().join("startup.lock");
