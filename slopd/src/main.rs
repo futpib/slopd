@@ -2944,6 +2944,7 @@ const HOOK_CORRELATION_WINDOW: std::time::Duration = std::time::Duration::from_s
 struct PendingRestoreState {
     source: journal::GenerationKey,
     panes: Vec<libslop::PaneInfo>,
+    parents: SessionParents,
 }
 #[derive(Default)]
 struct Recovery {
@@ -4096,6 +4097,7 @@ async fn async_main() {
             }
             *recovery.pending.lock().unwrap() = Some(PendingRestoreState {
                 source,
+                parents: session_parents(&restore_panes_info),
                 panes: restore_panes_info,
             });
             info!(
@@ -4118,6 +4120,7 @@ async fn async_main() {
                 &session_lock,
                 &lifecycle,
                 restore_panes_info,
+                None,
                 &[],
             )
             .await;
@@ -5700,10 +5703,30 @@ struct RestoreTarget {
     spawned: bool,
 }
 
+// A retry contains only the failed panes and a grave can refer to a
+// different tmux generation. Keep the complete tree in session ids.
+type SessionParents = std::collections::HashMap<String, String>;
+
+fn session_parents(manifest: &[libslop::PaneInfo]) -> SessionParents {
+    let sessions: std::collections::HashMap<_, _> = manifest
+        .iter()
+        .filter_map(|p| Some((&p.pane_id, p.session_id.as_ref()?)))
+        .collect();
+    manifest
+        .iter()
+        .filter_map(|p| {
+            let child = p.session_id.as_ref()?;
+            let parent = *sessions.get(p.parent_pane_id.as_ref()?)?;
+            (child != parent).then(|| (child.clone(), parent.clone()))
+        })
+        .collect()
+}
+
 #[derive(Default)]
 struct RestoreBatch {
     targets: Vec<RestoreTarget>,
     failed: Vec<libslop::PaneInfo>,
+    parents: SessionParents,
 }
 
 impl RestoreBatch {
@@ -5817,13 +5840,18 @@ impl Recovery {
         result: RestoreBatch,
         action: &str,
     ) -> Result<usize, String> {
-        let RestoreBatch { targets, failed } = result;
+        let RestoreBatch {
+            targets,
+            failed,
+            parents,
+        } = result;
         let restored = targets.iter().filter(|target| target.spawned).count();
         if !failed.is_empty() {
             let count = failed.len();
             *self.pending.lock().unwrap() = Some(PendingRestoreState {
                 source,
                 panes: failed,
+                parents,
             });
             return Err(format!(
                 "restored {restored} pane(s), {count} still pending. Automatic backups paused. Run `slopctl restore` to retry or `slopctl backup` to keep only live panes"
@@ -5842,6 +5870,7 @@ impl Recovery {
             *self.pending.lock().unwrap() = Some(PendingRestoreState {
                 source,
                 panes: targets.into_iter().map(|target| target.saved).collect(),
+                parents,
             });
             return Err(format!(
                 "could not finish recovery: {error}. Run `slopctl restore` to retry"
@@ -5872,17 +5901,19 @@ async fn restore_panes(
     session_lock: &SessionLock,
     lifecycle: &LifecycleJournal,
     manifest: Vec<libslop::PaneInfo>,
+    parents: Option<SessionParents>,
     extra_env: &[(String, String)],
 ) -> RestoreBatch {
+    let mut batch = RestoreBatch {
+        parents: parents.unwrap_or_else(|| session_parents(&manifest)),
+        ..RestoreBatch::default()
+    };
     if let Err(e) = refresh_or_recreate_lifecycle_generation(config, session_lock, lifecycle).await
     {
         warn!("backup: failed to identify restore generation: {e}");
-        return RestoreBatch {
-            targets: Vec::new(),
-            failed: manifest,
-        };
+        batch.failed = manifest;
+        return batch;
     }
-    let mut batch = RestoreBatch::default();
     // Only panes with a backend session id can be resumed.
     let (resumable, skipped): (Vec<libslop::PaneInfo>, Vec<libslop::PaneInfo>) =
         manifest.into_iter().partition(|p| p.session_id.is_some());
@@ -5922,21 +5953,11 @@ async fn restore_panes(
     let mut ordered = resumable;
     ordered.sort_by_key(|p| depth_of.get(&p.pane_id).copied().unwrap_or(0));
 
-    // Maps from the manifest's (old) pane ids to the new ids we spawn, and each
-    // new pane's remapped ancestor chain (so children can prepend their parent).
-    let mut old_to_new: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
-    let mut ancestors_of_new: std::collections::HashMap<String, Vec<String>> =
-        std::collections::HashMap::new();
-    // Session ids we must not (re-)spawn. Seeded with the sessions of panes
-    // already running, so a manual `slopctl restore` on a live daemon never puts
-    // a second agent on an already-open session. Also seed the old→live pane map:
-    // a missing child can then retain a parent that was skipped because it is
-    // still running, rather than being incorrectly promoted to a root pane.
+    // Never start a second process on an already open session.
     let live_panes = list_panes(config, managed_panes, Some(panes))
         .await
         .unwrap_or_default();
-    let live_by_session: std::collections::HashMap<String, String> = live_panes
+    let mut live_by_session: std::collections::HashMap<String, String> = live_panes
         .iter()
         .filter_map(|p| {
             p.session_id
@@ -5944,7 +5965,7 @@ async fn restore_panes(
                 .map(|session| (session, p.pane_id.clone()))
         })
         .collect();
-    let live_parent: std::collections::HashMap<String, String> = live_panes
+    let mut live_parent: std::collections::HashMap<String, String> = live_panes
         .iter()
         .filter_map(|p| {
             p.parent_pane_id
@@ -5952,26 +5973,6 @@ async fn restore_panes(
                 .map(|parent| (p.pane_id.clone(), parent))
         })
         .collect();
-    for live in &live_panes {
-        let mut chain = Vec::new();
-        let mut current = live.pane_id.as_str();
-        let mut seen = std::collections::HashSet::new();
-        while let Some(parent) = live_parent.get(current) {
-            if !seen.insert(parent.clone()) {
-                break;
-            }
-            chain.push(parent.clone());
-            current = parent;
-        }
-        ancestors_of_new.insert(live.pane_id.clone(), chain);
-    }
-    for pane in &ordered {
-        if let Some(session) = pane.session_id.as_deref()
-            && let Some(live_id) = live_by_session.get(session)
-        {
-            old_to_new.insert(pane.pane_id.clone(), live_id.clone());
-        }
-    }
     // Two manifest entries can also share a session id — e.g. an in-pane
     // `claude --resume` overwrites a pane's recorded id — so add each session as
     // we restore it and resume every session at most once.
@@ -5981,7 +5982,6 @@ async fn restore_panes(
         let account = &p.account;
         let created_at = p.created_at;
         let tags = &p.tags;
-        let parent = &p.parent_pane_id;
         let session_id = p
             .session_id
             .as_ref()
@@ -6051,7 +6051,11 @@ async fn restore_panes(
             backend: resolved.backend,
             account: Some(resolved.name.clone()),
             session_id: Some(session_id.clone()),
-            parent_pane_id: parent.as_ref().and_then(|id| old_to_new.get(id)).cloned(),
+            parent_pane_id: batch
+                .parents
+                .get(session_id)
+                .and_then(|s| live_by_session.get(s))
+                .cloned(),
             tags: tags.clone(),
             working_dir: working_dir.clone(),
             created_at: Some(created_at),
@@ -6106,32 +6110,6 @@ async fn restore_panes(
         )
         .await;
 
-        // Remap ancestry: the parent's new id, prepended to the parent's own
-        // (already-remapped) chain. Truncates at any ancestor that wasn't
-        // restored, matching reconcile-time reparenting.
-        let new_ancestors: Vec<String> = match parent.as_deref().and_then(|par| old_to_new.get(par))
-        {
-            Some(new_parent) => {
-                let mut chain = vec![new_parent.clone()];
-                if let Some(rest) = ancestors_of_new.get(new_parent) {
-                    chain.extend(rest.iter().cloned());
-                }
-                chain
-            }
-            None => Vec::new(),
-        };
-        if !new_ancestors.is_empty() {
-            let encoded = encode_ancestors(&new_ancestors);
-            let _ = tmux_set_pane_option(
-                config,
-                &new_id,
-                libslop::TmuxOption::SlopdAncestorPanes.as_str(),
-                &encoded,
-            )
-            .await;
-        }
-        ancestors_of_new.insert(new_id.clone(), new_ancestors);
-
         // Re-apply tags.
         for tag in tags {
             let opt = format!("{}{}", libslop::TAG_OPTION_PREFIX, tag);
@@ -6179,12 +6157,63 @@ async fn restore_panes(
             }
         }
 
-        old_to_new.insert(old_id.clone(), new_id.clone());
+        live_by_session.insert(session_id.clone(), new_id.clone());
         batch.targets.push(RestoreTarget {
             id: new_id,
             saved: p,
             spawned: true,
         });
+    }
+
+    // When a missing parent returns, its children can already be live.
+    // Rebuild the chains after all new ids are known, including descendants
+    // whose immediate parent stayed up throughout the retry.
+    let spawned: std::collections::HashSet<_> = batch
+        .targets
+        .iter()
+        .filter(|t| t.spawned)
+        .map(|t| t.id.as_str())
+        .collect();
+    for (child, parent) in &batch.parents {
+        if let (Some(id), Some(parent_id)) =
+            (live_by_session.get(child), live_by_session.get(parent))
+        {
+            live_parent.insert(id.clone(), parent_id.clone());
+        }
+    }
+    for child in batch.parents.keys() {
+        let Some(id) = live_by_session.get(child) else {
+            continue;
+        };
+        let mut chain = Vec::new();
+        let mut current = id;
+        let mut seen = std::collections::HashSet::from([id]);
+        while let Some(parent) = live_parent.get(current) {
+            if !seen.insert(parent) {
+                break;
+            }
+            chain.push(parent.clone());
+            current = parent;
+        }
+        if chain.is_empty() || !seen.iter().any(|p| spawned.contains(p.as_str())) {
+            continue;
+        }
+        let encoded = encode_ancestors(&chain);
+        if tmux_set_pane_option(
+            config,
+            id,
+            libslop::TmuxOption::SlopdAncestorPanes.as_str(),
+            &encoded,
+        )
+        .await
+        .is_ok_and(|status| status.success())
+        {
+            if let Some(state) = panes.get(id) {
+                state.identity.lock().unwrap().parent_pane_id = chain.first().cloned();
+            }
+        } else {
+            warn!("backup: failed to restore ancestry on pane {id}");
+        }
     }
     batch
 }
@@ -8750,15 +8779,13 @@ async fn handle_request(
             // generation, use the latest checkpoint so backup→kill→restore
             // retains its historical behavior.
             let pending = recovery.pending.lock().unwrap().clone();
-            let source = match pending {
-                Some(pending) => Some((pending.source, pending.panes)),
+            let (source, mut manifest, parents) = match pending {
+                Some(pending) => (pending.source, pending.panes, Some(pending.parents)),
                 None => match lifecycle.manual_restore_source() {
-                    Ok(source) => source,
+                    Ok(Some((source, manifest))) => (source, manifest, None),
+                    Ok(None) => return libslop::ResponseBody::Restored { restored: 0 },
                     Err(message) => return libslop::ResponseBody::Error { message },
                 },
-            };
-            let Some((source, mut manifest)) = source else {
-                return libslop::ResponseBody::Restored { restored: 0 };
             };
             for pane in &mut manifest {
                 for tag in &tags {
@@ -8776,6 +8803,7 @@ async fn handle_request(
                 session_lock,
                 lifecycle,
                 manifest,
+                parents,
                 &[],
             )
             .await;
@@ -8877,6 +8905,11 @@ async fn handle_request(
                 Ok(env) => env,
                 Err(message) => return libslop::ResponseBody::Error { message },
             };
+            let pending = recovery.pending.lock().unwrap().clone().filter(|p| {
+                p.panes
+                    .iter()
+                    .any(|pane| pane.session_id.as_deref() == Some(session_id))
+            });
             // Use the same deduplication and readiness checks for a revived
             // session, including one that is already running.
             let batch = restore_panes(
@@ -8888,6 +8921,7 @@ async fn handle_request(
                 session_lock,
                 lifecycle,
                 vec![grave.pane.clone()],
+                pending.as_ref().map(|p| p.parents.clone()),
                 &env,
             )
             .await;
@@ -8908,13 +8942,7 @@ async fn handle_request(
             }
             // Reviving the last missing conversation also completes a
             // partial reboot recovery and lets automatic backups resume.
-            let pending = recovery.pending.lock().unwrap().clone();
-            if let Some(mut pending) = pending
-                && pending
-                    .panes
-                    .iter()
-                    .any(|p| p.session_id.as_deref() == Some(session_id))
-            {
+            if let Some(mut pending) = pending {
                 pending
                     .panes
                     .retain(|p| p.session_id.as_deref() != Some(session_id));

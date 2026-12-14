@@ -19166,18 +19166,21 @@ fn opencode_reboot_fixture() -> (TestEnv, tempfile::TempDir, String) {
         cargo_bin("mock_opencode").to_str().unwrap(),
     ));
     let daemon = env.spawn_slopd();
-    run_and_wait(&env);
-    let run = env.slopctl_raw(&["run", "--account", "oc", "--tag", "saved"]);
+    let parent = run_and_wait(&env);
+    let run = env.slopctl_raw_envs(
+        &["run", "--account", "oc", "--tag", "saved"],
+        &[("TMUX_PANE", &parent)],
+    );
     assert!(run.status.success(), "{run:?}");
     sigint_child(daemon);
     let saved = latest_lifecycle_checkpoint(&env);
     assert_eq!(saved.len(), 2);
-    let session = saved
+    let child = saved
         .into_iter()
         .find(|p| p.backend == libslop::Backend::Opencode)
-        .unwrap()
-        .session_id
         .unwrap();
+    assert_eq!(child.parent_pane_id.as_deref(), Some(parent.as_str()));
+    let session = child.session_id.unwrap();
     reboot_tmux(&env);
     (env, home, session)
 }
@@ -19407,6 +19410,22 @@ fn wait_for_partial_restore(env: &TestEnv, session: &str) {
     assert!(checkpoint_from_journal(&journal).is_empty());
 }
 
+fn assert_recovered_parent(env: &TestEnv, session: &str) {
+    let saved = latest_lifecycle_checkpoint(env);
+    assert_eq!(saved.len(), 2);
+    let lookup = |sid: &str| {
+        saved
+            .iter()
+            .find(|p| p.session_id.as_deref() == Some(sid))
+            .unwrap()
+    };
+    let parent = lookup(MOCK_SID);
+    assert_eq!(
+        lookup(session).parent_pane_id.as_ref(),
+        Some(&parent.pane_id)
+    );
+}
+
 #[test]
 fn opencode_reboot_keeps_failed_session_pending_through_manual_retry() {
     let (env, _home, session) = opencode_reboot_fixture();
@@ -19433,7 +19452,7 @@ fn opencode_reboot_keeps_failed_session_pending_through_manual_retry() {
     assert_eq!(count_panes_with_session(&env, MOCK_SID), 1);
     assert!(!status().contains("pending_restore"));
     sigint_child(daemon);
-    assert_eq!(latest_lifecycle_checkpoint(&env).len(), 2);
+    assert_recovered_parent(&env, &session);
 }
 
 #[test]
@@ -19480,7 +19499,7 @@ fn opencode_reboot_can_finish_with_revive_after_a_second_restart() {
     assert_eq!(count_panes_with_session(&env, &session), 1);
     assert_eq!(count_panes_with_session(&env, MOCK_SID), 1);
     assert!(!String::from_utf8_lossy(&env.slopctl(&["status"]).stdout).contains("pending_restore"));
-    assert_eq!(latest_lifecycle_checkpoint(&env).len(), 2);
+    assert_recovered_parent(&env, &session);
     sigint_child(daemon);
 }
 
