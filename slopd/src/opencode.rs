@@ -353,6 +353,41 @@ impl OpencodeClient {
         Ok(status)
     }
 
+    /// Consult persisted history, since a brand new server's live status map
+    /// cannot tell a power loss from a turn that finished during shutdown.
+    pub async fn interrupted_turn(&self, session_id: &str) -> Result<bool, reqwest::Error> {
+        let path = if self.v2 {
+            format!("/session/{session_id}")
+        } else {
+            format!("/session/{session_id}/message?limit=1")
+        };
+        let value = self
+            .req(reqwest::Method::GET, &path)
+            .timeout(STATUS_REQUEST_TIMEOUT)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        if self.v2 {
+            let session = &value["data"];
+            let time = &session["time"];
+            return Ok(session["id"] == session_id
+                && time["busy"].as_u64().is_some_and(|busy| {
+                    time["idle"].is_null() || time["idle"].as_u64().is_some_and(|idle| busy > idle)
+                }));
+        }
+        let Some(last) = value.as_array().and_then(|items| items.last()) else {
+            return Ok(false);
+        };
+        let info = &last["info"];
+        Ok(info["role"] == "user"
+            || (info["role"] == "assistant"
+                && info["error"].is_null()
+                && info["finish"].is_null()
+                && info["time"]["completed"].is_null()))
+    }
+
     pub async fn session_exists(&self, session_id: &str) -> Result<bool, String> {
         if !self.v2 {
             return Ok(self.session_ids().await?.iter().any(|id| id == session_id));

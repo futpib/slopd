@@ -2831,6 +2831,11 @@ pub struct SlopdBackupConfig {
     /// `slopctl restore` triggers a restore on demand regardless.
     #[serde(default)]
     pub auto_restore: bool,
+    /// Send one `continue` after restoring a turn interrupted by a machine
+    /// reboot. Independent of failure retries. Requires positive evidence
+    /// from the previous boot (default: false).
+    #[serde(default)]
+    pub auto_continue_on_restore: bool,
     /// How often (seconds) to auto-back-up while running (default: 30). A backup
     /// is also taken on clean shutdown regardless of this interval.
     #[serde(default = "default_backup_interval_secs")]
@@ -2850,6 +2855,7 @@ impl Default for SlopdBackupConfig {
         Self {
             auto_backup: default_auto_backup(),
             auto_restore: false,
+            auto_continue_on_restore: false,
             interval_secs: default_backup_interval_secs(),
         }
     }

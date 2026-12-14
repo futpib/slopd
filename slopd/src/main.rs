@@ -9,6 +9,7 @@ use tracing::{debug, error, info, trace, warn};
 mod agy;
 mod backend;
 mod codex;
+mod continuation;
 mod grok;
 mod journal;
 mod mcp;
@@ -284,8 +285,44 @@ async fn tmux_paste_text(
     child.wait().await
 }
 
-/// Submit a retry through the backend's normal transport. OpenCode resubmits
-/// its last accepted prompt; the hook-driven backends receive `continue`.
+/// Claude may treat Enter as a literal newline. Type the prompt only once
+/// and retry just the submit key until UserPromptSubmit acknowledges it.
+async fn submit_claude_input(
+    config: &libslop::SlopdConfig,
+    state: &PaneState,
+    pane_id: &str,
+    timeout_secs: u64,
+    automatic: bool,
+) -> Result<(), String> {
+    use std::time::Duration;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+    let mut backoff = send_initial_backoff();
+    let submitted = state.prompt_submitted.notified();
+    tokio::pin!(submitted);
+    loop {
+        if automatic && *state.detailed_state.lock().unwrap() != libslop::PaneDetailedState::Ready {
+            return Err("pane stopped accepting input".into());
+        }
+        tmux_send_keys(config, pane_id, "Enter")
+            .await
+            .map_err(|e| e.to_string())?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "timed out after {timeout_secs}s waiting for UserPromptSubmit on pane {pane_id}"
+            ));
+        }
+        if tokio::time::timeout(backoff.min(remaining), &mut submitted)
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
+        backoff = (backoff * 2).min(Duration::from_secs(2));
+    }
+}
+
+/// Submit a retry or reboot continuation through the backend's normal transport.
 async fn submit_auto_continue(
     config: &libslop::SlopdConfig,
     state: &PaneState,
@@ -327,6 +364,11 @@ async fn submit_auto_continue(
         return false;
     }
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    if !settle_before_enter {
+        return submit_claude_input(config, state, pane_id, 10, true)
+            .await
+            .is_ok();
+    }
     if !matches!(
         tmux_send_keys(config, pane_id, "Enter").await,
         Ok(status) if status.success()
@@ -623,6 +665,11 @@ async fn set_pane_detailed_state_inner(
             return;
         }
         *current = detailed.clone();
+    }
+    if !reject_stale {
+        // Only live hook transitions are unconditional. Historical transcript
+        // replay must not arm or clear an interrupted turn.
+        panes.track_turn(pane_id, &pane_state);
     }
     let simple = detailed.to_simple();
     for (opt, val) in [
@@ -1054,6 +1101,7 @@ struct PaneState {
     codex_resuming: std::sync::atomic::AtomicBool,
     /// Cached detailed state, kept in sync by set_pane_detailed_state.
     detailed_state: std::sync::Mutex<libslop::PaneDetailedState>,
+    activity: continuation::Activity,
     /// Cancels the transcript tail task when the pane is killed or the tailer is restarted.
     transcript_cancel: std::sync::Mutex<tokio_util::sync::CancellationToken>,
     /// The transcript path currently being tailed (if any).
@@ -1107,6 +1155,7 @@ impl PaneState {
             session_started_notify: Notify::new(),
             codex_resuming: std::sync::atomic::AtomicBool::new(false),
             detailed_state: std::sync::Mutex::new(libslop::PaneDetailedState::BootingUp),
+            activity: continuation::Activity::default(),
             transcript_cancel: std::sync::Mutex::new(tokio_util::sync::CancellationToken::new()),
             transcript_path: std::sync::Mutex::new(None),
             retry_state: std::sync::Mutex::new(None),
@@ -1123,6 +1172,7 @@ impl PaneState {
     }
 
     fn cancel_retry(&self) {
+        self.activity.touch();
         *self.retry_state.lock().unwrap() = None;
         if let Some(failure) = self.codex_failure.lock().unwrap().as_mut() {
             failure.retry_schedule = None;
@@ -1284,6 +1334,7 @@ async fn follow_opencode_session(
         oc.session_id = selected.to_string();
         *oc.last_prompt.lock().unwrap() = None;
         state.cancel_retry();
+        panes.forget_turn(pane_id, &state);
         state.note_session_id(selected);
         subagents.lock().unwrap().clear();
     }
@@ -1458,6 +1509,9 @@ async fn reconcile_opencode_status(
             .clone();
         if new != current {
             set_pane_detailed_state(config, pane_id, &new, Some(&current), event_tx, panes).await;
+            if let Some(state) = panes.get(pane_id) {
+                panes.track_turn(pane_id, &state);
+            }
         }
     }
 }
@@ -1794,6 +1848,7 @@ async fn read_opencode_sse(
                 if let Some((hook_name, mut payload)) = opencode::event_to_hook(&event) {
                     if hook_name == "UserPromptSubmit" {
                         let state = panes.get_or_insert(pane_id);
+                        state.activity.submitted();
                         let automatic = state
                             .expecting_auto_continue
                             .swap(false, std::sync::atomic::Ordering::SeqCst);
@@ -1838,6 +1893,7 @@ async fn read_opencode_sse(
                     set_pane_detailed_state(config, pane_id, &new, Some(&current), event_tx, panes)
                         .await;
                 }
+                panes.track_turn(pane_id, &event_state);
             }
         }
     }
@@ -2065,10 +2121,14 @@ async fn tail_transcript(
                                 }
                                 _ => false,
                             };
-                        if backend == libslop::Backend::Codex && codex::prompt_submitted(&record) {
-                            pane_state.prompt_submitted.notify_waiters();
-                        }
-                        if backend == libslop::Backend::Grok && grok::prompt_submitted(&record) {
+                        let live_record = line_start >= live_boundary;
+                        if (backend == libslop::Backend::Codex && codex::prompt_submitted(&record))
+                            || (backend == libslop::Backend::Grok
+                                && grok::prompt_submitted(&record))
+                        {
+                            if live_record {
+                                pane_state.activity.submitted();
+                            }
                             pane_state.prompt_submitted.notify_waiters();
                         }
                         if is_slash_command_record {
@@ -2079,7 +2139,6 @@ async fn tail_transcript(
                             pane_state.prompt_submitted.notify_waiters();
                         }
 
-                        let live_record = line_start >= live_boundary;
                         if backend == libslop::Backend::Codex {
                             let recovering =
                                 !live_record && pane_state.retry_state.lock().unwrap().is_none();
@@ -2206,6 +2265,9 @@ async fn tail_transcript(
                                         &panes,
                                     )
                                     .await;
+                                }
+                                if live_record {
+                                    panes.track_turn(&pane_id, &pane_state);
                                 }
                             }
                         }
@@ -2460,6 +2522,7 @@ async fn read_transcript_before(
 struct PaneMap {
     inner: Arc<dashmap::DashMap<String, Arc<PaneState>>>,
     account_health: Arc<std::sync::Mutex<pools::AccountHealth>>,
+    active_turns: Option<Arc<continuation::ActiveTurns>>,
 }
 
 impl PaneMap {
@@ -2467,6 +2530,7 @@ impl PaneMap {
         Self {
             inner: Arc::new(dashmap::DashMap::new()),
             account_health: Arc::new(std::sync::Mutex::new(pools::AccountHealth::default())),
+            active_turns: None,
         }
     }
 
@@ -2488,7 +2552,9 @@ impl PaneMap {
     /// Remove and return the `Arc<PaneState>` for `pane_id` if any.  The
     /// shard guard is released before this returns.
     fn remove(&self, pane_id: &str) -> Option<Arc<PaneState>> {
-        self.inner.remove(pane_id).map(|(_, v)| v)
+        let (_, state) = self.inner.remove(pane_id)?;
+        self.forget_turn(pane_id, &state);
+        Some(state)
     }
 
     /// Snapshot the currently tracked pane IDs without retaining shard guards.
@@ -2760,6 +2826,7 @@ async fn load_managed_panes(
                 id.session_id = Some(sid);
             }
         }
+        panes.recover_turn(pane_id, opts.detailed_state.as_ref());
 
         // Start the transcript tailer if we have a path.
         if let Some(transcript_path) = transcript_path {
@@ -3886,7 +3953,6 @@ async fn async_main() {
         .unwrap()
         .as_secs();
 
-    let panes = PaneMap::new();
     let managed_panes = ManagedPanes::new();
     let leases: LeaseRegistry = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let pane_registered: PaneRegistered = Arc::new(tokio::sync::Notify::new());
@@ -3923,6 +3989,13 @@ async fn async_main() {
         ),
     );
     info!("lifecycle journal: {}", lifecycle.root().display());
+    let panes = PaneMap {
+        active_turns: continuation::ActiveTurns::open(
+            &lifecycle,
+            config.backup.auto_continue_on_restore,
+        ),
+        ..PaneMap::new()
+    };
     let grave_max_age_secs = config.lifecycle.grave_max_age_secs;
     let grave_max_entries =
         (config.lifecycle.grave_max_entries != 0).then_some(config.lifecycle.grave_max_entries);
@@ -3996,6 +4069,9 @@ async fn async_main() {
         error!("backup: failed to read lifecycle restore point: {e}");
         None
     });
+    if let Some(active) = &panes.active_turns {
+        active.retain_recoverable(&panes, restore_source.as_ref().map(|(source, _)| source));
+    }
     if let Some((source, restore_panes_info)) = restore_source {
         let count = restore_panes_info.len();
         let missing_executables = missing_restore_executables(&config, &restore_panes_info);
@@ -4045,6 +4121,7 @@ async fn async_main() {
             tokio::spawn(async move {
                 let _guard = guard;
                 let result = batch.confirm(&config, &managed, &panes).await;
+                panes.continue_restored(&config, &source, &result.targets);
                 if let Err(message) = recovery
                     .finish(
                         &config,
@@ -6722,6 +6799,7 @@ async fn handle_request(
                     pane
                 );
                 let pane_state = panes.get_or_insert(pane);
+                pane_state.activity.submitted();
                 if hook_backend == libslop::Backend::Grok
                     && let Some(prompt_id) =
                         payload.get("prompt_id").and_then(|value| value.as_str())
@@ -6756,7 +6834,8 @@ async fn handle_request(
             if hook_backend == libslop::Backend::Agy && event == "PreInvocation" {
                 // agy has no prompt-submit hook; its first model call after a
                 // paste confirms that the composer took the prompt.
-                panes.get_or_insert(pane).prompt_submitted.notify_waiters();
+                pane_state.activity.submitted();
+                pane_state.prompt_submitted.notify_waiters();
             }
             if hook_backend == libslop::Backend::Grok && event == "PreCompact" {
                 // Grok client-local slash commands do not emit UserPromptSubmit.
@@ -8271,44 +8350,9 @@ async fn handle_request(
                             backoff = (backoff * 2).min(max_backoff);
                         }
                     }
-                    // Send Enter repeatedly with exponential backoff until
-                    // UserPromptSubmit fires, confirming the prompt was submitted.
-                    // Real Claude may treat some newlines as literal (Ctrl+J) rather
-                    // than submit, so we retry.
-                    let deadline =
-                        tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-                    let mut backoff = send_initial_backoff();
-                    let max_backoff = std::time::Duration::from_secs(2);
-
-                    loop {
-                        let notified = state.prompt_submitted.notified();
-
-                        let enter_result = tmux_send_keys(config, &pane_id, "Enter").await;
-
-                        if let Err(e) = enter_result {
-                            break libslop::ResponseBody::Error {
-                                message: e.to_string(),
-                            };
-                        }
-
-                        let remaining =
-                            deadline.saturating_duration_since(tokio::time::Instant::now());
-                        if remaining.is_zero() {
-                            break libslop::ResponseBody::Error {
-                                message: format!(
-                                    "timed out after {}s waiting for UserPromptSubmit on pane {}",
-                                    timeout_secs, pane_id
-                                ),
-                            };
-                        }
-
-                        let wait = backoff.min(remaining);
-                        match tokio::time::timeout(wait, notified).await {
-                            Ok(()) => break libslop::ResponseBody::Sent { pane_id },
-                            Err(_) => {
-                                backoff = (backoff * 2).min(max_backoff);
-                            }
-                        }
+                    match submit_claude_input(config, &state, &pane_id, timeout_secs, false).await {
+                        Ok(()) => libslop::ResponseBody::Sent { pane_id },
+                        Err(message) => libslop::ResponseBody::Error { message },
                     }
                 }
             }
@@ -8334,6 +8378,7 @@ async fn handle_request(
             }
             let state = panes.get_or_insert(&pane_id);
             state.cancel_retry();
+            panes.forget_turn(&pane_id, &state);
             let _guard = state.type_mutex.lock().await;
 
             if let Some(result) = state.runtime().interrupt().await {
@@ -8700,6 +8745,7 @@ async fn handle_request(
             )
             .await;
             let result = batch.confirm(config, managed_panes, panes).await;
+            panes.continue_restored(config, &source, &result.targets);
             match recovery
                 .finish(
                     config,

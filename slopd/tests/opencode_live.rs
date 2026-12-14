@@ -301,6 +301,84 @@ fn is_v2(binary: &str) -> bool {
         .any(|word| word.trim_start_matches('v').starts_with("2."))
 }
 
+/// Interrupt a real in-flight request. A fresh prompt must reach the same
+/// session exactly once, even if the old tmux pane number is reused.
+#[cfg(feature = "testing")]
+#[test]
+#[ignore = "requires a real OpenCode 2 binary"]
+fn opencode_live_continue_after_reboot() {
+    build_bin("slopd");
+    build_bin("slopctl");
+    let binary = std::env::var("OPENCODE_TEST_BINARY").expect("OPENCODE_TEST_BINARY required");
+    if !is_v2(&binary) {
+        return;
+    }
+    let mut live = Live::new(&binary, true);
+    let config = live.sandbox.path("slopd.toml");
+    let contents = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        contents
+            .replace("auto_backup = false", "auto_backup = true")
+            .replace(
+                "auto_restore = false",
+                "auto_restore = true\nauto_continue_on_restore = true",
+            ),
+    )
+    .unwrap();
+    live.start_tmux();
+    live.start_daemon();
+    live.pane = live.cli(&["run", "--ready-timeout", "60"]);
+    live.bind_api();
+    let session = live.session(&live.pane);
+    wait("local test model selection", 30, || {
+        live.screen(&live.pane).contains("Test")
+    });
+    live.cli(&["send", &live.pane, "SLOPD_HOLD_FOR_REBOOT"]);
+    wait("outstanding local request", 30, || {
+        live.provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|req| req.to_string().contains("SLOPD_HOLD_FOR_REBOOT"))
+            && live.info(&live.pane)["state"] == "busy"
+    });
+    live.daemon.take();
+    live.tmux(&["kill-server"]);
+    wait("original server exit", 15, || {
+        TcpStream::connect(("127.0.0.1", live.port)).is_err()
+    });
+    live.sandbox.env.insert(
+        "SLOPD_TEST_BOOT_ID".into(),
+        uuid::Uuid::new_v4().to_string().into(),
+    );
+    live.start_tmux();
+    live.start_daemon();
+    live.pane = wait_for("restored session", 30, || {
+        live.rows()
+            .into_iter()
+            .find(|p| p["session_id"] == session)
+            .and_then(|p| p["pane_id"].as_str().map(str::to_owned))
+    });
+    wait("continued turn to finish", 60, || {
+        live.info(&live.pane)["state"] == "ready"
+            && live.transcript(&live.pane).contains("SLOPD_LIVE_DONE")
+    });
+    assert_eq!(live.cli(&["restore"]), "restored 0 pane(s)");
+    let transcript: Value = serde_json::from_str(&live.transcript(&live.pane)).unwrap();
+    let prompts: Vec<_> = transcript["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|record| record["event_type"] == "user")
+        .collect();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[0].to_string().contains("SLOPD_HOLD_FOR_REBOOT"));
+    assert!(prompts[1].to_string().contains("\"continue\""));
+    println!("OpenCode received a single continue after an interrupted request");
+}
+
 /// Exercise real SQLite contention across a full tmux and daemon restart.
 #[test]
 #[ignore = "requires a real OpenCode 2 binary and the sqlite3 CLI"]

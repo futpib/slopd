@@ -29,13 +29,22 @@ async fn respond(
         .iter()
         .any(|message| message["role"] == "tool");
     let prompt = messages[last_user].to_string();
+    // Keep the provider request outstanding until the test shuts down the
+    // server. A restored turn must send fresh input to get a reply.
+    if prompt.contains("SLOPD_HOLD_FOR_REBOOT") {
+        return std::future::pending().await;
+    }
     let tool = if model.v2 { "shell" } else { "bash" };
     let tools = body["tools"]
         .as_array()
         .is_some_and(|tools| tools.iter().any(|entry| entry["function"]["name"] == tool));
     let mut delta = json!({"role":"assistant", "content":"SLOPD_LIVE_DONE"});
     let mut reason = "stop";
-    if tools && !completed && !prompt.contains("SLOPD_COLD_START") {
+    if tools
+        && !completed
+        && !prompt.contains("SLOPD_COLD_START")
+        && !prompt.contains("\"continue\"")
+    {
         let release = model.root.join(if prompt.contains("SLOPD_INTERRUPT") {
             "interrupt-tool"
         } else {

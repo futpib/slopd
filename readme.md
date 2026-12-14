@@ -450,13 +450,15 @@ session named `slopd`.
 
 # [backup]
 # Back up the managed-pane set to disk and restore it after a reboot (see
-# "Backup and restore"). The two automatic behaviours are independent; manual
+# "Backup and restore"). These settings are independent. Manual
 # `slopctl backup` / `slopctl restore` work regardless of them.
 # Automatically checkpoint the live pane set on a timer and shutdown (default: true).
 # auto_backup = true
 # Automatically re-spawn the recorded panes after a reboot (default: false, so a
 # reboot does not resurrect panes unless you ask).
 # auto_restore = false
+# Send one "continue" to a restored session whose work a reboot interrupted.
+# auto_continue_on_restore = false
 # How often (seconds) to auto-back-up while running (default: 30). A backup is
 # also taken on clean shutdown regardless of this interval.
 # interval_secs = 30
@@ -672,6 +674,23 @@ If another process holds the SQLite database lock during startup, slopd retries
 the server up to four times within the original 30-second startup deadline.
 With automatic backups enabled, slopd checkpoints the recovered set before
 closing the previous restore point, even if the next reboot comes immediately.
+
+**Resume interrupted work.** Set `[backup] auto_continue_on_restore = true`
+to send one literal `continue` when a new Linux boot interrupts a turn. This
+defaults to off. Restart slopd after changing this setting. Enable it before
+the reboot and keep it enabled for restore.
+It applies to automatic restore and to `slopctl restore` of a pending reboot
+checkpoint. It is independent of `[run] auto_continue_on_failure`.
+
+slopd records active turns in `active-turns.json` alongside the target's
+journal. It stores boot, pane and session identifiers and the backend, with
+no prompt text. The state printed in an older checkpoint can be stale, so
+slopd requires a matching active turn and waits for the same session to
+resume. It skips idle, completed, cancelled and waiting-for-input panes,
+sessions that have already received new input, and sessions already running.
+Restarting slopd or tmux in the same boot never triggers this prompt. If the
+boot ID or the activity record is missing, restore proceeds without sending
+anything.
 
 **Pending restore (with `auto_restore` off).** When slopd starts into a fresh
 generation and `auto_restore` is off, it does *not* resurrect the panes. The
@@ -1297,6 +1316,8 @@ the tmux server. V2 also checks saved-tab suppression, explicit tab opt-in,
 unchanged user config/tab storage, permission polling, and private-server cleanup.
 The v2 reboot test uses the `sqlite3` CLI to hold a real database lock during
 automatic restore, then checks the original history and sends a new prompt.
+Another v2 test interrupts a local model request and checks that the same
+session receives exactly one `continue` after restore.
 
 ```sh
 OPENCODE_TEST_BINARY=/path/to/opencode cargo test -p slopd --all-features \

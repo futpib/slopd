@@ -13501,6 +13501,243 @@ fn run_and_wait(env: &TestEnv) -> String {
     pane_id
 }
 
+#[cfg(feature = "testing")]
+mod reboot_continuation {
+    use super::*;
+    use libslop::PaneState::{AwaitingInput, Busy, Ready};
+
+    const FIRST: &str = "54a679eb-15f3-4f5d-ada9-932f667a5159";
+    const NEXT: &str = "7836009a-70a9-4686-a3f4-b3cc59229b0c";
+
+    fn environment(options: &str) -> (TestEnv, tempfile::TempDir) {
+        build_bin("mock_codex");
+        let (env, home) =
+            backup_env(&format!("[backup]\ninterval_secs = 3600\n{options}")).unwrap();
+        env.append_config(&format!(
+            "\n[accounts.resume]\nbackend = \"codex\"\nexecutable = [{:?}, \"--mock-session-start=lazy\"]\nconfig_dir = {:?}\n",
+            cargo_bin("mock_codex"), home.path().join("codex"),
+        ));
+        (env, home)
+    }
+
+    fn boot(env: &TestEnv, id: &str) -> std::process::Child {
+        env.spawn_slopd_with_envs(&[("SLOPD_TEST_BOOT_ID", id)])
+    }
+
+    fn wait_for(label: &str, mut ready: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !ready() {
+            assert!(Instant::now() < deadline, "timed out waiting for {label}");
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
+    fn launch(env: &TestEnv, tag: &str, prompt: &str, expected: libslop::PaneState) -> String {
+        let run = env.slopctl_raw(&["run", "--account", "resume", "--tag", tag]);
+        assert!(run.status.success(), "{run:?}");
+        let id = String::from_utf8(run.stdout).unwrap().trim().to_string();
+        let sent = env.slopctl(&["send", &id, prompt]);
+        assert!(sent.status.success(), "{sent:?}");
+        wait_for(tag, || env.pane_state(&id).0 == expected);
+        id
+    }
+
+    fn rows(env: &TestEnv) -> Vec<libslop::PaneInfo> {
+        serde_json::from_slice(&env.slopctl(&["ps", "--json"]).stdout).unwrap()
+    }
+
+    fn continues(env: &TestEnv, pane: &libslop::PaneInfo) -> usize {
+        let history = env.slopctl(&["transcript", &pane.pane_id, "--limit", "50"]);
+        assert!(history.status.success(), "{history:?}");
+        let records: serde_json::Value = serde_json::from_slice(&history.stdout).unwrap();
+        records["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|record| {
+                (record["event_type"] == "userMessage" && record["payload"]["text"] == "continue")
+                    || (record["event_type"] == "user"
+                        && record["payload"]["message"]["content"]
+                            .as_str()
+                            .is_some_and(|text| text.trim_end_matches('\n') == "continue"))
+            })
+            .count()
+    }
+
+    fn restored(env: &TestEnv) {
+        wait_for("restore resolution", || {
+            std::fs::read_to_string(latest_lifecycle_journal(env))
+                .unwrap()
+                .contains("restore_resolved")
+        });
+    }
+
+    #[test]
+    fn only_a_real_interrupted_turn_gets_one_continue() {
+        let (env, _home) = environment("auto_restore = true\nauto_continue_on_restore = true");
+        let daemon = boot(&env, FIRST);
+        let done = launch(&env, "finished", "::mock active", Busy);
+        let cancelled = launch(&env, "cancelled", "::mock active", Busy);
+        launch(&env, "waiting", "::mock permission", AwaitingInput);
+        let interrupted = launch(&env, "interrupted", "first turn", Ready);
+        let late = launch(&env, "late-stop", "::mock active", Busy);
+        // Deliberately save the *opposite* states. Pane bodies in the journal
+        // are reused even as turns start and end between backups.
+        assert!(env.slopctl(&["backup"]).status.success());
+        assert!(env.slopctl(&["send", &done, "finish"]).status.success());
+        assert!(env.slopctl(&["interrupt", &cancelled]).status.success());
+        assert!(
+            env.slopctl(&["send", &interrupted, "::mock active"])
+                .status
+                .success()
+        );
+        wait_for("turns to settle", || {
+            env.pane_state(&interrupted).0 == Busy
+                && env.pane_state(&done).0 == Ready
+                && env.pane_state(&cancelled).0 == Ready
+        });
+        let before = rows(&env);
+        let late_path = before
+            .iter()
+            .find(|p| p.pane_id == late)
+            .unwrap()
+            .transcript_path
+            .as_ref()
+            .unwrap();
+        sigint_child(daemon);
+        // The backend can finish while slopd is already down.
+        use std::io::Write;
+        writeln!(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(late_path)
+                .unwrap(),
+            "{}",
+            serde_json::json!({"type":"event_msg","payload":{"type":"task_complete"}})
+        )
+        .unwrap();
+        reboot_tmux(&env);
+        let daemon = boot(&env, NEXT);
+        restored(&env);
+        let after = rows(&env);
+        assert_eq!(after.len(), before.len());
+        let resumed = after.iter().find(|p| p.tags == ["interrupted"]).unwrap();
+        wait_for("confirmed continue", || {
+            continues(&env, resumed) == 1 && env.pane_state(&resumed.pane_id).0 == Ready
+        });
+        assert_eq!(
+            String::from_utf8(env.slopctl(&["restore"]).stdout)
+                .unwrap()
+                .trim(),
+            "restored 0 pane(s)"
+        );
+        sigint_child(daemon);
+        let daemon = boot(&env, NEXT);
+        for pane in rows(&env) {
+            assert!(
+                before
+                    .iter()
+                    .any(|p| p.session_id == pane.session_id && p.tags == pane.tags)
+            );
+            assert_eq!(
+                continues(&env, &pane),
+                usize::from(pane.tags == ["interrupted"]),
+                "{:?}",
+                pane.tags
+            );
+        }
+        sigint_child(daemon);
+    }
+
+    #[test]
+    fn manual_reboot_restore_continues_a_claude_turn_but_not_idle_compaction() {
+        for submitted in [true, false] {
+            let (env, _home) = environment("auto_restore = false\nauto_continue_on_restore = true");
+            let daemon = boot(&env, FIRST);
+            let id = run_and_wait(&env);
+            if submitted {
+                let sent = env.slopctl(&["send", &id, "::mock busy 180s"]);
+                assert!(sent.status.success(), "{sent:?}");
+            } else {
+                // Start compaction after a finished prompt, with a real
+                // history and no running user turn.
+                assert!(env.slopctl(&["send", &id, "finished"]).status.success());
+                wait_for("Claude turn complete", || {
+                    let out = env.slopctl(&["transcript", &id]);
+                    String::from_utf8_lossy(&out.stdout).contains("turn_duration")
+                        && env.pane_state(&id).0 == Ready
+                });
+                assert!(
+                    fire_hook(&env, "PreCompact", "{}", Some(&id))
+                        .status
+                        .success()
+                );
+            }
+            wait_for("busy", || env.pane_state(&id).0 == Busy);
+            sigint_child(daemon);
+            reboot_tmux(&env);
+            let daemon = boot(&env, NEXT);
+            assert!(rows(&env).is_empty());
+            let restore = env.slopctl(&["restore"]);
+            assert!(restore.status.success(), "{restore:?}");
+            let panes = rows(&env);
+            assert_eq!(panes.len(), 1);
+            if submitted {
+                wait_for("Claude continuation", || continues(&env, &panes[0]) == 1);
+            }
+            assert!(env.slopctl(&["restore"]).status.success());
+            std::thread::sleep(Duration::from_millis(350));
+            assert_eq!(continues(&env, &panes[0]), usize::from(submitted));
+            sigint_child(daemon);
+        }
+    }
+
+    #[test]
+    fn delaying_a_same_boot_tmux_restore_does_not_turn_it_into_a_reboot_interruption() {
+        let (env, _home) = environment("auto_continue_on_restore = true");
+        let daemon = boot(&env, FIRST);
+        launch(&env, "work", "::mock active", Busy);
+        sigint_child(daemon);
+        reboot_tmux(&env);
+        let daemon = boot(&env, FIRST);
+        assert!(rows(&env).is_empty());
+        sigint_child(daemon);
+        reboot_tmux(&env);
+        let daemon = boot(&env, NEXT);
+        let restore = env.slopctl(&["restore"]);
+        assert!(restore.status.success(), "{restore:?}");
+        let panes = rows(&env);
+        assert_eq!(panes.len(), 1);
+        std::thread::sleep(Duration::from_millis(350));
+        assert_eq!(continues(&env, &panes[0]), 0);
+        sigint_child(daemon);
+    }
+
+    #[test]
+    fn default_off_and_same_machine_boot_never_continue() {
+        for (options, second_boot) in [
+            ("auto_restore = true", NEXT),
+            (
+                "auto_restore = true\nauto_continue_on_restore = true",
+                FIRST,
+            ),
+        ] {
+            let (env, _home) = environment(options);
+            let daemon = boot(&env, FIRST);
+            launch(&env, "work", "::mock active", Busy);
+            sigint_child(daemon);
+            reboot_tmux(&env);
+            let daemon = boot(&env, second_boot);
+            restored(&env);
+            let panes = rows(&env);
+            assert_eq!(panes.len(), 1);
+            std::thread::sleep(Duration::from_millis(350));
+            assert_eq!(continues(&env, &panes[0]), 0, "{options}");
+            sigint_child(daemon);
+        }
+    }
+}
+
 // `slopctl backup` / `slopctl restore` work on demand even with both automatic
 // behaviours off: a manual backup persists the manifest, and after a reboot a
 // manual restore brings the pane back.
