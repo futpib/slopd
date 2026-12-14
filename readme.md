@@ -668,8 +668,9 @@ slopd checks that the resumed panes are live, bound to the saved sessions, and
 past startup before it marks the restore complete. For Codex it waits for
 the input prompt to finish loading. If workspace routing discovery times out
 during startup, slopd retries the same command in the same pane up to four
-times within the restore deadline. For OpenCode 2 this includes
-waiting for the private server to find the conversation and the TUI to open.
+times within the restore deadline. On a cold boot slopd allows up to 30
+seconds for OpenCode to report its version. For OpenCode 2 it then waits for
+the private server to find the conversation and the TUI to open.
 If another process holds the SQLite database lock during startup, slopd retries
 the server up to four times within the original 30-second startup deadline.
 With automatic backups enabled, slopd checkpoints the recovered set before

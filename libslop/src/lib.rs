@@ -2804,6 +2804,11 @@ impl Default for SlopdRunConfig {
     }
 }
 
+/// A cold OpenCode executable may take several seconds just to print its
+/// version. Run waits for this check and then for session discovery.
+pub const OPENCODE_VERSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub const OPENCODE_SESSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// Allow OpenCode's 30s private-server startup and 60s history migration
 /// before timing out a batch of resumed panes.
 pub const RESTORE_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(95);

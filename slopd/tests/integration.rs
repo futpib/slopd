@@ -19242,7 +19242,10 @@ fn opencode_reboot_fixture() -> (TestEnv, tempfile::TempDir, String) {
     let parent = run_and_wait(&env);
     let run = env.slopctl_raw_envs(
         &["run", "--account", "oc", "--tag", "saved"],
-        &[("TMUX_PANE", &parent)],
+        &[
+            ("TMUX_PANE", &parent),
+            ("SLOPCTL_TEST_REQUEST_TIMEOUT_MS", "250"),
+        ],
     );
     assert!(run.status.success(), "{run:?}");
     sigint_child(daemon);
@@ -19413,7 +19416,7 @@ fn exercise_codex_reboot(restart: ResumeRestart) {
 }
 
 #[test]
-fn opencode_reboot_retries_locked_database_before_resolving_checkpoint() {
+fn opencode_reboot_survives_cold_version_check_and_locked_database() {
     let (env, home, session) = opencode_reboot_fixture();
     let lock = home.path().join("startup.lock");
     let log = home.path().join("launches.jsonl");
@@ -19421,9 +19424,11 @@ fn opencode_reboot_retries_locked_database_before_resolving_checkpoint() {
     set_mock_opencode_env(&env, "MOCK_OPENCODE_LOCK_ONCE", lock.to_str().unwrap());
     set_mock_opencode_env(&env, "MOCK_OPENCODE_LAUNCH_LOG", log.to_str().unwrap());
     set_mock_opencode_env(&env, "MOCK_OPENCODE_SAVED_SESSION", &session);
-    let daemon = env.spawn_slopd();
+    // A real cold boot can exceed the old five-second version timeout
+    // before the pane even exists. The probe runs in slopd, outside tmux.
+    let daemon = env.spawn_slopd_with_envs(&[("MOCK_OPENCODE_VERSION_DELAY_MS", "5250")]);
     let journal = latest_lifecycle_journal(&env);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let events = std::fs::read_to_string(&journal).unwrap();
         if let Some((before, _)) = events.split_once("restore_resolved") {

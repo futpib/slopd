@@ -7641,7 +7641,7 @@ async fn handle_request(
                             // TUI has no session until the first message).
                             let session_id = if let Some(sid) = resume_session.clone() {
                                 let _ = tokio::time::timeout(
-                                    std::time::Duration::from_secs(20),
+                                    libslop::OPENCODE_SESSION_TIMEOUT,
                                     async {
                                         loop {
                                             match client.session_exists(&sid).await {
@@ -7660,7 +7660,7 @@ async fn handle_request(
                                 sid
                             } else {
                                 match tokio::time::timeout(
-                                    std::time::Duration::from_secs(20),
+                                    libslop::OPENCODE_SESSION_TIMEOUT,
                                     async {
                                         loop {
                                             // OpenCode binds its listener before the

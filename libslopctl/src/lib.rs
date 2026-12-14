@@ -899,10 +899,16 @@ impl<R: tokio::io::AsyncRead + Unpin + Send + 'static, W: tokio::io::AsyncWrite 
         &mut self,
         body: libslop::RequestBody,
     ) -> Result<libslop::ResponseBody, Error> {
-        // These operations can queue behind automatic recovery. Restore
-        // and revive then wait for their own resumed panes to start.
         let timeout = Self::request_timeout()
             + match &body {
+                // With no override, the account can select OpenCode. The
+                // daemon returns the pane ID only after session discovery.
+                libslop::RequestBody::Run {
+                    backend: None | Some(libslop::Backend::Opencode),
+                    ..
+                } => libslop::OPENCODE_VERSION_TIMEOUT + libslop::OPENCODE_SESSION_TIMEOUT,
+                // These operations can queue behind automatic recovery.
+                // Restore and revive then wait for their own panes to start.
                 libslop::RequestBody::Backup => libslop::RESTORE_READY_TIMEOUT,
                 libslop::RequestBody::Restore { .. } | libslop::RequestBody::Revive { .. } => {
                     libslop::RESTORE_READY_TIMEOUT * 2

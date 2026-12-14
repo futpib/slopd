@@ -18,6 +18,10 @@ struct State {
 pub fn run() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--version") {
+        #[cfg(feature = "testing")]
+        if let Ok(delay) = std::env::var("MOCK_OPENCODE_VERSION_DELAY_MS") {
+            std::thread::sleep(Duration::from_millis(delay.parse().unwrap()));
+        }
         println!("opencode v2.1.2");
         return;
     }

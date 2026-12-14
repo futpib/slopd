@@ -15,7 +15,7 @@ pub async fn detect(
     cwd: &Path,
 ) -> Result<bool, String> {
     let output = tokio::time::timeout(
-        Duration::from_secs(5),
+        libslop::OPENCODE_VERSION_TIMEOUT,
         Command::new(program)
             .args(args)
             .arg("--version")
