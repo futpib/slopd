@@ -241,6 +241,8 @@ pub enum TmuxOption {
     SlopdState,
     /// Stores the detailed pane state
     SlopdDetailedState,
+    /// Remaining in-place retries for a Codex resume with a reproducible environment.
+    SlopdCodexResumeRetries,
     /// Stores the pane creation unix timestamp
     SlopdCreatedAt,
     /// Stores the transcript file path reported by SessionStart
@@ -269,6 +271,7 @@ impl TmuxOption {
             TmuxOption::SlopdAncestorPanes => "@slopd_ancestor_panes",
             TmuxOption::SlopdState => "@slopd_state",
             TmuxOption::SlopdDetailedState => "@slopd_detailed_state",
+            TmuxOption::SlopdCodexResumeRetries => "@slopd_codex_resume_retries",
             TmuxOption::SlopdCreatedAt => "@slopd_created_at",
             TmuxOption::SlopdTranscriptPath => "@slopd_transcript_path",
             TmuxOption::SlopdAccount => "@slopd_account",

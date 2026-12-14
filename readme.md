@@ -1431,10 +1431,15 @@ must first register it by submitting a normal prompt there. slopd does not
 inspect process descriptors, search for the newest rollout, or query Codex's
 private database schema to infer pane ownership.
 
-On a slopd restart, the existing pane remains untouched; slopd recovers its
-identity and state from tmux metadata plus any known rollout transcript.
 Backup restore launches `codex resume <THREAD_ID>` in the recorded working
-directory and makes the restored composer immediately sendable.
+directory. The pane stays in `booting_up` through account lookup and startup
+menus. slopd checks the input cursor and prompt without typing into the pane.
+
+If slopd restarts during this check, it keeps watching the same pane and
+preserves the remaining routing retries. The previous turn's completion in
+the rollout cannot mark a new process ready. For a revival with custom
+environment overrides, slopd can retry only while the original daemon
+still holds those values in memory.
 
 Codex approval requests are published as normalized `PermissionRequest` hook
 events for observation. They must be answered in the visible TUI; slopd

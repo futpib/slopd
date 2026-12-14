@@ -2549,6 +2549,14 @@ impl PaneMap {
         self.inner.get(pane_id).map(|r| r.clone())
     }
 
+    fn resuming_codex(&self, pane_id: &str) -> bool {
+        self.get(pane_id).is_some_and(|state| {
+            state
+                .codex_resuming
+                .load(std::sync::atomic::Ordering::Acquire)
+        })
+    }
+
     /// Remove and return the `Arc<PaneState>` for `pane_id` if any.  The
     /// shard guard is released before this returns.
     fn remove(&self, pane_id: &str) -> Option<Arc<PaneState>> {
@@ -2765,11 +2773,16 @@ async fn load_managed_panes(
             hook_paths.insert((config.resolved_hook_path(&resolved), recovered_backend));
         }
 
-        // Replay the last N transcript records to recover the real state.
+        // A daemon restart can interrupt an ongoing Codex resume. In that
+        // case the previous turn's terminal record says nothing about the
+        // new process. Neither recovery nor its tailer may replay it.
+        let resuming = opts.resuming_codex();
         let transcript_path = opts.transcript_path.clone();
         let recovered_state = match transcript_path.as_deref() {
-            Some(path) => recover_state_from_transcript(path, recovered_backend).await,
-            None => None,
+            Some(path) if resuming.is_none() => {
+                recover_state_from_transcript(path, recovered_backend).await
+            }
+            _ => None,
         };
         let initial_state = recovered_state
             .or_else(|| opts.detailed_state.clone())
@@ -2828,18 +2841,15 @@ async fn load_managed_panes(
         }
         panes.recover_turn(pane_id, opts.detailed_state.as_ref());
 
-        // Start the transcript tailer if we have a path.
-        if let Some(transcript_path) = transcript_path {
-            let state = panes.get_or_insert(pane_id);
-            start_transcript_tail(
-                config,
-                panes,
-                event_tx,
-                pane_id,
-                &state,
-                &transcript_path,
-                0,
-            );
+        if let Some(path) = transcript_path {
+            let offset = match resuming {
+                Some(session) => codex::resume_offset(&path, session),
+                None => Some(0),
+            };
+            if let Some(offset) = offset {
+                let state = panes.get_or_insert(pane_id);
+                start_transcript_tail(config, panes, event_tx, pane_id, &state, &path, offset);
+            }
         }
 
         if let Err(error) = backend_lifecycle(recovered_backend)
@@ -4702,6 +4712,8 @@ struct ParsedPaneOptions {
     transcript_path: Option<String>,
     /// Pane backend (@slopd_backend); None/unset = Claude (the default).
     backend: Option<libslop::Backend>,
+    /// Missing or invalid metadata allows observation only.
+    codex_resume_retries: u8,
     /// For opencode panes: the embedded server port (@slopd_opencode_port).
     opencode_port: Option<u16>,
     /// For opencode panes: the per-pane auth token (@slopd_opencode_token).
@@ -4711,6 +4723,18 @@ struct ParsedPaneOptions {
 }
 
 impl ParsedPaneOptions {
+    fn resuming_codex(&self) -> Option<&str> {
+        if self.backend == Some(libslop::Backend::Codex)
+            && matches!(
+                self.detailed_state,
+                None | Some(libslop::PaneDetailedState::BootingUp)
+            )
+        {
+            return self.session_id.as_deref().filter(|id| !id.is_empty());
+        }
+        None
+    }
+
     /// Derive parent_pane_id from the first ancestor.
     fn parent_pane_id(&self) -> Option<String> {
         self.ancestor_panes.first().cloned()
@@ -4727,6 +4751,7 @@ fn parse_pane_options(stdout: &str) -> ParsedPaneOptions {
     let mut account = None;
     let mut transcript_path = None;
     let mut backend = None;
+    let mut codex_resume_retries = 0;
     let mut opencode_port = None;
     let mut opencode_token = None;
     let mut grok_leader_socket = None;
@@ -4751,6 +4776,8 @@ fn parse_pane_options(stdout: &str) -> ParsedPaneOptions {
                 .collect();
         } else if key == libslop::TmuxOption::SlopdDetailedState.as_str() {
             detailed_state = libslop::PaneDetailedState::from_str(val);
+        } else if key == libslop::TmuxOption::SlopdCodexResumeRetries.as_str() {
+            codex_resume_retries = val.parse().unwrap_or(0);
         } else if key == libslop::TmuxOption::SlopdCreatedAt.as_str() {
             created_at = val.parse::<u64>().ok();
         } else if key == libslop::TmuxOption::SlopdAccount.as_str() {
@@ -4802,6 +4829,7 @@ fn parse_pane_options(stdout: &str) -> ParsedPaneOptions {
         account,
         transcript_path,
         backend,
+        codex_resume_retries,
         opencode_port,
         opencode_token,
         grok_leader_socket,
@@ -4882,6 +4910,7 @@ async fn reparent_children_of(
 async fn list_panes(
     config: &libslop::SlopdConfig,
     managed_panes: &ManagedPanes,
+    include_resuming: Option<&PaneMap>,
 ) -> Result<Vec<libslop::PaneInfo>, String> {
     // Iterate slopd's authoritative in-memory managed_panes set, not
     // `tmux list-panes`.  The two are not always equivalent:
@@ -4909,20 +4938,20 @@ async fn list_panes(
     // actual tab cannot be used as the separator. Use a printable sentinel
     // that keeps space-bearing paths and titles separable instead.
     const FIELD_SEPARATOR: &str = "__SLOPD_PANE_FIELD_6E0A5C__";
+    // A resume watcher owns the session even between attempts. Snapshot
+    // that ownership before querying tmux, so a daemon restarted over a dead
+    // pane cannot launch a duplicate or detach its children mid-retry.
+    let ids = managed_panes.snapshot();
+    let resuming: std::collections::HashSet<_> = ids
+        .iter()
+        .filter(|id| include_resuming.is_some_and(|panes| panes.resuming_codex(id)))
+        .cloned()
+        .collect();
     let metadata_format = format!(
-        "#{{pane_id}}{FIELD_SEPARATOR}#{{window_activity}}{FIELD_SEPARATOR}#{{pane_current_path}}{FIELD_SEPARATOR}#{{pane_title}}"
+        "#{{pane_id}}{FIELD_SEPARATOR}#{{pane_dead}}{FIELD_SEPARATOR}#{{window_activity}}{FIELD_SEPARATOR}#{{pane_current_path}}{FIELD_SEPARATOR}#{{pane_title}}"
     );
-    // remain-on-exit preserves a crash screen until reconciliation. It is
-    // not a running copy of the session for backup or restore deduplication.
     let metadata_out = tmux(config)
-        .args([
-            "list-panes",
-            "-a",
-            "-f",
-            "#{==:#{pane_dead},0}",
-            "-F",
-            &metadata_format,
-        ])
+        .args(["list-panes", "-a", "-F", &metadata_format])
         .output()
         .await;
     let mut metadata = std::collections::HashMap::new();
@@ -4930,10 +4959,13 @@ async fn list_panes(
         && out.status.success()
     {
         for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let mut parts = line.splitn(4, FIELD_SEPARATOR);
+            let mut parts = line.splitn(5, FIELD_SEPARATOR);
             let Some(pane_id) = parts.next().filter(|pane_id| !pane_id.is_empty()) else {
                 continue;
             };
+            if parts.next() != Some("0") && !resuming.contains(pane_id) {
+                continue;
+            }
             let activity = parts.next().unwrap_or("0").trim().parse().unwrap_or(0);
             let working_dir = parts
                 .next()
@@ -4945,7 +4977,7 @@ async fn list_panes(
     }
 
     let mut raw_panes = Vec::new();
-    for pane_id in managed_panes.snapshot() {
+    for pane_id in ids {
         let Some((last_active, working_dir, title)) = metadata.remove(&pane_id) else {
             continue;
         };
@@ -5108,7 +5140,8 @@ async fn backup_panes(
     lifecycle: &LifecycleJournal,
     required: &[RestoreTarget],
 ) -> Result<usize, String> {
-    let panes = list_panes(config, managed_panes)
+    // Never checkpoint a dead process, even if a retry is in progress.
+    let panes = list_panes(config, managed_panes, None)
         .await
         .map_err(|e| format!("failed to enumerate panes: {e}"))?;
     // Enumeration can race a pane exit or a failed tmux option read. Never
@@ -5215,6 +5248,29 @@ async fn spawn_pane(
         .map(|(id, _)| id)
 }
 
+fn pane_environment(
+    config: &libslop::SlopdConfig,
+    backend: libslop::Backend,
+    config_dir: Option<&std::path::Path>,
+) -> Vec<String> {
+    let mut env = vec![
+        format!("XDG_RUNTIME_DIR={}", libslop::runtime_dir().display()),
+        format!("SLOPCTL={}", config.run.slopctl),
+    ];
+    if let Some(dir) = config_dir {
+        env.push(format!(
+            "{}={}",
+            backend.config_dir_env_var(),
+            dir.display()
+        ));
+    }
+    // Forward the profile path to instrumented child binaries in tmux.
+    if let Ok(profile_file) = std::env::var("LLVM_PROFILE_FILE") {
+        env.push(format!("LLVM_PROFILE_FILE={profile_file}"));
+    }
+    env
+}
+
 /// tmux retains a dead pane's command and cwd, but drops its -e overrides.
 async fn spawn_pane_with_env(
     config: &Arc<libslop::SlopdConfig>,
@@ -5270,9 +5326,6 @@ async fn spawn_pane_with_env(
     } else {
         None
     };
-
-    let xdg_runtime_dir = libslop::runtime_dir();
-    let profile_file = std::env::var("LLVM_PROFILE_FILE").ok();
 
     // Create a live shell first. `remain-on-exit` must be enabled before the
     // backend process starts: a backend that exits immediately can otherwise
@@ -5331,22 +5384,7 @@ async fn spawn_pane_with_env(
             if let Some(ref dir) = spec.working_dir {
                 cmd.args(["-c", dir]);
             }
-            let mut env = vec![
-                format!("XDG_RUNTIME_DIR={}", xdg_runtime_dir.display()),
-                format!("SLOPCTL={}", config.run.slopctl),
-            ];
-            if let Some(ref dir) = spec.config_dir {
-                env.push(format!(
-                    "{}={}",
-                    spec.backend.config_dir_env_var(),
-                    dir.display()
-                ));
-            }
-            // Forward LLVM_PROFILE_FILE so instrumented child binaries (e.g.
-            // mock_claude) write coverage data even when launched in a tmux window.
-            if let Some(ref pf) = profile_file {
-                env.push(format!("LLVM_PROFILE_FILE={pf}"));
-            }
+            let mut env = pane_environment(config, spec.backend, spec.config_dir.as_deref());
             for (key, value) in spec.extra_env.iter().chain(&policy_env) {
                 env.push(format!("{key}={value}"));
             }
@@ -5684,12 +5722,7 @@ impl RestoreBatch {
             // process observed mid-retry can already have a live successor.
             if tokio::time::Instant::now() < deadline
                 && self.targets.iter().any(|t| {
-                    t.saved.backend == libslop::Backend::Codex
-                        && panes.get(&t.id).is_some_and(|state| {
-                            state
-                                .codex_resuming
-                                .load(std::sync::atomic::Ordering::Acquire)
-                        })
+                    t.saved.backend == libslop::Backend::Codex && panes.resuming_codex(&t.id)
                 })
             {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -5900,7 +5933,9 @@ async fn restore_panes(
     // a second agent on an already-open session. Also seed the old→live pane map:
     // a missing child can then retain a parent that was skipped because it is
     // still running, rather than being incorrectly promoted to a root pane.
-    let live_panes = list_panes(config, managed_panes).await.unwrap_or_default();
+    let live_panes = list_panes(config, managed_panes, Some(panes))
+        .await
+        .unwrap_or_default();
     let live_by_session: std::collections::HashMap<String, String> = live_panes
         .iter()
         .filter_map(|p| {
@@ -6310,7 +6345,7 @@ async fn expire_external_owner_leases(
     event_tx: &EventTx,
     lifecycle: &LifecycleJournal,
 ) {
-    let Ok(live) = list_panes(config, managed_panes).await else {
+    let Ok(live) = list_panes(config, managed_panes, Some(panes)).await else {
         return;
     };
     let now = SystemTime::now()
@@ -7008,7 +7043,7 @@ async fn handle_request(
             // Resolve the source pane's session id, cwd, account, and backend in
             // one shot. (list_panes is a couple of tmux calls per pane; fork is a
             // rare, interactive operation, so the cost is irrelevant here.)
-            let src = match list_panes(config, managed_panes).await {
+            let src = match list_panes(config, managed_panes, Some(panes)).await {
                 Ok(list) => list.into_iter().find(|p| p.pane_id == pane_id),
                 Err(message) => return libslop::ResponseBody::Error { message },
             };
@@ -8661,7 +8696,7 @@ async fn handle_request(
 
         libslop::RequestBody::Ps => {
             let provider_panes = providers.list_all_panes().await;
-            match list_panes(config, managed_panes).await {
+            match list_panes(config, managed_panes, Some(panes)).await {
                 Ok(mut pane_infos) => {
                     // Opportunistically refresh each pane's identity snapshot from
                     // this fresh listing — the pane title (which only tmux knows,

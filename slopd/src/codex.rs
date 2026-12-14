@@ -8,23 +8,38 @@ use serde_json::{Value, json};
 
 pub type TranscriptRecord = (String, Value);
 
+pub(super) const RESUME_RETRIES: u8 = 4;
+
 /// A local session id and a raw terminal are both available while Codex is
 /// still displaying "Resuming session…". That account lookup can time out
 /// during boot. Wait for the composer without ever submitting a test prompt.
-pub(super) fn watch_resume(context: &super::RestoreContext<'_>, id: &str, env: Vec<String>) {
+pub(super) fn watch_resume(
+    config: &std::sync::Arc<libslop::SlopdConfig>,
+    panes: &super::PaneMap,
+    events: &super::EventTx,
+    id: &str,
+    session: &str,
+    env: Vec<String>,
+    remaining: Option<u8>,
+) {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
-    let state = context.panes.get_or_insert(id);
+    let state = panes.get_or_insert(id);
     state.codex_resuming.store(true, Ordering::Release);
     let id = id.to_owned();
-    let session = context.session_id.to_owned();
-    let config = context.config.clone();
-    let panes = context.panes.clone();
-    let events = context.event_tx.clone();
+    let session = session.to_owned();
+    let config = config.clone();
+    let panes = panes.clone();
+    let events = events.clone();
     tokio::spawn(async move {
         let deadline = tokio::time::Instant::now() + libslop::RESTORE_READY_TIMEOUT;
-        let mut retries = 0;
+        let option = libslop::TmuxOption::SlopdCodexResumeRetries.as_str();
+        // None means the launch environment is known only to this process.
+        let mut left = remaining.unwrap_or(RESUME_RETRIES).min(RESUME_RETRIES);
+        if remaining.is_some() {
+            let _ = super::tmux_set_pane_option(&config, &id, option, &left.to_string()).await;
+        }
         while tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(150)).await;
             if !panes
@@ -39,7 +54,7 @@ pub(super) fn watch_resume(context: &super::RestoreContext<'_>, id: &str, env: V
                     "-p",
                     "-t",
                     &id,
-                    "#{pane_dead} #{pane_dead_status} #{pane_tty} #{@slopd_session_id}",
+                    "#{pane_dead} #{pane_dead_status} #{pane_tty} #{cursor_flag} #{@slopd_session_id}",
                 ])
                 .output()
                 .await
@@ -50,15 +65,17 @@ pub(super) fn watch_resume(context: &super::RestoreContext<'_>, id: &str, env: V
                 break;
             }
             let fields = String::from_utf8_lossy(&info.stdout);
-            let mut fields = fields.trim_end().splitn(4, ' ');
+            let mut fields = fields.trim_end().splitn(5, ' ');
             let dead = fields.next() == Some("1");
             let status = fields.next();
             let tty = fields.next().unwrap_or_default();
+            // A selection menu also uses › but hides the input cursor.
+            let cursor = fields.next() == Some("1");
             let Some(bound) = fields.next() else { continue };
             if bound != session {
                 break;
             }
-            if !dead && !super::raw_terminal(tty) {
+            if !dead && (!cursor || !super::raw_terminal(tty)) {
                 continue;
             }
             let mut capture = super::tmux(&config);
@@ -77,19 +94,23 @@ pub(super) fn watch_resume(context: &super::RestoreContext<'_>, id: &str, env: V
                 // Never restart a completed session, a different error, or a
                 // process the user has already interacted with.
                 if status != Some("1")
-                    || retries >= 4
+                    || left == 0
                     || *state.detailed_state.lock().unwrap()
                         != libslop::PaneDetailedState::BootingUp
                     || !routing_timeout(&screen)
                 {
                     break;
                 }
-                retries += 1;
+                left -= 1;
                 tracing::warn!(
-                    "backup: Codex routing timed out on {id}, retrying resume ({retries}/4)"
+                    "backup: Codex routing timed out on {id}, retrying resume ({}/{RESUME_RETRIES})",
+                    RESUME_RETRIES - left
                 );
                 // Without -k tmux refuses to replace a process that is live.
                 let mut cmd = super::tmux(&config);
+                if remaining.is_some() {
+                    cmd.args(["set-option", "-pt", &id, option, &left.to_string(), ";"]);
+                }
                 cmd.args(["respawn-pane", "-t", &id]);
                 for value in &env {
                     cmd.args(["-e", value]);
@@ -109,6 +130,7 @@ pub(super) fn watch_resume(context: &super::RestoreContext<'_>, id: &str, env: V
                     &panes,
                 )
                 .await;
+                let _ = super::tmux_unset_pane_option(&config, &id, option).await;
                 break;
             }
         }
@@ -120,8 +142,16 @@ fn composer_ready(screen: &str) -> bool {
     let mut lines = screen.lines().rev().map(str::trim);
     lines
         .find(|line| line.starts_with('›'))
-        .is_some_and(|prompt| !prompt.starts_with("› Error:"))
-        && !lines.any(|line| matches!(line, "Resuming session…" | "Resuming session..."))
+        .is_some_and(|prompt| {
+            let text = prompt.trim_start_matches('›').trim_start();
+            !text.starts_with("Error:")
+                && !text
+                    .split_once(". ")
+                    .is_some_and(|(number, _)| number.parse::<u32>().is_ok())
+        })
+        && !lines
+            .find(|line| !line.is_empty() && !line.chars().all(|c| c == '─'))
+            .is_some_and(|line| matches!(line, "Resuming session…" | "Resuming session..."))
 }
 
 fn routing_timeout(screen: &str) -> bool {
@@ -575,6 +605,19 @@ mod tests {
             "{failure}\nError: missing session"
         )));
         assert!(!routing_timeout("Error: sign in required"));
+    }
+
+    #[test]
+    fn resume_requires_the_live_composer_not_a_menu_or_old_message() {
+        assert!(!composer_ready(
+            "Hooks need review\n› 1. Review hooks\n  2. Trust all and continue"
+        ));
+        assert!(!composer_ready(
+            "Resuming session...\n────\n› Ask Codex to do anything"
+        ));
+        assert!(composer_ready(
+            "Resuming session…\n\n• End of previous reply\n────\n› Ask Codex to do anything"
+        ));
     }
 
     #[test]

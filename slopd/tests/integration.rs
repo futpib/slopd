@@ -19184,6 +19184,26 @@ fn opencode_reboot_fixture() -> (TestEnv, tempfile::TempDir, String) {
 
 #[test]
 fn codex_reboot_waits_for_the_composer_and_retries_routing_in_place() {
+    exercise_codex_reboot(ResumeRestart::None);
+}
+
+#[test]
+fn codex_reboot_keeps_the_checkpoint_during_a_daemon_restart() {
+    exercise_codex_reboot(ResumeRestart::DuringLookup);
+}
+
+#[test]
+fn codex_reboot_reuses_a_pane_that_timed_out_while_slopd_was_down() {
+    exercise_codex_reboot(ResumeRestart::AfterTimeout);
+}
+
+enum ResumeRestart {
+    None,
+    DuringLookup,
+    AfterTimeout,
+}
+
+fn exercise_codex_reboot(restart: ResumeRestart) {
     build_bin("mock_codex");
     let (env, home) = backup_env("[backup]\nauto_restore = true\ninterval_secs = 1").unwrap();
     let wrapper = home.path().join("codex.sh");
@@ -19202,6 +19222,10 @@ fn codex_reboot_waits_for_the_composer_and_retries_routing_in_place() {
                 printf '› Error: account/read failed: account/read failed: workspace routing discovery t\r\nimed out (code -32603)\r\n'
                 exit 1
             fi
+            stty raw
+            printf '\033[?25lHooks need review\r\n› 1. Review hooks\r\n  2. Trust all and continue\r\n'
+            while [ ! -e "$CODEX_HOME/skip-review" ]; do sleep 0.05; done
+            printf '\033[2J\033[H\033[?25h'
             ;;
         esac
         exec "$@"
@@ -19219,6 +19243,12 @@ fn codex_reboot_waits_for_the_composer_and_retries_routing_in_place() {
             .status
             .success()
     );
+    // The last record in the saved rollout would normally recover Ready.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while env.pane_state(pane.trim()).0 != libslop::PaneState::Ready {
+        assert!(Instant::now() < deadline, "original turn never finished");
+        std::thread::sleep(Duration::from_millis(40));
+    }
     sigint_child(daemon);
     let saved = latest_lifecycle_checkpoint(&env);
     assert_eq!(saved.len(), 1);
@@ -19231,18 +19261,59 @@ fn codex_reboot_waits_for_the_composer_and_retries_routing_in_place() {
         assert!(Instant::now() < deadline, "resume never started");
         std::thread::sleep(Duration::from_millis(40));
     }
-    std::thread::sleep(Duration::from_millis(800));
     let first = std::fs::read_to_string(&attempts).unwrap();
-    assert_eq!(
-        env.pane_state(first.trim()).0,
-        libslop::PaneState::BootingUp
-    );
-    assert!(
-        !std::fs::read_to_string(&journal)
-            .unwrap()
-            .contains("restore_resolved")
-    );
-    std::fs::write(dir.join("retry"), "").unwrap();
+    let assert_open = || {
+        assert_eq!(
+            env.pane_state(first.trim()).0,
+            libslop::PaneState::BootingUp
+        );
+        let events = std::fs::read_to_string(&journal).unwrap();
+        assert!(!events.contains("restore_resolved"), "{events}");
+        assert!(checkpoint_from_journal(&journal).is_empty());
+    };
+    std::thread::sleep(Duration::from_millis(500));
+    assert_open();
+    let pane_field = |format: &str| {
+        let output = env
+            .tmux
+            .tmux()
+            .args(["display-message", "-p", "-t", first.trim(), format])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let daemon = if matches!(restart, ResumeRestart::DuringLookup) {
+        sigint_child(daemon);
+        let daemon = env.spawn_slopd();
+        std::thread::sleep(Duration::from_millis(500));
+        assert_open();
+        daemon
+    } else {
+        daemon
+    };
+    let daemon = if matches!(restart, ResumeRestart::AfterTimeout) {
+        sigint_child(daemon);
+        std::fs::write(dir.join("retry"), "").unwrap();
+        while pane_field("#{pane_dead}") != "1" {
+            assert!(Instant::now() < deadline, "first resume never exited");
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        env.spawn_slopd()
+    } else {
+        std::fs::write(dir.join("retry"), "").unwrap();
+        daemon
+    };
+    while std::fs::read_to_string(&attempts).unwrap().lines().count() < 2 {
+        assert!(Instant::now() < deadline, "retry never started");
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    // A numbered selection uses the same glyph as the input prompt.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_open();
+    assert_eq!(pane_field("#{@slopd_codex_resume_retries}"), "3");
+    assert_eq!(std::fs::read_to_string(&attempts).unwrap(), first.repeat(2));
+    std::fs::write(dir.join("skip-review"), "").unwrap();
     while !std::fs::read_to_string(&journal)
         .unwrap()
         .contains("restore_resolved")
@@ -19256,6 +19327,7 @@ fn codex_reboot_waits_for_the_composer_and_retries_routing_in_place() {
     assert_eq!(restored[0].session_id, saved[0].session_id);
     assert_eq!(restored[0].tags, ["saved"]);
     assert_eq!(env.pane_state(first.trim()).0, libslop::PaneState::Ready);
+    assert_eq!(pane_field("#{@slopd_codex_resume_retries}"), "");
     assert!(
         env.slopctl(&["send", first.trim(), "after reboot"])
             .status

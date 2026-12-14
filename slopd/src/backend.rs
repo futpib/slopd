@@ -907,6 +907,29 @@ impl BackendLifecycle for CodexBackend {
             .panes
             .get_or_insert(context.pane_id)
             .set_runtime(PaneRuntime::Codex(CodexState));
+        if let Some(session) = context.options.resuming_codex() {
+            let (env, retries) = context
+                .config
+                .resolve_account(context.options.account.as_deref())
+                .map(|account| {
+                    let env = pane_environment(
+                        context.config,
+                        libslop::Backend::Codex,
+                        account.config_dir.as_deref(),
+                    );
+                    (env, context.options.codex_resume_retries)
+                })
+                .unwrap_or_default();
+            codex::watch_resume(
+                context.config,
+                context.panes,
+                context.event_tx,
+                context.pane_id,
+                session,
+                env,
+                Some(retries),
+            );
+        }
         Ok(())
     }
 
@@ -970,7 +993,20 @@ impl BackendLifecycle for CodexBackend {
             .panes
             .get_or_insert(&id)
             .set_runtime(PaneRuntime::Codex(CodexState));
-        codex::watch_resume(&context, &id, env);
+        // A revival can supply arbitrary environment overrides. Never
+        // persist those values or retry without them after a daemon restart.
+        codex::watch_resume(
+            context.config,
+            context.panes,
+            context.event_tx,
+            &id,
+            context.session_id,
+            env,
+            context
+                .extra_env
+                .is_empty()
+                .then_some(codex::RESUME_RETRIES),
+        );
         Ok(id)
     }
 }
