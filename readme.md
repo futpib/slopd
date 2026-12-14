@@ -687,10 +687,11 @@ journal. It stores boot, pane and session identifiers and the backend, with
 no prompt text. The state printed in an older checkpoint can be stale, so
 slopd requires a matching active turn and waits for the same session to
 resume. It skips idle, completed, cancelled and waiting-for-input panes,
-sessions that have already received new input, and sessions already running.
-Restarting slopd or tmux in the same boot never triggers this prompt. If the
-boot ID or the activity record is missing, restore proceeds without sending
-anything.
+sessions that have already received new input, and sessions opened outside
+the restore. A daemon restart during recovery can finish a pending
+continuation only on the exact pane created by that restore. Restarting
+slopd or tmux alone never qualifies a turn for continuation. If the boot ID
+or the activity record is missing, restore proceeds without sending anything.
 
 **Pending restore (with `auto_restore` off).** When slopd starts into a fresh
 generation and `auto_restore` is off, it does *not* resurrect the panes. The

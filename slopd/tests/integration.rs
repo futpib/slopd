@@ -13650,8 +13650,75 @@ mod reboot_continuation {
     }
 
     #[test]
-    fn manual_reboot_restore_continues_a_claude_turn_but_not_idle_compaction() {
-        for submitted in [true, false] {
+    fn daemon_restart_during_restore_keeps_only_uncancelled_turns() {
+        build_bin("mock_codex");
+        let (env, home) = backup_env(
+            "[backup]\nauto_restore = true\nauto_continue_on_restore = true\ninterval_secs = 3600",
+        )
+        .unwrap();
+        let dir = home.path().join("codex");
+        let wrapper = home.path().join("delay-resume.sh");
+        std::fs::write(
+            &wrapper,
+            r#"
+            set -eu
+            case " $* " in
+            *" resume "*)
+                stty raw
+                printf '  Resuming session…\r\n› \r\n'
+                while [ ! -e "$CODEX_HOME/release" ]; do sleep 0.05; done
+                printf '\033[2J\033[H'
+                ;;
+            esac
+            exec "$@"
+        "#,
+        )
+        .unwrap();
+        env.append_config(&format!(
+            "\n[accounts.resume]\nbackend = \"codex\"\nconfig_dir = {dir:?}\nexecutable = [\"/bin/sh\", {wrapper:?}, {:?}, \"--mock-session-start=lazy\"]\n",
+            cargo_bin("mock_codex"),
+        ));
+        let daemon = boot(&env, FIRST);
+        launch(&env, "work", "::mock active", Busy);
+        launch(&env, "cancel", "::mock active", Busy);
+        sigint_child(daemon);
+        reboot_tmux(&env);
+        let daemon = boot(&env, NEXT);
+        let loading = rows(&env);
+        assert_eq!(loading.len(), 2);
+        assert!(
+            loading
+                .iter()
+                .all(|p| p.state == libslop::PaneState::BootingUp)
+        );
+        let cancel = loading.iter().find(|p| p.tags == ["cancel"]).unwrap();
+        assert!(
+            env.slopctl(&["interrupt", &cancel.pane_id])
+                .status
+                .success()
+        );
+        sigint_child(daemon);
+        let daemon = boot(&env, NEXT);
+        std::fs::write(dir.join("release"), "").unwrap();
+        restored(&env);
+        let work = loading.iter().find(|p| p.tags == ["work"]).unwrap();
+        wait_for("resumed work", || {
+            continues(&env, work) == 1 && env.pane_state(&work.pane_id).0 == Ready
+        });
+        assert_eq!(continues(&env, cancel), 0);
+        for pane in rows(&env) {
+            assert!(
+                loading
+                    .iter()
+                    .any(|p| p.pane_id == pane.pane_id && p.session_id == pane.session_id)
+            );
+        }
+        sigint_child(daemon);
+    }
+
+    #[test]
+    fn manual_restore_skips_idle_compaction_and_already_open_claude_sessions() {
+        for (submitted, reopened) in [(true, false), (false, false), (true, true)] {
             let (env, _home) = environment("auto_restore = false\nauto_continue_on_restore = true");
             let daemon = boot(&env, FIRST);
             let id = run_and_wait(&env);
@@ -13678,16 +13745,22 @@ mod reboot_continuation {
             reboot_tmux(&env);
             let daemon = boot(&env, NEXT);
             assert!(rows(&env).is_empty());
+            if reopened {
+                // This mock always opens the same session ID. It is already
+                // live when restore begins, outside the checkpoint's control.
+                run_and_wait(&env);
+            }
             let restore = env.slopctl(&["restore"]);
             assert!(restore.status.success(), "{restore:?}");
             let panes = rows(&env);
             assert_eq!(panes.len(), 1);
-            if submitted {
+            let resume = submitted && !reopened;
+            if resume {
                 wait_for("Claude continuation", || continues(&env, &panes[0]) == 1);
             }
             assert!(env.slopctl(&["restore"]).status.success());
             std::thread::sleep(Duration::from_millis(350));
-            assert_eq!(continues(&env, &panes[0]), usize::from(submitted));
+            assert_eq!(continues(&env, &panes[0]), usize::from(resume));
             sigint_child(daemon);
         }
     }

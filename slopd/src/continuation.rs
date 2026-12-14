@@ -13,12 +13,35 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Destination {
+    generation: journal::GenerationKey,
+    pane_id: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Turn {
     boot_id: String,
     generation: journal::GenerationKey,
     pane_id: String,
     backend: libslop::Backend,
     session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restoring: Option<Destination>,
+}
+
+impl Turn {
+    fn matches(&self, source: &journal::GenerationKey, pane: &libslop::PaneInfo) -> bool {
+        &self.generation == source
+            && self.pane_id == pane.pane_id
+            && self.backend == pane.backend
+            && Some(self.session_id.as_str()) == pane.session_id.as_deref()
+    }
+
+    fn restoring_to(&self, generation: &journal::GenerationKey, pane_id: &str) -> bool {
+        self.restoring
+            .as_ref()
+            .is_some_and(|d| &d.generation == generation && d.pane_id == pane_id)
+    }
 }
 
 pub(super) struct ActiveTurns {
@@ -108,9 +131,9 @@ impl ActiveTurns {
         true
     }
 
-    fn update(&self, pane_id: &str, running: Option<&PaneState>) {
+    fn update(&self, pane_id: &str, state: &PaneState, running: bool) {
         let generation = self.journal.current_generation();
-        let next = running.and_then(|state| {
+        let next = running.then_some(state).and_then(|state| {
             let identity = state.identity.lock().unwrap();
             Some(Turn {
                 boot_id: self.boot_id.clone(),
@@ -118,13 +141,20 @@ impl ActiveTurns {
                 pane_id: pane_id.to_string(),
                 backend: identity.backend,
                 session_id: identity.session_id.clone()?,
+                restoring: None,
             })
         });
         let mut turns = self.turns.lock().unwrap();
+        // Persist a takeover or interrupt during startup, even if slopd
+        // restarts before this batch finishes.
+        let before = turns.len();
+        if state.activity.touched.load(Ordering::Acquire) {
+            turns.retain(|t| !t.restoring_to(&generation, pane_id));
+        }
         let existing = turns
             .iter()
             .position(|t| t.generation == generation && t.pane_id == pane_id);
-        if existing.map(|i| &turns[i]) == next.as_ref() {
+        if turns.len() == before && existing.map(|i| &turns[i]) == next.as_ref() {
             return;
         }
         if let Some(i) = existing {
@@ -136,23 +166,40 @@ impl ActiveTurns {
         self.save(&turns);
     }
 
+    // A restart during startup may leave the new pane running. Only accept
+    // the exact destination spawned by this checkpoint, never an unrelated
+    // live session that happens to have the same backend session ID.
+    pub(super) fn bind_restore(
+        &self,
+        source: &journal::GenerationKey,
+        saved: &libslop::PaneInfo,
+        pane_id: &str,
+    ) {
+        let generation = self.journal.current_generation();
+        let mut turns = self.turns.lock().unwrap();
+        if let Some(turn) = turns.iter_mut().find(|t| t.matches(source, saved)) {
+            turn.restoring = Some(Destination {
+                generation,
+                pane_id: pane_id.to_string(),
+            });
+            self.save(&turns);
+        }
+    }
+
     // Consume before dispatch, including on partial restores. Another reboot
     // can replay the old checkpoint until the last missing session recovers.
-    fn claim(&self, source: &journal::GenerationKey, saved: &libslop::PaneInfo) -> bool {
-        if source == &self.journal.current_generation() {
+    fn claim(&self, source: &journal::GenerationKey, target: &RestoreTarget) -> bool {
+        let generation = self.journal.current_generation();
+        if source == &generation {
             return false;
         }
         let mut turns = self.turns.lock().unwrap();
-        let Some(index) = turns.iter().position(|t| {
-            &t.generation == source
-                && t.pane_id == saved.pane_id
-                && t.backend == saved.backend
-                && Some(t.session_id.as_str()) == saved.session_id.as_deref()
-        }) else {
+        let Some(index) = turns.iter().position(|t| t.matches(source, &target.saved)) else {
             return false;
         };
         let previous = turns.swap_remove(index);
         self.save(&turns)
+            && previous.restoring_to(&generation, &target.id)
             && uuid::Uuid::parse_str(&previous.boot_id)
                 .is_ok_and(|id| !id.is_nil() && id.to_string() != self.boot_id)
     }
@@ -215,13 +262,13 @@ impl PaneMap {
         }
         let running =
             status == libslop::PaneState::Busy && state.activity.in_turn.load(Ordering::Acquire);
-        active.update(pane_id, running.then_some(state));
+        active.update(pane_id, state, running);
     }
 
     pub(super) fn forget_turn(&self, pane_id: &str, state: &PaneState) {
         state.activity.in_turn.store(false, Ordering::Release);
         if let Some(active) = &self.active_turns {
-            active.update(pane_id, None);
+            active.update(pane_id, state, false);
         }
     }
 
@@ -235,10 +282,7 @@ impl PaneMap {
             return;
         };
         for target in targets {
-            if !active.claim(source, &target.saved)
-                || !target.spawned
-                || !config.backup.auto_continue_on_restore
-            {
+            if !active.claim(source, target) || !config.backup.auto_continue_on_restore {
                 continue;
             }
             let id = target.id.clone();

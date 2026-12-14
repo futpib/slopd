@@ -4119,6 +4119,7 @@ async fn async_main() {
                 &pane_registered,
                 &session_lock,
                 &lifecycle,
+                Some(&source),
                 restore_panes_info,
                 None,
                 &[],
@@ -5900,6 +5901,7 @@ async fn restore_panes(
     pane_registered: &PaneRegistered,
     session_lock: &SessionLock,
     lifecycle: &LifecycleJournal,
+    source: Option<&journal::GenerationKey>,
     manifest: Vec<libslop::PaneInfo>,
     parents: Option<SessionParents>,
     extra_env: &[(String, String)],
@@ -6037,6 +6039,9 @@ async fn restore_panes(
             }
         };
 
+        if let (Some(active), Some(source)) = (&panes.active_turns, source) {
+            active.bind_restore(source, &p, &new_id);
+        }
         let _ = tmux_set_pane_option(
             config,
             &new_id,
@@ -8802,6 +8807,7 @@ async fn handle_request(
                 pane_registered,
                 session_lock,
                 lifecycle,
+                Some(&source),
                 manifest,
                 parents,
                 &[],
@@ -8920,6 +8926,7 @@ async fn handle_request(
                 pane_registered,
                 session_lock,
                 lifecycle,
+                None,
                 vec![grave.pane.clone()],
                 pending.as_ref().map(|p| p.parents.clone()),
                 &env,
