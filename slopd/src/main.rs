@@ -6960,9 +6960,19 @@ async fn handle_request(
                 failure_emitted = true;
             }
 
+            // Codex can emit SessionStart(source=compact) after PostCompact
+            // in the middle of a turn. Refresh the binding above without
+            // signalling Ready or clearing that turn's reboot eligibility.
+            let compacting_turn = event == "SessionStart"
+                && payload["source"] == "compact"
+                && bound_session_id
+                    .as_deref()
+                    .is_some_and(|id| payload["session_id"] == id)
+                && pane_state.activity.in_turn();
+
             // Unified state transition via reducer.
             {
-                if !stale_grok_terminal {
+                if !stale_grok_terminal && !compacting_turn {
                     let pane_state = panes.get_or_insert(pane);
                     let current = pane_state.detailed_state.lock().unwrap().clone();
                     // Grok's /compact is a turn of its own that ends in Stop,

@@ -13597,6 +13597,25 @@ mod reboot_continuation {
                 && env.pane_state(&cancelled).0 == Ready
         });
         let before = rows(&env);
+        // Codex announces the same session again after auto-compaction.
+        // Only the pane with work still in progress should remain busy.
+        for (id, expected) in [(&done, Ready), (&interrupted, Busy)] {
+            let pane = before.iter().find(|p| p.pane_id == *id).unwrap();
+            for event in ["PostCompact", "SessionStart"] {
+                let mut payload = serde_json::json!({
+                    "session_id": pane.session_id, "transcript_path": pane.transcript_path,
+                    "hook_event_name": event,
+                });
+                if event == "PostCompact" {
+                    payload["trigger"] = "auto".into();
+                } else {
+                    payload["source"] = "compact".into();
+                }
+                let hook = fire_hook(&env, event, &payload.to_string(), Some(id));
+                assert!(hook.status.success(), "{hook:?}");
+            }
+            assert_eq!(env.pane_state(id).0, expected);
+        }
         let late_path = before
             .iter()
             .find(|p| p.pane_id == late)

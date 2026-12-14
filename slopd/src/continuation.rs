@@ -215,6 +215,10 @@ pub(super) struct Activity {
 }
 
 impl Activity {
+    pub(super) fn in_turn(&self) -> bool {
+        self.in_turn.load(Ordering::Acquire)
+    }
+
     pub(super) fn submitted(&self) {
         self.touch();
         self.in_turn.store(true, Ordering::Release);
@@ -251,18 +255,16 @@ impl PaneMap {
     }
 
     pub(super) fn track_turn(&self, pane_id: &str, state: &PaneState) {
-        let Some(active) = &self.active_turns else {
-            return;
-        };
         let status = state.detailed_state.lock().unwrap().to_simple();
         if status == libslop::PaneState::Ready {
             state.activity.in_turn.store(false, Ordering::Release);
         } else if status != libslop::PaneState::BootingUp {
             state.activity.touch();
         }
-        let running =
-            status == libslop::PaneState::Busy && state.activity.in_turn.load(Ordering::Acquire);
-        active.update(pane_id, state, running);
+        if let Some(active) = &self.active_turns {
+            let running = status == libslop::PaneState::Busy && state.activity.in_turn();
+            active.update(pane_id, state, running);
+        }
     }
 
     pub(super) fn forget_turn(&self, pane_id: &str, state: &PaneState) {
