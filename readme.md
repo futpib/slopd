@@ -211,8 +211,17 @@ Or build without installing:
 cargo build --workspace --release
 ```
 
-For a source installation with systemd, install the user unit and enable the
-daemon. Package maintainers should adjust `ExecStart` to the installed binary.
+### Running without systemd
+
+Run `slopd` in the foreground, directly or under a supervisor. It starts tmux
+itself. No systemd tools or user bus are required. If you use a supervisor,
+configure it to stop only the daemon so the tmux server and agents survive
+a restart.
+
+### Optional systemd user service
+
+For a source installation, install the user unit and enable the daemon.
+Package maintainers should adjust `ExecStart` to the installed binary.
 
 ```bash
 mkdir -p ~/.config/systemd/user
@@ -226,8 +235,8 @@ may start the server, it runs `tmux new-session` through
 `systemd-run --user --scope`. The server stays in its own transient scope.
 On systemd-enabled tmux, pane scopes follow the server's unit, so stopping
 slopd leaves agents running. The scope goes away when the server exits.
-There is no separate service to enable. Manual launches without that
-environment variable run tmux directly.
+There is no separate tmux service to enable. Leave `SLOPD_TMUX_SCOPE` unset
+outside the systemd unit.
 
 For a custom `[tmux] socket`, set `start_server = true` to let slopd start the
 server in the same way. Otherwise, start the server yourself first. Keep its

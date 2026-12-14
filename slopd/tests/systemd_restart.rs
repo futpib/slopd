@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use support::{Sandbox, output, run, wait};
+use support::{Process, Sandbox, output, run, wait};
 
 fn ctl(args: &[&str]) -> String {
     run(Command::new("systemctl").arg("--user").args(args))
@@ -46,8 +46,76 @@ impl Drop for Unit {
     }
 }
 
+fn restart_sandbox(keep_runtime: bool) -> Sandbox {
+    for name in ["slopd", "slopctl", "mock_claude"] {
+        build_bin(name);
+    }
+    let sandbox = Sandbox::new("slopd-restart-test-", keep_runtime);
+    fs::write(sandbox.path("slopd.toml"), format!(
+        "config_dir = {}\n[tmux]\nsocket = {}\nstart_server = true\n[run]\nslopctl = {}\nexecutable = {}\nstart_directory = {}\n[backup]\nauto_backup = false\nauto_restore = false\n",
+        json!(sandbox.path("claude")), json!(sandbox.path("tmux.sock")), json!(cargo_bin("slopctl")),
+        json!(cargo_bin("mock_claude")), json!(sandbox.root.path()))).unwrap();
+    sandbox
+}
+
+#[test]
+fn standalone_restart_without_systemd() {
+    if Command::new("tmux")
+        .arg("-V")
+        .output()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        eprintln!("skipping: tmux not found");
+        return;
+    }
+    let sandbox = restart_sandbox(false);
+    // The private PATH contains only the guarded tmux command and the hook shell.
+    std::os::unix::fs::symlink("/bin/sh", sandbox.path("bin/sh")).unwrap();
+    let start = || {
+        let mut daemon = Process(
+            sandbox
+                .command(cargo_bin("slopd"))
+                .env("PATH", sandbox.path("bin"))
+                .env("HOME", sandbox.root.path())
+                .env("SHELL", "/bin/sh")
+                .env_remove("DBUS_SESSION_BUS_ADDRESS")
+                .arg("--config")
+                .arg(sandbox.path("slopd.toml"))
+                .arg("--socket")
+                .arg(sandbox.path("slopd.sock"))
+                .spawn()
+                .unwrap(),
+        );
+        wait("standalone daemon", 10, || {
+            assert!(daemon.0.try_wait().unwrap().is_none(), "daemon exited");
+            output(sandbox.cli().arg("status")).status.success()
+        });
+        daemon
+    };
+    let daemon = start();
+    let pane = run(sandbox.cli().arg("run"));
+    let identity =
+        |id: &str| sandbox.tmux(&["display-message", "-p", "-t", id, "#{pid} #{pane_pid}"]);
+    let original = identity(&pane);
+    drop(daemon);
+    assert_eq!(identity(&pane), original);
+
+    let _daemon = start();
+    assert_eq!(identity(&pane), original);
+    run(sandbox
+        .cli()
+        .args(["send", "--timeout", "10", &pane, "after restart"]));
+    let (server, _) = original.split_once(' ').unwrap();
+    sandbox.tmux(&["kill-server"]);
+    wait("private server exit", 10, || {
+        process_identity(server).is_none()
+    });
+    let replacement = run(sandbox.cli().arg("run"));
+    assert_ne!(identity(&replacement).split_once(' ').unwrap().0, server);
+}
+
 fn exercise(scoped: bool) {
-    let sandbox = Sandbox::new("slopd-restart-test-", true);
+    let sandbox = restart_sandbox(true);
     let prefix = sandbox.root.path().file_name().unwrap().to_str().unwrap();
     // The unit drops before the private server and temporary directory.
     let unit = Unit {
@@ -55,10 +123,6 @@ fn exercise(scoped: bool) {
         directory: PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join("systemd/user"),
     };
     fs::create_dir_all(&unit.directory).unwrap();
-    fs::write(sandbox.path("slopd.toml"), format!(
-        "config_dir = {}\n[tmux]\nsocket = {}\nstart_server = true\n[run]\nslopctl = {}\nexecutable = {}\nstart_directory = {}\n[backup]\nauto_backup = false\nauto_restore = false\n",
-        json!(sandbox.path("claude")), json!(sandbox.path("tmux.sock")), json!(cargo_bin("slopctl")),
-        json!(cargo_bin("mock_claude")), json!(sandbox.root.path()))).unwrap();
     let mut service = include_str!("../../slopd.service").to_owned();
     if !scoped {
         // Keep KillMode=process but reproduce the old daemon-owned server.
@@ -226,9 +290,6 @@ fn exercise(scoped: bool) {
 #[test]
 #[ignore = "requires a systemd user manager and systemd-enabled tmux"]
 fn systemd_restart_preserves_agent_processes() {
-    for name in ["slopd", "slopctl", "mock_claude"] {
-        build_bin(name);
-    }
     exercise(false);
     exercise(true);
 }
