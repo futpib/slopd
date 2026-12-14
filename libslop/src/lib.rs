@@ -2522,12 +2522,12 @@ pub struct SlopdTmuxConfig {
     /// [`SLOPD_TMUX_SESSION`]). Usually only worth changing to run more than one
     /// slopd instance against the same tmux server/socket.
     pub session: Option<String>,
-    /// Run `tmux start-server` on startup (default: true when socket is not set).
+    /// Allow slopd to start a missing tmux server (default: true when socket is not set).
     pub start_server: Option<bool>,
 }
 
 impl SlopdTmuxConfig {
-    /// Whether slopd should run `tmux start-server` on startup.
+    /// Whether slopd may start a missing tmux server.
     pub fn should_start_server(&self) -> bool {
         self.start_server.unwrap_or(self.socket.is_none())
     }

@@ -1,10 +1,9 @@
 [Unit]
 Description=slopd — Claude agent session manager
 Documentation=https://github.com/futpib/slopd
-Requires=slopd-tmux.service
-After=slopd-tmux.service
 
 [Service]
+Environment=SLOPD_TMUX_SCOPE=1
 ExecStart=%h/.cargo/bin/slopd
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure

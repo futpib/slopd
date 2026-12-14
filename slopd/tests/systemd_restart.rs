@@ -21,59 +21,48 @@ fn process_identity(pid: &str) -> Option<(String, String)> {
     (fields[0] != "Z").then(|| (pid.to_owned(), fields[19].to_owned()))
 }
 
-struct Units {
+struct Unit {
     daemon: String,
-    owner: String,
     directory: PathBuf,
 }
 
-impl Drop for Units {
+impl Drop for Unit {
     fn drop(&mut self) {
         if std::thread::panicking() {
             let log = output(Command::new("journalctl").args([
                 "--user",
                 "-u",
                 &self.daemon,
-                "-u",
-                &self.owner,
                 "--no-pager",
                 "-n",
                 "100",
             ]));
             eprintln!("{}", String::from_utf8_lossy(&log.stdout));
         }
-        for unit in [&self.daemon, &self.owner] {
-            let _ = output(Command::new("systemctl").args(["--user", "stop", unit]));
-            let _ = fs::remove_file(self.directory.join(unit));
-        }
+        let _ = output(Command::new("systemctl").args(["--user", "stop", &self.daemon]));
+        let _ = fs::remove_file(self.directory.join(&self.daemon));
         let _ = output(Command::new("systemctl").args(["--user", "daemon-reload"]));
-        for unit in [&self.daemon, &self.owner] {
-            let _ = output(Command::new("systemctl").args(["--user", "reset-failed", unit]));
-        }
+        let _ = output(Command::new("systemctl").args(["--user", "reset-failed", &self.daemon]));
     }
 }
 
-fn exercise(with_companion: bool) {
+fn exercise(scoped: bool) {
     let sandbox = Sandbox::new("slopd-restart-test-", true);
     let prefix = sandbox.root.path().file_name().unwrap().to_str().unwrap();
-    // Units drop before the private server and temporary directory.
-    let units = Units {
+    // The unit drops before the private server and temporary directory.
+    let unit = Unit {
         daemon: format!("{prefix}.service"),
-        owner: format!("{prefix}-tmux.service"),
         directory: PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join("systemd/user"),
     };
-    fs::create_dir_all(&units.directory).unwrap();
+    fs::create_dir_all(&unit.directory).unwrap();
     fs::write(sandbox.path("slopd.toml"), format!(
         "config_dir = {}\n[tmux]\nsocket = {}\nstart_server = true\n[run]\nslopctl = {}\nexecutable = {}\nstart_directory = {}\n[backup]\nauto_backup = false\nauto_restore = false\n",
         json!(sandbox.path("claude")), json!(sandbox.path("tmux.sock")), json!(cargo_bin("slopctl")),
         json!(cargo_bin("mock_claude")), json!(sandbox.root.path()))).unwrap();
-    let mut service =
-        include_str!("../../slopd.service").replace("slopd-tmux.service", &units.owner);
-    if !with_companion {
+    let mut service = include_str!("../../slopd.service").to_owned();
+    if !scoped {
         // Keep KillMode=process but reproduce the old daemon-owned server.
-        service = service
-            .replace(&format!("Requires={}\n", units.owner), "")
-            .replace(&format!("After={}\n", units.owner), "");
+        service.push_str("\n[Service]\nUnsetEnvironment=SLOPD_TMUX_SCOPE\n");
     }
     service = service.replace(
         "ExecStart=%h/.cargo/bin/slopd",
@@ -104,21 +93,12 @@ fn exercise(with_companion: bool) {
             ))
         ));
     }
-    let companion = include_str!("../../slopd-tmux.service").replace(
-        "/usr/bin/tmux start-server",
-        &format!(
-            "{} -S {} -f /dev/null start-server",
-            json!(sandbox.real_tmux),
-            json!(sandbox.path("tmux.sock"))
-        ),
-    );
-    fs::write(units.directory.join(&units.daemon), service).unwrap();
-    fs::write(units.directory.join(&units.owner), companion).unwrap();
+    fs::write(unit.directory.join(&unit.daemon), service).unwrap();
     ctl(&["daemon-reload"]);
-    ctl(&["start", &units.daemon]);
+    ctl(&["start", &unit.daemon]);
     let ready = || {
         assert_eq!(
-            property(&units.daemon, "ActiveState"),
+            property(&unit.daemon, "ActiveState"),
             "active",
             "daemon exited"
         );
@@ -175,18 +155,12 @@ fn exercise(with_companion: bool) {
         scope.starts_with("tmux-spawn-"),
         "tmux must support systemd pane scopes"
     );
-    assert_eq!(
-        property(&scope, "PartOf"),
-        if with_companion {
-            &units.owner
-        } else {
-            &units.daemon
-        }
-        .as_str()
-    );
+    let owner = ctl(&["whoami", &original[0].0]);
+    assert_eq!(property(&scope, "PartOf"), owner);
     exchange_prompt("startup");
-    if !with_companion {
-        ctl(&["stop", &units.daemon]);
+    if !scoped {
+        assert_eq!(owner, unit.daemon);
+        ctl(&["stop", &unit.daemon]);
         wait("original pane death", 20, || {
             process_identity(&original[1].0).is_none()
         });
@@ -198,32 +172,57 @@ fn exercise(with_companion: bool) {
         println!("Reproduced: KillMode=process kept tmux alive but its agent scope died.");
         return;
     }
-    assert_eq!(property(&units.owner, "MainPID"), original[0].0);
-    assert_eq!(property(&units.daemon, "ConsistsOf"), "");
-    let mut previous = process_identity(&property(&units.daemon, "MainPID"));
+    assert!(owner.ends_with(".scope"), "tmux owner: {owner}");
+    assert_eq!(property(&owner, "PartOf"), "");
+    assert_eq!(property(&unit.daemon, "ConsistsOf"), "");
+    let mut previous = process_identity(&property(&unit.daemon, "MainPID"));
     for action in ["restart", "stop/start"] {
         if action == "restart" {
-            ctl(&["restart", &units.daemon]);
+            ctl(&["restart", &unit.daemon]);
         } else {
-            ctl(&["stop", &units.daemon]);
+            ctl(&["stop", &unit.daemon]);
             assert_eq!(identity(), original);
-            assert_eq!(property(&units.owner, "ActiveState"), "active");
-            ctl(&["start", &units.daemon]);
+            assert_eq!(property(&owner, "ActiveState"), "active");
+            ctl(&["start", &unit.daemon]);
         }
         wait("restarted control socket", 20, ready);
-        let current = process_identity(&property(&units.daemon, "MainPID"));
+        let current = process_identity(&property(&unit.daemon, "MainPID"));
         assert!(current.is_some() && current != previous);
         previous = current;
         assert_eq!(identity(), original, "server or agent was replaced");
         wait("re-adopted pane", 20, || info().is_some());
         assert_eq!(binding(), saved);
-        assert_eq!(property(&scope, "PartOf"), units.owner);
+        assert_eq!(property(&scope, "PartOf"), owner);
         exchange_prompt(action);
         println!("PASS {action}: same server, agent PID, session, and working prompt exchange.");
     }
+
+    // A replacement server started by a running daemon needs the same isolation.
+    sandbox.tmux(&["kill-server"]);
+    wait("private server exit", 10, || {
+        process_identity(&original[0].0).is_none()
+    });
+    let replacement = run(sandbox.cli().args(["run", "--no-wait"]));
+    let pids = sandbox.tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        &replacement,
+        "#{pid} #{pane_pid}",
+    ]);
+    let (server, agent) = pids.split_once(' ').unwrap();
+    let new_owner = ctl(&["whoami", server]);
+    assert_ne!(new_owner, owner);
+    assert!(new_owner.ends_with(".scope"), "tmux owner: {new_owner}");
+    let new_scope = ctl(&["whoami", agent]);
+    assert_eq!(property(&new_scope, "PartOf"), new_owner);
+    let before = process_identity(agent).unwrap();
+    ctl(&["stop", &unit.daemon]);
+    assert_eq!(process_identity(agent).as_ref(), Some(&before));
+    println!("PASS server recreation: replacement agent survived daemon stop.");
 }
 
-/// Exercise the shipped units through the real user manager and tmux scopes.
+/// Exercise the shipped unit through the real user manager and tmux scopes.
 #[test]
 #[ignore = "requires a systemd user manager and systemd-enabled tmux"]
 fn systemd_restart_preserves_agent_processes() {

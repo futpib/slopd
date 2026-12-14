@@ -211,45 +211,40 @@ Or build without installing:
 cargo build --workspace --release
 ```
 
-For a new source installation, install both systemd user units and enable the
-daemon. Package maintainers must also ship both units; only `slopd.service`
-needs its `ExecStart` adjusted to the packaged binary's location.
+For a source installation with systemd, install the user unit and enable the
+daemon. Package maintainers should adjust `ExecStart` to the installed binary.
 
 ```bash
 mkdir -p ~/.config/systemd/user
-cp slopd.service slopd-tmux.service ~/.config/systemd/user/
+cp slopd.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now slopd
 ```
 
-`slopd-tmux.service` owns the default tmux server independently of the daemon.
-With systemd-enabled tmux, each pane's scope inherits `PartOf` from the server's
-unit. `KillMode=process` alone cannot protect those scopes from a daemon stop.
-The companion service lets `systemctl --user restart slopd` and stop/start keep
-the server, agent processes, and session identities intact. Restarting the tmux
-companion itself terminates its panes.
+The unit sets `SLOPD_TMUX_SCOPE=1`. When slopd needs to create a session and
+may start the server, it runs `tmux new-session` through
+`systemd-run --user --scope`. The server stays in its own transient scope.
+On systemd-enabled tmux, pane scopes follow the server's unit, so stopping
+slopd leaves agents running. The scope goes away when the server exits.
+There is no separate service to enable. Manual launches without that
+environment variable run tmux directly.
 
-When upgrading an existing installation, copying the units does **not** move
-an already-running tmux server or its pane scopes into the companion service.
-Run `slopctl backup` first, and defer the switch until the old tmux server has
-been shut down after finishing its live work (for example, at the next planned
-reboot). Do not stop the old daemon with active panes merely to apply the new
-units. A server started in another service or terminal must also be shut down
-before the companion can own it. This migration preserves saved conversations;
-process continuity requires a separate live cgroup migration.
+For a custom `[tmux] socket`, set `start_server = true` to let slopd start the
+server in the same way. Otherwise, start the server yourself first. Keep its
+socket outside directories removed when slopd stops.
 
-For a custom `[tmux] socket`, use a separate companion unit with the matching
-`tmux -S /path/to/socket` command and point that daemon unit's `Requires` and
-`After` at it. Keep the companion independent: do not add `PartOf=slopd.service`
-or an `ExecStop` that kills tmux to the daemon. If the socket is in a systemd
-`RuntimeDirectory`, let the companion own that directory and preserve it across
-daemon restarts.
+**Upgrading from the companion service.** Remove any local `Requires=` and
+`After=` references to `slopd-tmux.service` from slopd drop-ins. A running
+server keeps its original owner. Stopping the old companion can kill its
+panes. Run `slopctl backup` and let the server finish its work before retiring
+the old unit, for example at the next planned reboot. The new scope applies
+when slopd next starts a server.
 
-The real systemd regression uses isolated temporary units, sockets, config,
-and a mock backend. It first reproduces the old scope-driven pane death, then
-checks the shipped units preserve process and session identities and can still
-exchange prompts after restart and stop/start. Run it on Linux with a user
-systemd manager and a tmux build with systemd scope support:
+The systemd regression uses a private socket, a temporary user unit and a mock
+agent. It reproduces the original failure on explicit stop, then checks process
+and session identity and prompt exchange across restart and stop/start. It
+also checks isolation after replacing the server. Run it with a user systemd
+manager and a tmux build with systemd pane scopes:
 
 ```bash
 cargo test -p slopd --all-features --test systemd_restart -- --ignored --nocapture
@@ -404,7 +399,7 @@ session named `slopd`.
 # Name of the tmux session slopd manages (default: "slopd"). Mainly useful for
 # running more than one slopd instance against the same tmux server.
 # session = "slopd"
-# Run `tmux start-server` during startup. Defaults to true for the default tmux
+# Allow slopd to start a missing tmux server. Defaults to true for the default tmux
 # server and false when a custom socket is configured.
 # start_server = true
 

@@ -75,7 +75,18 @@ enum CliCommand {
 }
 
 fn tmux(config: &libslop::SlopdConfig) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new("tmux");
+    tmux_command(config, false)
+}
+
+fn tmux_command(config: &libslop::SlopdConfig, scoped: bool) -> tokio::process::Command {
+    let mut cmd = if scoped {
+        let mut cmd = tokio::process::Command::new("systemd-run");
+        cmd.args(["--user", "--scope", "--quiet", "--", "tmux"])
+            .env_remove("SLOPD_TMUX_SCOPE");
+        cmd
+    } else {
+        tokio::process::Command::new("tmux")
+    };
     if let Some(socket) = &config.tmux.socket {
         let socket = libslop::expand_path(socket);
         cmd.args(["-S", socket.to_str().unwrap()]);
@@ -3101,52 +3112,88 @@ async fn register_tmux_hooks(config: &libslop::SlopdConfig) {
 
 type SessionLock = Arc<Mutex<()>>;
 
-/// Recreate the slopd tmux session (server + session + hooks) under the lock.
-async fn recreate_slopd_session(config: &libslop::SlopdConfig, session_lock: &SessionLock) {
-    let _guard = session_lock.lock().await;
-
-    // Start the server if needed (it may have exited entirely).
-    if config.tmux.should_start_server() {
-        let _ = tmux(config)
-            .arg("start-server")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .await;
-    }
-
-    // Check again under the lock — another task may have already recreated it.
+/// Return true for an existing session so startup does not restore it twice.
+async fn ensure_tmux_session(config: &libslop::SlopdConfig) -> Result<bool, String> {
     let session = config.tmux.session();
-    let has_session = tmux(config)
-        .args(["has-session", "-t", &session])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+    let has_session = || {
+        let mut cmd = tmux(config);
+        cmd.args(["has-session", "-t", &session])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        cmd
+    };
+    if has_session()
         .status()
-        .await;
-    if matches!(has_session, Ok(s) if s.success()) {
-        return;
+        .await
+        .map_err(|e| format!("tmux has-session: {e}"))?
+        .success()
+    {
+        return Ok(true);
     }
 
-    info!("slopd tmux session is gone, recreating");
-    let _ = tmux(config)
+    // new-session can start the server. tmux marks its pane scopes PartOf
+    // the server's unit, so that unit must survive a stop of slopd.service.
+    let start_server = config.tmux.should_start_server();
+    let scoped = start_server && std::env::var("SLOPD_TMUX_SCOPE").as_deref() == Ok("1");
+    let mut cmd = tmux_command(config, scoped);
+    if !start_server {
+        cmd.arg("-N");
+    }
+    let result = cmd
         .args(["new-session", "-d", "-s", &session])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .await;
-    let _ = tmux(config)
+        .output()
+        .await
+        .map_err(|e| format!("failed to run {:?}: {e}", cmd.as_std().get_program()))?;
+    if result.status.success() {
+        return Ok(false);
+    }
+    // Another client or the server's startup configuration may have won the race.
+    if has_session().status().await.is_ok_and(|s| s.success()) {
+        return Ok(true);
+    }
+    Err(format!(
+        "tmux new-session failed ({}): {}",
+        result.status,
+        String::from_utf8_lossy(&result.stderr).trim()
+    ))
+}
+
+async fn configure_tmux_session(config: &libslop::SlopdConfig) -> Result<(), String> {
+    let output = tmux(config)
         .args([
             "set-option",
             "-t",
-            &session,
+            &config.tmux.session(),
             libslop::TmuxOption::SlopdManaged.as_str(),
             "true",
         ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .await;
+        .output()
+        .await
+        .map_err(|e| format!("tmux set-option: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "failed to mark tmux session: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
     register_tmux_hooks(config).await;
+    Ok(())
+}
+
+/// Recreate the slopd tmux session (server + session + hooks) under the lock.
+async fn recreate_slopd_session(config: &libslop::SlopdConfig, session_lock: &SessionLock) {
+    let _guard = session_lock.lock().await;
+    match ensure_tmux_session(config).await {
+        Ok(true) => return,
+        Ok(false) => info!("recreated slopd tmux session"),
+        Err(e) => {
+            error!("failed to recreate slopd tmux session: {e}");
+            return;
+        }
+    }
+    if let Err(e) = configure_tmux_session(config).await {
+        error!("failed to configure recreated tmux session: {e}");
+    }
 }
 
 /// Check whether a failed tmux output indicates the server or session is gone.
@@ -3864,69 +3911,14 @@ async fn async_main() {
         Arc::new(std::sync::atomic::AtomicU64::new(0));
     let config = initial_config;
 
-    if config.tmux.should_start_server() {
-        tmux(&config)
-            .arg("start-server")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .await
-            .expect("failed to run tmux start-server");
-    } else {
-        let status = tmux(&config)
-            .arg("list-sessions")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .await
-            .expect("failed to run tmux");
-        if !status.success() {
-            error!("tmux is not running");
-            std::process::exit(1);
-        }
-    }
-
-    // Create the slopd session if it doesn't exist
-    let session = config.tmux.session();
-    let has_session = tmux(&config)
-        .args(["has-session", "-t", &session])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .await
-        .expect("failed to run tmux has-session");
-    // Whether slopd's tmux session already existed. False means we are starting
-    // into a fresh tmux server (the common case after a reboot, which wipes the
-    // server) — the trigger for restoring panes from an older checkpoint. True
-    // means a daemon restart against a surviving server, where load_managed_panes
-    // already recovers panes from tmux and restoring from disk would duplicate them.
-    let session_existed = has_session.success();
-    if !has_session.success() {
-        tmux(&config)
-            .args(["new-session", "-d", "-s", &session])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .await
-            .expect("failed to create slopd tmux session");
-    }
-
-    // Mark the session with a user option so it can be identified
-    tmux(&config)
-        .args([
-            "set-option",
-            "-t",
-            &session,
-            libslop::TmuxOption::SlopdManaged.as_str(),
-            "true",
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .await
-        .expect("failed to set @slopd_managed option on tmux session");
-
-    register_tmux_hooks(&config).await;
+    let session_existed = ensure_tmux_session(&config).await.unwrap_or_else(|e| {
+        error!("failed to initialize slopd tmux session: {e}");
+        std::process::exit(1);
+    });
+    configure_tmux_session(&config).await.unwrap_or_else(|e| {
+        error!("failed to configure slopd tmux session: {e}");
+        std::process::exit(1);
+    });
 
     let socket_path = config.control_socket_path();
     let socket_dir = socket_path.parent().unwrap();

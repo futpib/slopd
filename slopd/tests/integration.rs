@@ -472,7 +472,10 @@ fn slopd_fails_without_tmux_running() {
     std::fs::create_dir_all(&slopd_config_dir).unwrap();
     std::fs::write(
         slopd_config_dir.join("config.toml"),
-        "[tmux]\nsocket = \"/nonexistent/tmux.sock\"\nstart_server = false\n",
+        format!(
+            "[tmux]\nsocket = {}\nstart_server = false\n",
+            serde_json::json!(runtime_dir.path().join("tmux.sock"))
+        ),
     )
     .unwrap();
 
