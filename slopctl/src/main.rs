@@ -161,12 +161,13 @@ async fn main() {
         // non-blocking JSON object and exits 0 rather than breaking their turns.
         if backend.as_deref() == Some("agy") {
             println!("{}", agy_hook_response(&event));
-            if let Err(e) = forward_hook(&socket_path, event).await {
+            let root = std::env::var("ANTIGRAVITY_ROOT_CONVERSATION_ID").ok();
+            if let Err(e) = forward_hook(&socket_path, event, root.as_deref()).await {
                 eprintln!("slopctl hook: {}", e);
             }
             std::process::exit(0);
         }
-        match forward_hook(&socket_path, event).await {
+        match forward_hook(&socket_path, event, None).await {
             Ok(()) => std::process::exit(0),
             Err(e) => {
                 eprintln!("slopctl hook: {}", e);
@@ -263,12 +264,24 @@ fn agy_hook_response(event: &str) -> &'static str {
 }
 
 /// Read a hook payload from stdin and forward it to slopd.
-async fn forward_hook(socket_path: &std::path::Path, event: String) -> Result<(), String> {
+async fn forward_hook(
+    socket_path: &std::path::Path,
+    event: String,
+    agy_root: Option<&str>,
+) -> Result<(), String> {
     let mut stdin = String::new();
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut stdin)
         .map_err(|e| format!("failed to read stdin: {}", e))?;
     let payload: serde_json::Value =
         serde_json::from_str(&stdin).map_err(|e| format!("failed to parse payload: {}", e))?;
+    // A second agy launched by run_command reports itself as the JSON root,
+    // but its hook still inherits the launching conversation's root in env.
+    if let Some(root) = agy_root.map(str::trim).filter(|id| !id.is_empty())
+        && let Some(id) = payload.get("conversationId").and_then(|id| id.as_str())
+        && id != root
+    {
+        return Ok(());
+    }
     let stream = UnixStream::connect(socket_path)
         .await
         .map_err(|e| format!("failed to connect to {}: {}", socket_path.display(), e))?;

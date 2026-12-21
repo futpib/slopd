@@ -21024,6 +21024,146 @@ fn agy_fork_acp_errors_never_spawn_a_pane_or_change_the_source() {
 }
 
 #[test]
+fn agy_child_subprocess_hooks_cannot_hijack_parent_transcript_or_break_send() {
+    build_bin("slopd");
+    build_bin("slopctl");
+    build_bin("mock_agy");
+    let mock = cargo_bin("mock_agy");
+    let slopctl = cargo_bin("slopctl");
+    let env =
+        TestEnv::new_full(None, Some(slopctl.to_str().unwrap()), None).expect("tmux required");
+    let home = env.config_dir.path();
+    assert!(
+        env.tmux
+            .tmux()
+            .args(["set-environment", "-g", "HOME", home.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    // The tmux server itself may have been started inside an agy command.
+    assert!(
+        env.tmux
+            .tmux()
+            .args([
+                "set-environment",
+                "-g",
+                "ANTIGRAVITY_ROOT_CONVERSATION_ID",
+                "outer"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    env.append_config(&format!(
+        "\n[accounts.agy]\nbackend = \"agy\"\nexecutable = [{mock:?}]\n"
+    ));
+    let slopd = env.spawn_slopd();
+    let run = env.slopctl_raw(&["run", "--account", "agy", "-c", home.to_str().unwrap()]);
+    assert!(run.status.success(), "agy run failed: {run:?}");
+    let pane = String::from_utf8(run.stdout).unwrap().trim().to_owned();
+    let pane_info = || {
+        let ps: Vec<libslop::PaneInfo> =
+            serde_json::from_slice(&env.slopctl(&["ps", "--json"]).stdout).unwrap();
+        ps.into_iter().find(|p| p.pane_id == pane).unwrap()
+    };
+    let send = |prompt: &str| {
+        let stop = spawn_hook_listener(&env, "Stop");
+        let sent = env.slopctl_raw(&["send", "--timeout", "10", &pane, prompt]);
+        assert!(sent.status.success(), "send {prompt:?} failed: {sent:?}");
+        let id = pane.clone();
+        wait_for_event(stop, move |record| record["pane_id"] == id)
+    };
+    send("initial parent prompt");
+    let parent = pane_info();
+    let session = parent.session_id.as_deref().expect("bound parent");
+    let path = parent
+        .transcript_path
+        .as_deref()
+        .expect("parent transcript");
+
+    // The nested process inherits TMUX and TMUX_PANE and fires a complete
+    // hook sequence while the parent's tool call is still running.
+    let stopped = send("spawn-child-agy-probe");
+    let after = pane_info();
+    assert_eq!(after.session_id.as_deref(), Some(session));
+    assert_eq!(after.transcript_path.as_deref(), Some(path));
+    assert_eq!(stopped["payload"]["session_id"], session);
+    assert_eq!(after.detailed_state, libslop::PaneDetailedState::Ready);
+
+    // A detached tool retains the launching root after the parent goes idle.
+    // Its own JSON claims a fresh root, just like a legitimate /new.
+    assert!(
+        Command::new(mock)
+            .arg("--mock-run-child-probe")
+            .env("HOME", home)
+            .env("TMUX", tmux_env(&env))
+            .env("ANTIGRAVITY_ROOT_CONVERSATION_ID", session)
+            .env("TMUX_PANE", &pane)
+            .env("XDG_RUNTIME_DIR", env.runtime_dir.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(pane_info().session_id.as_deref(), Some(session));
+    send("after child probe");
+
+    // Reproduce a binding left behind by an older daemon. Only a matching
+    // in-flight send can repair it without a new SessionStart.
+    let launches = std::fs::read_to_string(home.join("mock-agy-launches.jsonl")).unwrap();
+    assert_eq!(launches.lines().count(), 3, "{launches}");
+    let child: serde_json::Value = serde_json::from_str(launches.lines().last().unwrap()).unwrap();
+    let stale = child["conversationId"].as_str().unwrap();
+    assert_ne!(stale, session);
+    let payload = serde_json::json!({
+        "conversationId": stale,
+        "transcriptPath": path.replace(session, stale),
+    });
+    assert!(
+        fire_hook(&env, "SessionStart", &payload.to_string(), Some(&pane))
+            .status
+            .success()
+    );
+    assert_eq!(pane_info().session_id.as_deref(), Some(stale));
+    let late = serde_json::json!({
+        "conversationId": session,
+        "rootConversationId": session,
+        "transcriptPath": path,
+        "lastUserInput": "after child probe",
+    });
+    assert!(
+        fire_hook(&env, "PreInvocation", &late.to_string(), Some(&pane))
+            .status
+            .success()
+    );
+    assert_eq!(pane_info().session_id.as_deref(), Some(stale));
+    send("repair parent binding");
+    let repaired = pane_info();
+    assert_eq!(repaired.session_id.as_deref(), Some(session));
+    assert_eq!(repaired.transcript_path.as_deref(), Some(path));
+    let transcript = env.slopctl(&["transcript", &pane, "--limit", "30"]);
+    kill_slopd(slopd);
+    let page: serde_json::Value = serde_json::from_slice(&transcript.stdout).unwrap();
+    let replies: Vec<_> = page["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["event_type"] == "assistant")
+        .map(|r| r["payload"]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        replies,
+        [
+            "mock response: initial parent prompt",
+            "mock response: spawn-child-agy-probe",
+            "mock response: after child probe",
+            "mock response: repair parent binding",
+        ]
+    );
+    assert!(!home.join("mock-agy-hook-errors").exists());
+}
+
+#[test]
 fn agy_subagent_hooks_do_not_hijack_session_or_fork_and_recovery_heals_split_brain() {
     use std::io::Write;
     use std::process::{Command, Stdio};

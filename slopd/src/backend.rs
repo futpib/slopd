@@ -1273,6 +1273,7 @@ impl BackendLifecycle for AgyBackend {
             "TMUX",
             "TMUX_PANE",
             "ANTIGRAVITY_CONVERSATION_ID",
+            "ANTIGRAVITY_ROOT_CONVERSATION_ID",
             "ANTIGRAVITY_LS_ADDRESS",
             "ANTIGRAVITY_CSRF_TOKEN",
             "ANTIGRAVITY_PROJECT_ID",

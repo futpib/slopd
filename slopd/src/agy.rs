@@ -98,24 +98,25 @@ pub fn is_registered_subagent_of(
         .is_file()
 }
 
+fn hook_field<'a>(payload: &'a Value, snake: &str, camel: &str) -> Option<&'a str> {
+    payload
+        .get(snake)
+        .or_else(|| payload.get(camel))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
 /// Return `true` when an agy hook payload belongs to a subagent/child
 /// conversation rather than the pane's top-level conversation.
 ///
 /// agy subagents inherit `TMUX_PANE` and emit the same lifecycle hooks
 /// (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostInvocation`, `Stop`)
-/// as the main conversation. Modern agy sets `parentConversationId` and
-/// `rootConversationId` (differing from `conversationId`) in every hook's
-/// `HookArgsCommon`; when those fields are absent, fall back to checking the
+/// as the main conversation. Modern agy reports the top-level
+/// `rootConversationId`. Check `parentConversationId` when present and the
 /// bound parent conversation's on-disk `.system_generated/subagents/` registry.
 pub fn is_subagent_hook(payload: &Value, bound_session_id: Option<&str>) -> bool {
-    let field = |snake: &str, camel: &str| {
-        payload
-            .get(snake)
-            .or_else(|| payload.get(camel))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-    };
+    let field = |snake: &str, camel: &str| hook_field(payload, snake, camel);
     let session_id = field("session_id", "conversationId");
     if let Some(parent_id) = field("parent_conversation_id", "parentConversationId")
         && session_id.is_none_or(|sid| parent_id != sid)
@@ -136,6 +137,45 @@ pub fn is_subagent_hook(payload: &Value, bound_session_id: Option<&str>) -> bool
         return true;
     }
     false
+}
+
+/// A fresh conversation can take over an idle pane. A resumed conversation
+/// skips SessionStart, so only repair a stale binding when its first model
+/// call confirms the prompt slopd is currently submitting.
+pub fn accepts_hook(
+    bound: Option<&str>,
+    event: &str,
+    payload: &Value,
+    busy: bool,
+    pending_prompt: Option<&str>,
+) -> bool {
+    if is_subagent_hook(payload, bound) {
+        return false;
+    }
+    let (Some(bound), Some(session)) = (bound, hook_field(payload, "session_id", "conversationId"))
+    else {
+        return true;
+    };
+    if session == bound {
+        return true;
+    }
+    let Some(path) = hook_field(payload, "transcript_path", "transcriptPath") else {
+        return false;
+    };
+    let transcript_id = conversation_id_from_transcript_path(path);
+    match event {
+        "SessionStart" => !busy && transcript_id.is_none_or(|id| id == session),
+        "PreInvocation" => {
+            transcript_id == Some(session)
+                && hook_field(payload, "parent_conversation_id", "parentConversationId").is_none()
+                && hook_field(payload, "root_conversation_id", "rootConversationId")
+                    == Some(session)
+                && pending_prompt.is_some_and(|prompt| {
+                    payload.get("lastUserInput").and_then(Value::as_str) == Some(prompt)
+                })
+        }
+        _ => false,
+    }
 }
 
 /// Resolve an agy pane's session ID during daemon recovery.
@@ -524,6 +564,31 @@ mod tests {
         assert_eq!(subagent["session_id"], "child-1");
         assert_eq!(subagent["parent_conversation_id"], "parent-1");
         assert_eq!(subagent["root_conversation_id"], "root-1");
+    }
+
+    #[test]
+    fn agy_rebind_requires_an_idle_start_or_a_matching_pending_prompt() {
+        let mut payload = json!({
+            "conversationId": "next",
+            "rootConversationId": "next",
+            "transcriptPath": "/brain/next/.system_generated/logs/transcript_full.jsonl",
+            "lastUserInput": "test",
+        });
+        let accepts = |event, busy, prompt, payload: &Value| {
+            accepts_hook(Some("old"), event, payload, busy, prompt)
+        };
+        assert!(accepts("SessionStart", false, None, &payload));
+        assert!(!accepts("SessionStart", true, None, &payload));
+        assert!(!accepts("PreInvocation", false, None, &payload));
+        assert!(!accepts("PreInvocation", false, Some("other"), &payload));
+        assert!(accepts("PreInvocation", false, Some("test"), &payload));
+        assert!(!accepts("Stop", false, Some("test"), &payload));
+        payload["transcriptPath"] = json!("/brain/other/transcript_full.jsonl");
+        assert!(!accepts("SessionStart", false, None, &payload));
+        assert!(!accepts("PreInvocation", false, Some("test"), &payload));
+        payload["transcriptPath"] = json!("/brain/next/transcript_full.jsonl");
+        payload["rootConversationId"] = Value::Null;
+        assert!(!accepts("PreInvocation", false, Some("test"), &payload));
     }
 
     #[test]

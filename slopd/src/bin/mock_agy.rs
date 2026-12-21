@@ -64,6 +64,7 @@ impl Agy {
     fn fire(&self, event: &str, extra: Value) {
         let mut payload = json!({
             "conversationId": self.conversation,
+            "rootConversationId": self.conversation,
             "workspacePaths": [self.cwd],
             "transcriptPath": self.transcript(),
             "modelName": "mock-agy",
@@ -101,6 +102,7 @@ impl Agy {
     fn run_handler(&self, name: &str, event: &str, command: &str, payload: &Value) {
         let Ok(mut child) = Command::new("sh")
             .args(["-c", command])
+            .env("ANTIGRAVITY_CONVERSATION_ID", &self.conversation)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -203,6 +205,7 @@ fn launch_args() -> (Vec<String>, Option<String>, Vec<PathBuf>) {
                     .map(PathBuf::from)
                     .collect();
             }
+            "--mock-run-child-probe" => {}
             option if option.starts_with("--mock-acp=") => {}
             option if option.starts_with("--mock-") => {
                 reject_unknown_mock_option("mock_agy", option)
@@ -421,6 +424,20 @@ fn main() {
         conversation,
         cwd,
     };
+    if raw_args.iter().any(|arg| arg == "--mock-run-child-probe") {
+        // A separate agy process starts its own root conversation, without
+        // registering as a subagent of the process that launched it.
+        agy.fire("SessionStart", json!({"lastUserInput": "child prompt"}));
+        agy.step("USER_EXPLICIT", "USER_INPUT", "child prompt");
+        agy.fire(
+            "PreInvocation",
+            json!({"invocationNum": 0, "lastUserInput": "child prompt"}),
+        );
+        agy.step("MODEL", "PLANNER_RESPONSE", "child reply");
+        agy.fire("PostInvocation", json!({"invocationNum": 0}));
+        agy.stop("NO_TOOL_CALL", "");
+        return;
+    }
 
     let original = unsafe {
         let mut termios: libc::termios = std::mem::zeroed();
@@ -516,6 +533,18 @@ fn main() {
                         agy.stop("ERROR", "mock agy failure");
                     }
                     Some(MockCommand::Help) | None => {
+                        if prompt == "spawn-child-agy-probe" {
+                            agy.fire(
+                                "PreToolUse",
+                                json!({"toolCall": {"id": "tool-child", "name": "run_command", "args": {}}, "stepIdx": 1}),
+                            );
+                            let status = Command::new(std::env::current_exe().unwrap())
+                                .arg("--mock-run-child-probe")
+                                .env("ANTIGRAVITY_ROOT_CONVERSATION_ID", &agy.conversation)
+                                .status()
+                                .expect("spawn child mock_agy");
+                            assert!(status.success(), "child mock_agy failed: {status}");
+                        }
                         let reply = if command.is_some() {
                             MOCK_HELP.replace('\n', "\r\n")
                         } else {

@@ -1576,6 +1576,13 @@ interrupts; agy 1.5.20 fires no `Stop` for it, so `slopctl interrupt` marks the
 pane ready itself. An Esc typed directly in the pane leaves it busy until the
 next hook.
 
+To keep a pane on its main conversation, slopd checks `rootConversationId`,
+`parentConversationId` when present, and agy's on-disk subagent registry.
+A separate `agy` started by a tool reports itself as its own root. For these
+hooks, `slopctl` also compares `conversationId` with the inherited
+`ANTIGRAVITY_ROOT_CONVERSATION_ID`. A helper that clears this variable while
+keeping the tmux environment can look like `/new` on an idle pane.
+
 Each hook names the conversation's `transcript_full.jsonl`, which slopd tails:
 prompts become `user` records and replies `assistant` records, each with a
 `text` field. A resumed pane finds its transcript at its first hook, that is,

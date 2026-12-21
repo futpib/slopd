@@ -1099,6 +1099,8 @@ struct PaneState {
     state_update_mutex: Mutex<()>,
     /// Serialises hook binding, transcript records, and caller-supplied Codex identity.
     session_binding_mutex: Mutex<()>,
+    /// Only a live send can confirm a resumed agy's change of conversation.
+    agy_pending_prompt: std::sync::Mutex<std::sync::Weak<String>>,
     /// Notified whenever UserPromptSubmit fires for this pane.
     prompt_submitted: Notify,
     /// Notified whenever SessionStart binds or re-binds a session id.
@@ -1160,6 +1162,7 @@ impl PaneState {
             type_mutex: Mutex::new(()),
             state_update_mutex: Mutex::new(()),
             session_binding_mutex: Mutex::new(()),
+            agy_pending_prompt: Default::default(),
             prompt_submitted: Notify::new(),
             session_bound: Notify::new(),
             session_started: std::sync::atomic::AtomicBool::new(false),
@@ -5260,6 +5263,10 @@ fn pane_environment(
             dir.display()
         ));
     }
+    if backend == libslop::Backend::Agy {
+        // A managed TUI starts its own root, even if tmux was launched by agy.
+        env.push("ANTIGRAVITY_ROOT_CONVERSATION_ID=".to_string());
+    }
     // Forward the profile path to instrumented child binaries in tmux.
     if let Ok(profile_file) = std::env::var("LLVM_PROFILE_FILE") {
         env.push(format!("LLVM_PROFILE_FILE={profile_file}"));
@@ -5591,13 +5598,14 @@ fn hook_transcript_path<'a>(
 ///   Child hooks must never bind the pane, overwrite `@slopd_session_id` /
 ///   `@slopd_transcript_path`, or drive parent turn state.
 ///
-/// Only a main `SessionStart` with a real transcript may rebind an existing
-/// Codex or agy pane.
-fn hook_belongs_to_bound_session(
+/// A top-level agy process can also repair its own binding after a child
+/// took it over on an older daemon.
+fn accepts_session_hook(
     backend: libslop::Backend,
     bound_session_id: Option<&str>,
     event: &str,
     payload: &serde_json::Value,
+    state: &PaneState,
 ) -> bool {
     // OpenCode's API owns its session identity and lifecycle. CLI hooks from
     // inherited or colliding pane IDs must not overwrite its recovery state.
@@ -5605,23 +5613,15 @@ fn hook_belongs_to_bound_session(
         return false;
     }
     if backend == libslop::Backend::Agy {
-        if agy::is_subagent_hook(payload, bound_session_id) {
-            return false;
-        }
-        let Some(bound_session_id) = bound_session_id else {
-            return true;
-        };
-        let Some(hook_session_id) = payload
-            .get("session_id")
-            .or_else(|| payload.get("conversationId"))
-            .and_then(|value| value.as_str())
-            .filter(|id| !id.is_empty())
-        else {
-            return true;
-        };
-        return hook_session_id == bound_session_id
-            || (event == "SessionStart"
-                && hook_transcript_path(backend, event, payload).is_some());
+        let busy = state.detailed_state.lock().unwrap().to_simple() == libslop::PaneState::Busy;
+        let pending = state.agy_pending_prompt.lock().unwrap().upgrade();
+        return agy::accepts_hook(
+            bound_session_id,
+            event,
+            payload,
+            busy,
+            pending.as_ref().map(|p| p.as_str()),
+        );
     }
     if backend != libslop::Backend::Codex {
         return true;
@@ -6655,7 +6655,8 @@ async fn handle_request(
             }
 
             let pane_state = panes.get_or_insert(pane);
-            let (event, payload) = if pane_state.runtime().backend() == libslop::Backend::Agy {
+            let hook_backend_hint = pane_state.runtime().backend();
+            let (event, payload) = if hook_backend_hint == libslop::Backend::Agy {
                 agy::normalize_hook(event, payload)
             } else {
                 (event, payload)
@@ -6664,7 +6665,6 @@ async fn handle_request(
             // startup hooks and ignored foreign/subagent hooks must remain free
             // without contending on an in-flight send.
             let previous_session = pane_state.identity.lock().unwrap().session_id.clone();
-            let hook_backend_hint = pane_state.runtime().backend();
             let switching = event == "SessionStart"
                 && previous_session.as_deref().is_some_and(|previous| {
                     payload
@@ -6672,11 +6672,12 @@ async fn handle_request(
                         .and_then(|value| value.as_str())
                         .is_some_and(|next| next != previous)
                 })
-                && hook_belongs_to_bound_session(
+                && accepts_session_hook(
                     hook_backend_hint,
                     previous_session.as_deref(),
                     &event,
                     &payload,
+                    &pane_state,
                 );
             let _typing = if switching {
                 Some(pane_state.type_mutex.lock().await)
@@ -6691,11 +6692,12 @@ async fn handle_request(
                 payload
             };
             let bound_session_id = pane_state.identity.lock().unwrap().session_id.clone();
-            if !hook_belongs_to_bound_session(
+            if !accepts_session_hook(
                 hook_backend,
                 bound_session_id.as_deref(),
                 &event,
                 &payload,
+                &pane_state,
             ) {
                 debug!(
                     "ignoring foreign {} hook for pane {}: bound session {:?}, hook session {:?}",
@@ -6831,15 +6833,18 @@ async fn handle_request(
                     .store(true, std::sync::atomic::Ordering::Release);
                 pane_state.session_started_notify.notify_waiters();
             } else if hook_backend == libslop::Backend::Agy
-                && bound_session_id.is_none()
                 && let Some(session_id) = payload
                     .get("session_id")
                     .and_then(|v| v.as_str())
                     .filter(|id| !id.is_empty())
+                && bound_session_id.as_deref() != Some(session_id)
             {
-                let pane_state = panes.get_or_insert(pane);
+                // A different bound ID passed the pending prompt check.
+                if bound_session_id.is_some() {
+                    pane_state.cancel_retry();
+                }
                 debug!(
-                    "Agy {}: binding unbound pane {} to session_id={}",
+                    "Agy {}: binding pane {} to session_id={}",
                     event, pane, session_id
                 );
                 pane_state.note_session_id(session_id);
@@ -8377,6 +8382,15 @@ async fn handle_request(
                     // Repeated empty Enters are harmless after acceptance and
                     // cover a briefly busy TUI event loop.
                     if settle_before_enter {
+                        // Dropping the send (including timeout or cancellation) expires
+                        // the weak reference used to match agy's PreInvocation hook.
+                        let _pending =
+                            (state.runtime().backend() == libslop::Backend::Agy).then(|| {
+                                let pending = Arc::new(prompt);
+                                *state.agy_pending_prompt.lock().unwrap() =
+                                    Arc::downgrade(&pending);
+                                pending
+                            });
                         let deadline = tokio::time::Instant::now()
                             + std::time::Duration::from_secs(timeout_secs);
                         let mut backoff = send_initial_backoff();
@@ -9321,6 +9335,15 @@ mod tests {
             hook_transcript_path(libslop::Backend::Claude, "SubagentStart", &payload),
             Some("/sessions/subagent.jsonl"),
         );
+    }
+
+    fn hook_belongs_to_bound_session(
+        backend: libslop::Backend,
+        bound: Option<&str>,
+        event: &str,
+        payload: &serde_json::Value,
+    ) -> bool {
+        accepts_session_hook(backend, bound, event, payload, &PaneState::new())
     }
 
     #[test]
