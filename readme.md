@@ -1930,6 +1930,7 @@ the underlying agent context but does not replay historical ACP updates to the
 client.
 
 `--max-sessions N` limits **live panes**, not logical ACP sessions (default 4).
+Independent `session/new` requests start concurrently while there is room.
 At the limit, the adapter moves the least-recently-used inactive pane to the
 graveyard while retaining its durable logical session. If that session is used
 again, the adapter first attempts an exact graveyard revival and otherwise

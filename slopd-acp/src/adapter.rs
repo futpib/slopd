@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
 
 use crate::transport::Transport;
@@ -66,6 +66,7 @@ pub struct Adapter {
     lease: Mutex<Option<libslop::LeaseGrant>>,
     sessions: Mutex<HashMap<String, Session>>,
     session_creation: Mutex<()>,
+    pending_starts: Semaphore,
     next_activity_id: AtomicU64,
     next_turn_id: AtomicU64,
 }
@@ -177,6 +178,14 @@ struct SteerParams {
     prompt: Vec<Value>,
 }
 
+impl Config {
+    fn launch_capacity(&self) -> u32 {
+        self.max_sessions
+            .min(Semaphore::MAX_PERMITS)
+            .min(u32::MAX as usize) as u32
+    }
+}
+
 impl Adapter {
     pub fn new(config: Config) -> Arc<Self> {
         let scope_tag = format!(
@@ -184,6 +193,7 @@ impl Adapter {
             hex_encode(config.session_scope.as_bytes())
         );
         Arc::new(Self {
+            pending_starts: Semaphore::new(config.launch_capacity() as usize),
             config,
             owner_tag: format!("{ACP_OWNER_TAG_PREFIX}{}", uuid::Uuid::new_v4()),
             scope_tag,
@@ -498,10 +508,12 @@ impl Adapter {
 
     pub async fn reconcile_sessions(&self) -> Result<(), String> {
         let _creation = self.session_creation.lock().await;
-        let mut client = self.config.transport.connect().await?;
-        let panes = client.ps().await.map_err(|error| error.to_string())?;
-        drop(client);
-        self.reconcile_live_sessions(&panes).await;
+        // A booting pane does not have its session tags yet. Leave orphan
+        // detection to the next tick instead of discarding it as incomplete.
+        if self.pending_starts.available_permits() < self.config.launch_capacity() as usize {
+            return Ok(());
+        }
+        let panes = self.reconcile_live_sessions().await?;
 
         let known_panes = self
             .sessions
@@ -841,10 +853,14 @@ impl Adapter {
             .working_directory
             .clone()
             .unwrap_or_else(|| PathBuf::from(&params.cwd));
-        let _creation = self.session_creation.lock().await;
-        if let Err(error) = self.make_live_pane_room().await {
-            return server_error(sender, id, format!("session/new: {error}")).await;
-        }
+        // Serialize admission and eviction, then let independent panes boot
+        // concurrently. The reservation stays live until registration or error.
+        let creation = self.session_creation.lock().await;
+        let slot = match self.reserve_live_pane().await {
+            Ok(slot) => slot,
+            Err(error) => return server_error(sender, id, format!("session/new: {error}")).await,
+        };
+        drop(creation);
         let started = match self
             .start_pane(start_directory.clone(), None, None, tags.clone())
             .await
@@ -885,6 +901,7 @@ impl Adapter {
                 title: None,
             },
         );
+        drop(slot);
         drop(sessions);
 
         wire::send(sender, wire::ok(id, json!({ "sessionId": session_id }))).await;
@@ -1858,9 +1875,7 @@ impl Adapter {
             .get(session_id)
             .and_then(|session| session.pane_id.clone());
         if resident.is_some() {
-            let mut client = self.config.transport.connect().await?;
-            let panes = client.ps().await.map_err(|error| error.to_string())?;
-            self.reconcile_live_sessions(&panes).await;
+            self.reconcile_live_sessions().await?;
         }
         let (start_directory, cwd, native_session_id, grave_id, account, tags) = {
             let sessions = self.sessions.lock().await;
@@ -1883,7 +1898,7 @@ impl Adapter {
             )
         };
 
-        self.make_live_pane_room().await?;
+        let _slot = self.reserve_live_pane().await?;
         let (started, resumed) = if let Some(grave_id) = grave_id.as_deref() {
             match self.revive_pane(grave_id, tags.clone()).await {
                 Ok(started) => (started, true),
@@ -1955,22 +1970,29 @@ impl Adapter {
         Ok(())
     }
 
-    async fn make_live_pane_room(&self) -> Result<(), String> {
-        let mut client = self.config.transport.connect().await?;
-        let panes = client.ps().await.map_err(|error| error.to_string())?;
-        self.reconcile_live_sessions(&panes).await;
+    // A finishing startup exchanges a permit for a resident pane under
+    // the sessions lock, so count both there.
+    async fn has_room_for_reserved_pane(&self) -> bool {
+        let sessions = self.sessions.lock().await;
+        let resident = sessions.values().filter(|s| s.pane_id.is_some()).count();
+        resident <= self.pending_starts.available_permits()
+    }
 
-        let live_count = self
-            .sessions
-            .lock()
+    // Called with session_creation held. Only query the daemon when a dead
+    // pane might free up a slot and save us an eviction.
+    async fn reserve_live_pane(&self) -> Result<SemaphorePermit<'_>, String> {
+        let slot = self
+            .pending_starts
+            .acquire()
             .await
-            .values()
-            .filter(|session| session.pane_id.is_some())
-            .count();
-        if live_count < self.config.max_sessions {
-            return Ok(());
+            .expect("launch slots are never closed");
+        if !self.has_room_for_reserved_pane().await {
+            self.reconcile_live_sessions().await?;
+            if !self.has_room_for_reserved_pane().await {
+                self.evict_lru_inactive().await?;
+            }
         }
-        self.evict_lru_inactive().await
+        Ok(slot)
     }
 
     async fn trim_recovered_panes(&self) -> Result<(), String> {
@@ -2059,7 +2081,18 @@ impl Adapter {
         Ok(())
     }
 
-    async fn reconcile_live_sessions(&self, panes: &[libslop::PaneInfo]) {
+    async fn reconcile_live_sessions(&self) -> Result<Vec<libslop::PaneInfo>, String> {
+        let mut client = self.config.transport.connect().await?;
+        // A concurrent startup can register after ps took its snapshot. Only
+        // prune panes we knew about before issuing the request.
+        let tracked = self
+            .sessions
+            .lock()
+            .await
+            .values()
+            .filter_map(|session| session.pane_id.clone())
+            .collect::<HashSet<_>>();
+        let panes = client.ps().await.map_err(|error| error.to_string())?;
         let live_panes: HashMap<&str, &libslop::PaneInfo> = panes
             .iter()
             .map(|pane| (pane.pane_id.as_str(), pane))
@@ -2073,6 +2106,9 @@ impl Adapter {
                 if let Some(native_session_id) = pane.session_id.as_ref() {
                     session.native_session_id = Some(native_session_id.clone());
                 }
+                continue;
+            }
+            if !tracked.contains(&pane_id) {
                 continue;
             }
             tracing::info!(
@@ -2089,6 +2125,7 @@ impl Adapter {
                 active.cancel.cancel();
             }
         }
+        Ok(panes)
     }
 
     async fn mark_pane_gone(
@@ -2178,6 +2215,11 @@ impl Adapter {
 
     pub async fn shutdown(&self, close_panes: bool) {
         let _creation = self.session_creation.lock().await;
+        let _starts = self
+            .pending_starts
+            .acquire_many(self.config.launch_capacity())
+            .await
+            .expect("launch slots are never closed");
         let panes = {
             let mut sessions = self.sessions.lock().await;
             let sessions = std::mem::take(&mut *sessions);

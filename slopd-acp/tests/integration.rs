@@ -687,6 +687,84 @@ fn generic_steering_reuses_the_existing_codex_pane() {
 }
 
 #[test]
+fn independent_new_sessions_can_start_before_the_first_is_ready() {
+    build_bin("slopd");
+    build_bin("slopctl");
+    build_bin("mock_claude");
+    build_bin("slopd-acp");
+
+    let mock = cargo_bin("mock_claude");
+    let slopctl = cargo_bin("slopctl");
+    let home = libsloptest::tempfile::tempdir().unwrap();
+    let slow = libsloptest::tempfile::tempdir().unwrap();
+    let pause = slow.path().join("hold-start");
+    std::fs::write(&pause, "").unwrap();
+    let Some(env) = TestEnv::new_full(
+        Some(&[
+            "/bin/sh",
+            "-c",
+            r#"while test -f hold-start; do sleep 0.02; done; exec "$0" "$@""#,
+            mock.to_str().unwrap(),
+        ]),
+        Some(slopctl.to_str().unwrap()),
+        Some(&home.path().to_path_buf()),
+    ) else {
+        eprintln!("skipping: tmux is unavailable");
+        return;
+    };
+    let _daemon = Daemon(Some(env.spawn_slopd()));
+    let mut harness = Harness::spawn(
+        &env.socket_path(),
+        &["--max-sessions", "2", "--reconcile-interval", "1"],
+    );
+    initialize(&mut harness);
+
+    let request = |id: u64, cwd: &std::path::Path| {
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": "session/new",
+            "params": {"cwd": cwd, "mcpServers": []},
+        })
+    };
+    harness.send(request(2, slow.path()));
+    wait_for_pane_count(&env, 1, Duration::from_secs(5));
+    // Let a maintenance tick run while the first pane is still untagged.
+    std::thread::sleep(Duration::from_millis(1100));
+
+    harness.send(request(3, env.config_dir.path()));
+    let fast = harness
+        .receiver
+        .recv_timeout(Duration::from_secs(8))
+        .expect("second session waited for an unrelated startup");
+    assert_eq!(fast["id"], 3, "{fast}");
+    let fast_id = fast["result"]["sessionId"].as_str().unwrap();
+    let (reply, _) = prompt(&mut harness, 4, fast_id, "independent prompt");
+    assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+
+    // The pending launch still occupies a slot. Replace the idle pane without
+    // waiting for that first launch or exceeding the two-pane limit.
+    let fast_pane = session_pane_id(&env, fast_id);
+    harness.send(request(5, env.config_dir.path()));
+    let third = harness
+        .receiver
+        .recv_timeout(Duration::from_secs(8))
+        .expect("eviction waited for an unrelated startup");
+    assert_eq!(third["id"], 5, "{third}");
+    assert!(third["result"]["sessionId"].is_string(), "{third}");
+    let live = panes(&env);
+    assert_eq!(live.len(), 2);
+    assert!(live.iter().all(|pane| pane.pane_id != fast_pane));
+    assert!(
+        live.iter()
+            .any(|pane| pane.state == libslop::PaneState::BootingUp)
+    );
+    std::fs::remove_file(&pause).unwrap();
+    let first = harness.response(2, &mut Vec::new());
+    assert!(first["result"]["sessionId"].is_string(), "{first}");
+    assert_ne!(first["result"]["sessionId"], fast["result"]["sessionId"]);
+    assert_eq!(panes(&env).len(), 2);
+}
+
+#[test]
 fn session_limit_evicts_and_lazily_restores_lru_inactive_panes() {
     build_bin("slopd");
     build_bin("slopctl");
