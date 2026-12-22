@@ -16,7 +16,7 @@ sessions = {
         "created_at": 1700000000,
         "last_active": 1700000100,
         "session_id": "sess-aab-1428",
-        "tags": ["slopd-mcp", "vm"],
+        "tags": ["slopd-mcp", "vm", "scope-work"],
         "state": "awaiting_input",
         "detailed_state": "awaiting_input_elicitation",
         "working_dir": "/home/claude/archive",
@@ -137,6 +137,8 @@ for line in sys.stdin:
     elif method == "sessions/close":
         sid = params["id"]
         sess = sessions.pop(sid)
+        # The provider only keeps its own tags when it puts a session to sleep.
+        sess["tags"] = [tag for tag in sess["tags"] if not tag.startswith("scope-")]
         closed[sid] = {"grave_id": sid, "destroyed_at": 1700000500, "cause": "asleep", "session": sess}
         emit({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}})
     elif method == "sessions/list_closed":
@@ -563,6 +565,17 @@ provider = "vm"
     assert_eq!(recovered["already_open"], false);
     assert_eq!(recovered["provider_attributes"], attributes);
 
+    let scoped = call_tool(
+        &http,
+        addr,
+        &session,
+        91,
+        "get_work_overview",
+        json!({"pane_id": "vm:aab-1428", "scope": "work"}),
+    )
+    .await;
+    assert_eq!(scoped["panes"][0]["pane_id"], "vm:aab-1428");
+
     // Options affect deduplication even when the prompt is unchanged.
     let different = call_tool(&http, addr, &session, 10, "message_existing_agent",
         json!({"pane_id": "vm:aab-1428", "prompt": "Use the fallback query", "provider_options": 99})).await;
@@ -716,7 +729,7 @@ provider = "vm"
         ),
         (
             "revive_pane",
-            json!({"target": "vm:aab-1428"}),
+            json!({"target": "vm:aab-1428", "scope":"work"}),
             "sessions/recover",
             json!(123),
         ),

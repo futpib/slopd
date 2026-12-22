@@ -130,7 +130,10 @@ async fn read_rpc_message(response: reqwest::Response) -> Value {
     while let Some(chunk) = stream.next().await {
         buf.extend_from_slice(&chunk.expect("mcp chunk"));
         if let Some(value) = extract_rpc_message(&buf) {
-            assert!(status.is_success(), "mcp HTTP {status}: {value}");
+            assert!(
+                status.is_success() || value.get("error").is_some(),
+                "mcp HTTP {status}: {value}"
+            );
             return value;
         }
     }
@@ -138,6 +141,19 @@ async fn read_rpc_message(response: reqwest::Response) -> Value {
 }
 
 async fn initialize(client: &reqwest::Client, addr: SocketAddr) -> String {
+    initialize_at(client, addr, "/mcp").await
+}
+
+async fn initialize_at(client: &reqwest::Client, addr: SocketAddr, path: &str) -> String {
+    initialize_with_caps(client, addr, path, json!({})).await
+}
+
+async fn initialize_with_caps(
+    client: &reqwest::Client,
+    addr: SocketAddr,
+    path: &str,
+    capabilities: Value,
+) -> String {
     let response = rpc_raw(
         client,
         addr,
@@ -149,11 +165,11 @@ async fn initialize(client: &reqwest::Client, addr: SocketAddr) -> String {
             "method": "initialize",
             "params": {
                 "protocolVersion": "2025-03-26",
-                "capabilities": {},
+                "capabilities": capabilities,
                 "clientInfo": { "name": "test-scope-client", "version": "0" }
             }
         }),
-        "/mcp",
+        path,
     )
     .await;
     let session = response
@@ -169,7 +185,7 @@ async fn initialize(client: &reqwest::Client, addr: SocketAddr) -> String {
         Some(&session),
         None,
         json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
-        "/mcp",
+        path,
     )
     .await;
     session
@@ -258,6 +274,13 @@ async fn read_resource(
         .as_str()
         .unwrap_or_else(|| panic!("missing resource text for {uri}: {resp}"));
     serde_json::from_str(text).expect("resource json")
+}
+
+fn assert_out_of_scope(response: &Value, context: &str) {
+    assert_eq!(
+        response["error"]["data"]["code"], "out_of_scope",
+        "{context}: {response}"
+    );
 }
 
 fn payload(response: &Value) -> Value {
@@ -643,10 +666,31 @@ async fn scopes_isolate_callers_filter_tools_and_resources_and_survive_restart()
         )
         .await,
     );
-    let done_unscoped = wait_for_request(
+    let id = &unscoped_msg["request_id"];
+    let lookup = call_tool(
         &client,
         addr,
         Some(&session_work),
+        47,
+        "get_delivery_status",
+        json!({"request_id": id}),
+    )
+    .await;
+    assert_out_of_scope(&lookup, "one-call override");
+    let allowed = call_tool(
+        &client,
+        addr,
+        Some(&session_work),
+        48,
+        "get_delivery_status",
+        json!({"request_id": id, "scope": "*"}),
+    )
+    .await;
+    assert_eq!(payload(&allowed)["request_id"], *id);
+    let done_unscoped = wait_for_request(
+        &client,
+        addr,
+        Some(&session_pets),
         unscoped_msg["request_id"].as_str().unwrap(),
     )
     .await;
@@ -858,6 +902,49 @@ async fn scopes_isolate_callers_filter_tools_and_resources_and_survive_restart()
         "{closed_work}"
     );
 
+    let grave = &closed_pets["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["pane_id"] == pane_pets_fork)
+        .unwrap()["grave_id"];
+    for (i, scope) in ["work", "pets", "*"].iter().enumerate() {
+        let listed = payload(
+            &call_tool_at(
+                &client,
+                addr,
+                None,
+                6200 + i as u64,
+                "list_dead_panes",
+                json!({"scope":scope, "limit":1}),
+                "/mcp/slopctl",
+            )
+            .await,
+        );
+        assert_eq!(listed["count"], u64::from(*scope != "work"), "{listed}");
+    }
+    for (i, target) in [
+        json!(grave),
+        json!(&grave.as_str().unwrap()[..8]),
+        json!(pane_pets_fork),
+        Value::Null,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let res = call_tool_at(
+            &client,
+            addr,
+            None,
+            6210 + i as u64,
+            "revive_pane",
+            json!({"scope":"work", "target":target}),
+            "/mcp/slopctl",
+        )
+        .await;
+        assert_out_of_scope(&res, "revive_pane");
+    }
+
     // The daemon must receive the scope filter for select=all, not just the preflight list.
     let sent = payload(
         &call_tool_at(
@@ -902,6 +989,9 @@ async fn scopes_isolate_callers_filter_tools_and_resources_and_survive_restart()
         .await,
     );
     assert_eq!(listed_after_rename["current_scope"], "archive-work");
+
+    let renamed_watch = read_resource(&client, addr, Some(&session_work), 711, &watch_uri).await;
+    assert_eq!(renamed_watch["configuration"]["scope"], "archive-work");
 
     // 13. Unscope session_work -> sees everything again.
     let unscoped = payload(
@@ -954,4 +1044,213 @@ async fn scopes_isolate_callers_filter_tools_and_resources_and_survive_restart()
     assert_eq!(ov_after_del["count"], 3, "{ov_after_del}");
 
     server_handle2.abort();
+}
+
+#[tokio::test]
+async fn direct_requests_tasks_watches_and_full_tools_follow_the_selected_scope() {
+    let Some((env, _daemon, _cfg)) = spawn_env() else {
+        return;
+    };
+    let (addr, server) = start_mcp(env.socket_path()).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let created = payload(
+        &call_tool(
+            &client,
+            addr,
+            None,
+            1,
+            "start_new_agent",
+            json!({"scope":"pets", "prompt":"pet request"}),
+        )
+        .await,
+    );
+    let id = created["request_id"].as_str().unwrap();
+    let done = wait_for_request(&client, addr, None, id).await;
+    assert_eq!(done["status"], "delivered", "{done}");
+    let pane = &done["pane_id"];
+    let watch = payload(
+        &call_tool(
+            &client,
+            addr,
+            None,
+            2,
+            "configure_notifications",
+            json!({"scope":"pets","all_agents":true,"events":["closed"]}),
+        )
+        .await,
+    );
+    let session = initialize_with_caps(
+        &client,
+        addr,
+        "/mcp",
+        json!({"extensions":{"io.modelcontextprotocol/tasks":{}}}),
+    )
+    .await;
+    let call = |id, name, args| call_tool(&client, addr, Some(&session), id, name, args);
+    let rpc = |id, method: &'static str, params: Value| {
+        let body = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        let response = rpc_raw(&client, addr, Some(&session), None, body, "/mcp");
+        async move { read_rpc_message(response.await).await }
+    };
+    payload(&call(3, "set_scope", json!({"scope":"work"})).await);
+    for (i, (name, args)) in [
+        ("get_delivery_status", json!({"request_id":id})),
+        ("get_delivery_status", json!({"pane_id":pane})),
+        ("get_work_overview", json!({"pane_id":pane})),
+        ("switch_tmux_focus", json!({"pane_id":pane})),
+        ("switch_tmux_focus", json!({"window_id":"@1"})),
+        ("configure_notifications", json!({"request_id":id})),
+        (
+            "configure_notifications",
+            json!({"watch_id":watch["watch_id"],"enabled":false}),
+        ),
+        (
+            "dispatch_tool",
+            json!({"name":"get_delivery_status","arguments":{"request_id":id}}),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_out_of_scope(&call(10 + i as u64, name, args).await, name);
+    }
+    let resources = [
+        created["resource_uri"].as_str().unwrap(),
+        watch["resource_uri"].as_str().unwrap(),
+        "slopd://scopes/pets/events",
+    ];
+    for (i, uri) in resources.iter().enumerate() {
+        for (j, method) in ["resources/read", "resources/subscribe"]
+            .into_iter()
+            .enumerate()
+        {
+            let res = rpc(20 + 2 * i + j, method, json!({"uri":uri})).await;
+            assert_out_of_scope(&res, method);
+        }
+    }
+    for (i, method) in ["tasks/get", "tasks/cancel"].into_iter().enumerate() {
+        assert_out_of_scope(&rpc(30 + i, method, json!({"taskId":id})).await, method);
+    }
+    let full = initialize_at(&client, addr, "/mcp/slopctl").await;
+    let tool =
+        |id, name, args| call_tool_at(&client, addr, Some(&full), id, name, args, "/mcp/slopctl");
+    payload(&tool(40, "set_scope", json!({"scope":"work"})).await);
+    for (i, (name, args)) in [
+        ("list_tags", json!({"pane_id":pane})),
+        ("add_tag", json!({"pane_id":pane,"tag":"unexpected"})),
+        ("remove_tag", json!({"pane_id":pane,"tag":"scope-pets"})),
+        ("create_pane", json!({"parent_pane_id":pane})),
+        (
+            "collect_events",
+            json!({"advanced":true,"pane_id":pane,"timeout":1}),
+        ),
+        (
+            "wait_for_event",
+            json!({"advanced":true,"pane_id":pane,"timeout":1}),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_out_of_scope(&tool(41 + i as u64, name, args).await, name);
+    }
+    let tags = payload(&tool(50, "list_tags", json!({"pane_id":pane,"scope":"*"})).await);
+    assert!(
+        tags["tags"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("scope-pets")),
+        "{tags}"
+    );
+    assert!(
+        !tags["tags"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("unexpected"))
+    );
+    let denied = call_tool_at(
+        &client,
+        addr,
+        None,
+        51,
+        "list_tags",
+        json!({"scope":"work","pane_id":pane}),
+        "/mcp/slopctl",
+    )
+    .await;
+    assert_out_of_scope(&denied, "stateless list_tags");
+
+    payload(&call(60, "set_scope", json!({"scope":"pets"})).await);
+    let task = rpc(61, "tasks/get", json!({"taskId":id})).await;
+    assert!(task.get("result").is_some(), "{task}");
+    for (i, uri) in resources.iter().enumerate() {
+        let res = rpc(62 + i, "resources/subscribe", json!({"uri":uri})).await;
+        assert!(res.get("result").is_some(), "{res}");
+        read_resource(&client, addr, Some(&session), 70 + i as u64, uri).await;
+    }
+    let closed = payload(&call(80, "close_agent", json!({"pane_id":pane})).await);
+    assert_eq!(closed["closed"], true);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snap = read_resource(
+            &client,
+            addr,
+            Some(&session),
+            81,
+            watch["resource_uri"].as_str().unwrap(),
+        )
+        .await;
+        if snap["events"][0]["pane_id"] == *pane {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing scoped close event: {snap}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let stopped = payload(
+        &call(
+            82,
+            "configure_notifications",
+            json!({"watch_id":watch["watch_id"],"enabled":false}),
+        )
+        .await,
+    );
+    assert_eq!(stopped["active"], false);
+
+    // Receipts remain available in the original scope after the pane is gone.
+    let receipt = payload(&call(83, "get_delivery_status", json!({"pane_id":pane})).await);
+    assert_eq!(receipt["request_id"], id);
+    let closed = payload(&tool(84, "list_dead_panes", json!({"scope":"pets"})).await);
+    let grave = &closed["entries"][0]["grave_id"];
+    assert!(grave.is_string(), "{closed}");
+    let revived = payload(&tool(85, "revive_pane", json!({"scope":"pets"})).await);
+    assert_eq!(revived["grave_id"], *grave);
+    let new_pane = &revived["pane_id"];
+    payload(
+        &tool(
+            86,
+            "add_tag",
+            json!({"pane_id":new_pane,"tag":"checked","scope":"pets"}),
+        )
+        .await,
+    );
+    payload(
+        &tool(
+            87,
+            "remove_tag",
+            json!({"pane_id":new_pane,"tag":"scope-pets","scope":"pets"}),
+        )
+        .await,
+    );
+    // An old matching grave must not give access to the now-unscoped session.
+    assert_out_of_scope(
+        &call(88, "recover_agent", json!({"grave_id":grave})).await,
+        "already reopened agent",
+    );
+    server.abort();
 }

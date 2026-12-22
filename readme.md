@@ -2010,12 +2010,26 @@ and lowercased, start with a letter or digit, and contain only letters, digits,
 
 Stateful MCP sessions remember their selection independently. Stateless clients
 pass `scope: "work"` on each scoped tool call. `set_scope` with null clears a
-session's selection; `scope: "*"` overrides it for one call. Scoped overviews,
-pane listings, closed-agent listings, latest request results, and event feeds
-show matching agents. Messaging, interrupting, closing, forking, and recovering
-an explicitly selected agent reject an out-of-scope target. Agent creation and
-forking automatically add the selected scope tag. Scopes organize an owner's
-agents; they are not access-control boundaries, and memories remain shared.
+session's selection. `scope: "*"` overrides it for one tool call, including
+when checking a delivery by request ID. For example, if you send a prompt
+outside the current scope with `scope: "*"`, use that override again on
+the subsequent `get_delivery_status` call.
+
+Both endpoints filter agent lists, closed panes and events by scope. An
+explicit target outside the selected scope returns `out_of_scope`. This
+includes tag edits, the parent of a new pane, notification watches and
+recovery. To switch tmux focus while scoped, supply an in-scope `pane_id`.
+A window ID alone cannot establish scope membership. Creation and forking
+automatically add the selected scope tag.
+
+Resource reads, subscriptions and task operations follow the session's
+selection. Switch or clear the selection with `set_scope` to access another
+scope's resources or tasks. Renaming a scope also updates its watches.
+When a provider drops scope tags on close, recovery uses the last known
+membership cached by this MCP server if available.
+
+Scope management still spans the owner's agents, and memories remain shared.
+Scopes organize work and provide no access control.
 
 Scope tags added by creation, `add_to_scope`, or `rename_scope` must fit
 `--max-tag-length`, including the six bytes of `scope-` (58-byte names with the

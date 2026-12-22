@@ -23,7 +23,6 @@ pub(crate) struct Notifications(Arc<Mutex<VecDeque<Arc<Watch>>>>);
 
 pub(crate) struct Watch {
     pub(crate) id: String,
-    pub(crate) scope: Option<String>,
     pub(crate) state: watch::Sender<Value>,
     task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -44,7 +43,6 @@ impl Drop for Watch {
 impl Notifications {
     pub(crate) fn create(
         &self,
-        scope: Option<String>,
         configuration: Value,
         duration_seconds: u64,
     ) -> Result<Arc<Watch>, &'static str> {
@@ -71,7 +69,6 @@ impl Notifications {
             }))
             .0,
             id,
-            scope,
             task: Mutex::new(None),
         });
         watches.push_back(Arc::clone(&watch));
@@ -96,13 +93,32 @@ impl Notifications {
             .lock()
             .unwrap_or_else(|lock| lock.into_inner())
             .iter()
-            .filter(|watch| scope.is_none_or(|want| watch.scope.as_deref() == Some(want)))
+            .filter(|watch| scope.is_none_or(|want| watch.scope().as_deref() == Some(want)))
             .map(|watch| watch.resource())
             .collect()
+    }
+
+    pub(crate) fn rename_scope(&self, old_name: &str, new_name: &str) {
+        let watches = self.0.lock().unwrap_or_else(|lock| lock.into_inner());
+        for watch in watches.iter() {
+            watch.state.send_if_modified(|state| {
+                if state["configuration"]["scope"] != old_name {
+                    return false;
+                }
+                state["configuration"]["scope"] = json!(new_name);
+                true
+            });
+        }
     }
 }
 
 impl Watch {
+    pub(crate) fn scope(&self) -> Option<String> {
+        self.state.borrow()["configuration"]["scope"]
+            .as_str()
+            .map(str::to_owned)
+    }
+
     pub(crate) fn resource(&self) -> Resource {
         Resource::new(format!("{PREFIX}{}", self.id), format!("Agent notifications {}", self.id))
             .with_description("Configured slopd events. Subscribe to this resource, then read updated events and deduplicate by sequence. The latest 100 matching events are retained.")
@@ -498,6 +514,9 @@ async fn run_agent_event_feed(socket: PathBuf, weak: std::sync::Weak<AgentEventF
         match connect_raw(&socket).await {
             Ok(mut client) => {
                 if let Ok(Ok(panes)) = tokio::time::timeout(METADATA_TIMEOUT, client.ps()).await {
+                    if let Some(inner) = weak.upgrade() {
+                        AgentEventFeed { inner }.remember_panes(&panes);
+                    }
                     cache.update_panes(panes);
                 }
                 match client.subscribe(agent_event_filters(None)).await {
@@ -514,9 +533,11 @@ async fn run_agent_event_feed(socket: PathBuf, weak: std::sync::Weak<AgentEventF
                                     let Some(kind) = event_kind(&record) else {
                                         continue;
                                     };
+                                    let feed = AgentEventFeed { inner: feed };
                                     let event =
-                                        enrich_record(&socket, &mut cache, kind, &record).await;
-                                    push_event(&feed.state, event);
+                                        enrich_record(&socket, &mut cache, &feed, kind, &record)
+                                            .await;
+                                    push_event(&feed.inner.state, event);
                                 }
                                 Ok(Some(libslopctl::SubscriptionItem::Subscribed)) => {}
                                 _ => break,
@@ -540,6 +561,7 @@ async fn run_agent_event_feed(socket: PathBuf, weak: std::sync::Weak<AgentEventF
 pub(crate) async fn enrich_record(
     socket: &Path,
     cache: &mut EventContextCache,
+    feed: &AgentEventFeed,
     kind: &str,
     record: &libslop::Record,
 ) -> Value {
@@ -557,7 +579,14 @@ pub(crate) async fn enrich_record(
         && let Ok(Ok(panes)) = tokio::time::timeout(METADATA_TIMEOUT, meta_client.ps()).await
     {
         live_pane = panes.iter().find(|p| p.pane_id == pane_id).cloned();
+        feed.remember_panes(&panes);
         cache.update_panes(panes);
+    }
+    if live_pane.is_none() {
+        live_pane = record
+            .pane_id
+            .as_deref()
+            .and_then(|id| feed.cached_pane(id));
     }
     let event = cache.enrich(kind, record, live_pane.as_ref(), reply);
     if kind == "closed"
@@ -697,7 +726,7 @@ mod tests {
     #[test]
     fn retention_is_bounded_without_reusing_event_sequences() {
         let watches = Notifications::default();
-        let watch = watches.create(None, json!({}), 3600).unwrap();
+        let watch = watches.create(json!({}), 3600).unwrap();
         for n in 0..150 {
             watch.push(json!({"kind":"completed","n":n}));
         }
@@ -707,11 +736,11 @@ mod tests {
         assert_eq!(state["sequence"], 150);
         drop(state);
         for _ in 1..LIMIT {
-            watches.create(None, json!({}), 3600).unwrap();
+            watches.create(json!({}), 3600).unwrap();
         }
-        assert!(watches.create(None, json!({}), 3600).is_err());
+        assert!(watches.create(json!({}), 3600).is_err());
         watch.stop();
-        assert!(watches.create(None, json!({}), 3600).is_ok());
+        assert!(watches.create(json!({}), 3600).is_ok());
         assert!(watches.get(&watch.id).is_none());
     }
 }

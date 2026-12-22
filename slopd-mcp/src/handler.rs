@@ -457,6 +457,16 @@ enum EventScope {
 }
 
 impl ResourceChanges {
+    // A session may change scope while the subscription stays open.
+    async fn next_in_scope(&mut self, handler: &SlopdMcp, uri: &str) -> bool {
+        while self.next().await {
+            if handler.ensure_resource_in_session_scope(uri).await.is_ok() {
+                return true;
+            }
+        }
+        false
+    }
+
     async fn next(&mut self) -> bool {
         match self {
             Self::Request(changes) => match changes.take() {
@@ -633,7 +643,7 @@ impl SlopdMcp {
         match arguments.and_then(|args| args.get("scope")) {
             Some(Value::String(raw)) => {
                 let trimmed = raw.trim();
-                if trimmed.is_empty() || trimmed == UNSCOPED_SENTINEL {
+                if trimmed == UNSCOPED_SENTINEL {
                     return Ok(None);
                 }
                 Ok(Some(
@@ -656,19 +666,40 @@ impl SlopdMcp {
             .collect())
     }
 
+    fn cached_grave_pane(&self, entry: &libslop::GraveEntry) -> Option<libslop::PaneInfo> {
+        self.agent_events
+            .cached_pane(&entry.pane.pane_id)
+            .filter(|cached| {
+                cached.session_id.is_none()
+                    || entry.pane.session_id.is_none()
+                    || cached.session_id == entry.pane.session_id
+            })
+    }
+
     fn grave_matches_scope(&self, entry: &libslop::GraveEntry, scope: &str) -> bool {
-        if matches_scope(scope, &entry.pane.tags) {
-            return true;
+        matches_scope(scope, &entry.pane.tags)
+            || self
+                .cached_grave_pane(entry)
+                .is_some_and(|pane| matches_scope(scope, &pane.tags))
+    }
+
+    // Local recovery reapplies the journal's tags. Providers may drop scope
+    // tags on close, so send the last known membership along with recovery.
+    fn preserve_provider_scopes(&self, entry: &libslop::GraveEntry, tags: &mut Vec<String>) {
+        if libslop::parse_provider_pane_id(&entry.grave_id).is_none() {
+            return;
         }
-        if let Some(cached) = self.agent_events.cached_pane(&entry.pane.pane_id)
-            && (cached.session_id.is_none()
-                || entry.pane.session_id.is_none()
-                || cached.session_id == entry.pane.session_id)
-            && matches_scope(scope, &cached.tags)
-        {
-            return true;
+        let cached = self.cached_grave_pane(entry);
+        for pane in std::iter::once(&entry.pane).chain(cached.as_ref()) {
+            tags.extend(
+                pane.tags
+                    .iter()
+                    .filter(|tag| crate::scopes::scope_name_from_tag(tag).is_some())
+                    .cloned(),
+            );
         }
-        false
+        tags.sort();
+        tags.dedup();
     }
 
     async fn ensure_pane_in_scope(
@@ -678,27 +709,7 @@ impl SlopdMcp {
         action: &str,
     ) -> Result<(), McpError> {
         let live_panes = self.live_pane_map().await?;
-        let Some(pane) = live_panes.get(pane_id) else {
-            return Ok(());
-        };
-        if matches_scope(scope, &pane.tags) {
-            return Ok(());
-        }
-        let other_scopes = scopes_for_tags(&pane.tags);
-        let membership = if other_scopes.is_empty() {
-            "none".to_string()
-        } else {
-            other_scopes.join(", ")
-        };
-        let title = pane.pane_title.as_deref().unwrap_or("untitled");
-        Err(actionable_invalid_params(
-            "out_of_scope",
-            format!(
-                "Refused to {action} pane {pane_id} ({title}): it is outside scope {scope:?} (member of: {membership}). Pass scope=\"*\" for an explicit unscoped call, or switch/unscope with set_scope."
-            ),
-            Some("list_scopes"),
-            Vec::new(),
-        ))
+        check_pane_scope(scope, pane_id, live_panes.get(pane_id), action)
     }
 
     fn entry_matches_scope(
@@ -727,15 +738,21 @@ impl SlopdMcp {
         if self.entry_matches_scope(entry, &live_panes, scope) {
             return Ok(());
         }
-        Err(actionable_invalid_params(
-            "out_of_scope",
-            format!(
-                "Request {} is outside scope {scope:?}. Pass scope=\"*\" for an explicit unscoped call.",
-                entry.request_id
-            ),
-            Some("list_scopes"),
-            Vec::new(),
+        Err(out_of_scope(
+            scope,
+            &format!("Request {}", entry.request_id),
         ))
+    }
+
+    async fn task_entry(&self, task_id: &str) -> Result<Arc<MailboxEntry>, McpError> {
+        let entry = self
+            .mailbox
+            .get(task_id)
+            .ok_or_else(|| invalid_argument(format!("unknown task_id {task_id:?}")))?;
+        if let Some(scope) = self.current_session_scope() {
+            self.ensure_request_in_scope(&entry, &scope).await?;
+        }
+        Ok(entry)
     }
 
     fn resource_entry(&self, uri: &str) -> Result<Arc<MailboxEntry>, McpError> {
@@ -744,6 +761,50 @@ impl SlopdMcp {
             .ok_or_else(|| {
                 McpError::resource_not_found("Unknown delivery resource", Some(json!({"uri": uri})))
             })
+    }
+
+    fn resource_matches_scope(
+        &self,
+        uri: &str,
+        scope: &str,
+        live: &HashMap<String, libslop::PaneInfo>,
+    ) -> bool {
+        if uri == AGENT_EVENTS_URI {
+            return true;
+        }
+        if let Some(name) = parse_scope_events_uri(uri) {
+            return name == scope;
+        }
+        if let Some(watch) = self.notifications.resource(uri) {
+            return watch.scope().as_deref() == Some(scope);
+        }
+        self.resource_entry(uri)
+            .is_ok_and(|entry| self.entry_matches_scope(&entry, live, scope))
+    }
+
+    async fn ensure_resource_in_session_scope(&self, uri: &str) -> Result<(), McpError> {
+        let Some(scope) = self.current_session_scope() else {
+            return Ok(());
+        };
+        let live = if uri.starts_with(REQUEST_RESOURCE_PREFIX) {
+            self.live_pane_map().await?
+        } else {
+            HashMap::new()
+        };
+        if self.resource_matches_scope(uri, &scope, &live) {
+            Ok(())
+        } else {
+            Err(out_of_scope(&scope, &format!("Resource {uri}")))
+        }
+    }
+
+    // Share the session's current selection without keeping the task's own
+    // subscription registry alive after the client disconnects.
+    fn subscription_handler(&self) -> Self {
+        Self {
+            resource_subscriptions: Arc::default(),
+            ..self.clone()
+        }
     }
 
     fn resource_changes(&self, uri: &str) -> Result<ResourceChanges, McpError> {
@@ -936,17 +997,33 @@ impl SlopdMcp {
     ) -> Result<CallToolResult, McpError> {
         if let Some(arguments) = arguments {
             for (key, value) in arguments {
-                if !matches!(key.as_str(), "window_id" | "pane_id") || !value.is_string() {
+                if !matches!(key.as_str(), "window_id" | "pane_id" | "scope") || !value.is_string()
+                {
                     return Err(invalid_argument(
-                        "switch_tmux_focus accepts only window_id and pane_id strings",
+                        "switch_tmux_focus accepts only window_id, pane_id, and scope strings",
                     ));
                 }
             }
         }
+        let active_scope = self.resolve_scope(arguments)?;
         let window_id = arguments.and_then(|args| args.get("window_id")?.as_str());
         let pane_id = self.optional_pane_id(arguments, "pane_id").await?;
         libslop::validate_tmux_focus_target(window_id, pane_id.as_deref())
             .map_err(invalid_argument)?;
+        if let Some(ref scope) = active_scope {
+            if let Some(ref pid) = pane_id {
+                self.ensure_pane_in_scope(scope, pid, "focus").await?;
+            } else if let Some(wid) = window_id {
+                return Err(actionable_invalid_params(
+                    "out_of_scope",
+                    format!(
+                        "Refused to focus tmux window {wid} while scoped to {scope:?}: window membership cannot be verified against a scope. Pass an in-scope pane_id, or pass scope=\"*\" for an explicit unscoped call."
+                    ),
+                    Some("list_scopes"),
+                    Vec::new(),
+                ));
+            }
+        }
         let mut client = connect(&self.socket).await?;
         let result = client
             .switch_tmux_focus(window_id.map(str::to_owned), pane_id)
@@ -1098,6 +1175,7 @@ impl SlopdMcp {
             }
             if failures.is_empty() {
                 self.session_scopes.rename_active(&old_name, &new_name);
+                self.notifications.rename_scope(&old_name, &new_name);
             }
         }
         let result = client.ps().await;
@@ -1228,6 +1306,11 @@ impl SlopdMcp {
                 .notifications
                 .get(&id)
                 .ok_or_else(|| invalid_argument("unknown notification watch_id"))?;
+            if let Some(scope) = self.resolve_scope(arguments)?
+                && watch.scope().as_deref() != Some(&scope)
+            {
+                return Err(out_of_scope(&scope, &format!("Notification watch {id}")));
+            }
             watch.stop();
             return ok_json(watch.state.borrow().clone());
         }
@@ -1253,12 +1336,6 @@ impl SlopdMcp {
             return Err(invalid_argument(
                 "pane_ids must contain at most 100 exact pane IDs such as %30 or vm:worker-1",
             ));
-        }
-        if let Some(ref scope) = active_scope {
-            for pid in &pane_ids {
-                self.ensure_pane_in_scope(scope, pid, "watch notifications for")
-                    .await?;
-            }
         }
         let mut events = optional_string_array(arguments, "events")?;
         if events.is_empty() {
@@ -1291,8 +1368,7 @@ impl SlopdMcp {
                 "duration_seconds must be between 1 and 86400",
             ));
         }
-        let scope_name = active_scope.clone();
-        let configuration = json!({"request_id": request_id, "pane_ids": pane_ids, "all_agents": all_agents, "scope": scope_name, "events": events, "duration_seconds": duration});
+        let configuration = json!({"request_id": request_id, "pane_ids": pane_ids, "all_agents": all_agents, "scope": active_scope, "events": events, "duration_seconds": duration});
         let watch;
         if let Some(id) = request_id {
             let entry = self
@@ -1305,7 +1381,7 @@ impl SlopdMcp {
             let changes = entry.state.subscribe();
             watch = self
                 .notifications
-                .create(scope_name.clone(), configuration, duration)
+                .create(configuration, duration)
                 .map_err(invalid_argument)?;
             let weak = Arc::downgrade(&watch);
             watch.start(tokio::spawn(async move {
@@ -1329,6 +1405,16 @@ impl SlopdMcp {
             }));
         } else {
             let mut client = connect(&self.socket).await?;
+            // A pane can close before its first event. Capture its tags while
+            // the daemon can still report them.
+            if let Some(scope) = &active_scope {
+                let result = client.ps().await;
+                let live = self.slopd_result(result).await?;
+                self.agent_events.remember_panes(&live);
+                for id in &pane_ids {
+                    check_pane_scope(scope, id, live.iter().find(|p| &p.pane_id == id), "watch")?;
+                }
+            }
             let panes: Vec<Option<String>> = if all_agents {
                 vec![None]
             } else {
@@ -1362,12 +1448,12 @@ impl SlopdMcp {
             let mut subscription = self.slopd_result(result).await?;
             watch = self
                 .notifications
-                .create(scope_name.clone(), configuration, duration)
+                .create(configuration, duration)
                 .map_err(invalid_argument)?;
             let weak = Arc::downgrade(&watch);
             let socket = self.socket.clone();
             let watched_events = events;
-            let watch_scope_name = scope_name;
+            let agent_events = self.agent_events.clone();
             watch.start(tokio::spawn(async move {
                 let _client = client;
                 let mut cache = EventContextCache::default();
@@ -1383,8 +1469,8 @@ impl SlopdMcp {
                                     && watched_events.iter().any(|wanted| wanted == kind)
                                 {
                                     let Some(watch) = weak.upgrade() else { return; };
-                                    let event = enrich_record(&socket, &mut cache, kind, &record).await;
-                                    if let Some(ref scope) = watch_scope_name
+                                    let event = enrich_record(&socket, &mut cache, &agent_events, kind, &record).await;
+                                    if let Some(ref scope) = watch.scope()
                                         && !event_matches_scope(&event, scope)
                                     {
                                         continue;
@@ -1424,6 +1510,14 @@ impl SlopdMcp {
         let result = client_connection.ps().await;
         let panes = self.slopd_result(result).await?;
         self.agent_events.remember_panes(&panes);
+        if let (Some(scope), Some(id)) = (&active_scope, &pane_id) {
+            check_pane_scope(
+                scope,
+                id,
+                panes.iter().find(|p| &p.pane_id == id),
+                "inspect",
+            )?;
+        }
         drop(client_connection);
         let panes = libslopctl::apply_filters(panes, &filters)
             .into_iter()
@@ -1526,6 +1620,7 @@ impl SlopdMcp {
         let mut client = connect(&self.socket).await?;
         let result = client.ps().await;
         let panes = self.slopd_result(result).await?;
+        self.agent_events.remember_panes(&panes);
         let mut panes = libslopctl::apply_filters(panes, &filters);
         if let Some(ref scope) = active_scope {
             panes.retain(|pane| matches_scope(scope, &pane.tags));
@@ -1732,7 +1827,8 @@ impl SlopdMcp {
             ],
         )?;
         let active_scope = self.resolve_scope(arguments)?;
-        let tags = creation_tags_with_scope(arguments, self.tag_limits, active_scope.as_deref())?;
+        let mut tags =
+            creation_tags_with_scope(arguments, self.tag_limits, active_scope.as_deref())?;
         let grave_id = optional_text(arguments, "grave_id")?;
         let pane_id = optional_text(arguments, "pane_id")?;
         if let Some(pane_id) = &pane_id
@@ -1756,7 +1852,7 @@ impl SlopdMcp {
             ));
         }
         let mut client = connect(&self.socket).await?;
-        let graves = self.all_graves(&mut client).await?;
+        let graves = self.graves(&mut client, None, None, usize::MAX).await?;
         let target = select_closed_agent(&graves, grave_id.as_deref(), pane_id.as_deref())?;
         if let Some(ref scope) = active_scope
             && !self.grave_matches_scope(target, scope)
@@ -1785,6 +1881,9 @@ impl SlopdMcp {
             .iter()
             .find(|pane| pane.session_id.as_deref() == Some(session_id))
         {
+            if let Some(scope) = &active_scope {
+                check_pane_scope(scope, &live.pane_id, Some(live), "recover")?;
+            }
             let mut live = live.clone();
             if arguments.is_some_and(|args| args.contains_key("tag") || args.contains_key("tags")) {
                 for tag in &tags {
@@ -1811,6 +1910,12 @@ impl SlopdMcp {
                     target.pane.pane_id
                 ))
             })?;
+        if let Some(scope) = &active_scope
+            && !self.grave_matches_scope(grave, scope)
+        {
+            return Err(out_of_scope(scope, "The latest grave of this conversation"));
+        }
+        self.preserve_provider_scopes(grave, &mut tags);
         let result = client.subscribe(ready_event_filters()).await;
         let mut subscription = self.slopd_result(result).await?;
         let result = client
@@ -1839,27 +1944,39 @@ impl SlopdMcp {
         ok_json(recovered_agent(grave, live, false, waited.is_ok()))
     }
 
-    /// Every retained graveyard record, newest first, read in bounded pages.
-    async fn all_graves(
+    /// Apply membership before the caller's limit, including cached tags for
+    /// provider sessions whose closed records lack the live tags.
+    async fn graves(
         &self,
         client: &mut libslopctl::Client<
             tokio::net::unix::OwnedReadHalf,
             tokio::net::unix::OwnedWriteHalf,
         >,
+        boot: Option<i32>,
+        scope: Option<&str>,
+        limit: usize,
     ) -> Result<Vec<libslop::GraveEntry>, McpError> {
         let mut graves = Vec::new();
         let mut cursor = None;
         for _ in 0..CLOSED_AGENT_MAX_PAGES {
             let result = client
                 .graveyard_page(
-                    None,
+                    boot,
                     CLOSED_AGENT_PAGE_LIMIT,
                     libslop::GraveyardFilter::default(),
                     cursor.take(),
                 )
                 .await;
             let (entries, next_cursor) = self.slopd_result(result).await?;
-            graves.extend(entries);
+            graves.extend(
+                entries
+                    .into_iter()
+                    .filter(|entry| scope.is_none_or(|s| self.grave_matches_scope(entry, s)))
+                    .take(limit - graves.len()),
+            );
+            if graves.len() == limit {
+                break;
+            }
             match next_cursor {
                 Some(next_cursor) => cursor = Some(next_cursor),
                 None => break,
@@ -2564,13 +2681,24 @@ impl SlopdMcp {
         let active_scope = self.resolve_scope(arguments)?;
 
         let entry = if let Some(request_id) = request_id {
-            Some(self.mailbox.get(&request_id).ok_or_else(|| {
+            let entry = self.mailbox.get(&request_id).ok_or_else(|| {
                 invalid_argument(format!(
                     "unknown agent request_id {request_id:?}; omit request_id to get the latest delivery status"
                 ))
-            })?)
+            })?;
+            if let Some(scope) = &active_scope {
+                self.ensure_request_in_scope(&entry, scope).await?;
+            }
+            Some(entry)
         } else if let Some(ref scope) = active_scope {
             let live_panes = self.live_pane_map().await?;
+            // Receipts can outlive their panes. Fall back to the stored
+            // receipt tags below when no pane metadata remains.
+            if let Some(id) = &pane_id
+                && let Some(pane) = self.agent_events.cached_pane(id)
+            {
+                check_pane_scope(scope, id, Some(&pane), "check delivery to")?;
+            }
             self.mailbox
                 .recent(pane_id.as_deref(), MAILBOX_LIMIT)
                 .into_iter()
@@ -2697,13 +2825,6 @@ impl SlopdMcp {
         )?;
         let explicit_pane_id = self.optional_pane_id(arguments, "pane_id").await?;
         let active_scope = self.resolve_scope(arguments)?;
-        if let Some(ref scope) = active_scope
-            && let Some(ref pane_id) = explicit_pane_id
-        {
-            self.ensure_pane_in_scope(scope, pane_id, "message or fork")
-                .await?;
-        }
-        let active_scope = self.resolve_scope(arguments)?;
         pane_filters(arguments)?;
         let pane_id = match explicit_pane_id {
             Some(pane_id) => {
@@ -2774,6 +2895,50 @@ impl SlopdMcp {
         ok_json(json!({ "pane_id": pane_id }))
     }
 
+    async fn event_scope(
+        &self,
+        arguments: Option<&Map<String, Value>>,
+        pane_id: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<Option<String>, McpError> {
+        let Some(scope) = self.resolve_scope(arguments)? else {
+            return Ok(None);
+        };
+        let panes = self.live_pane_map().await?;
+        if let Some(id) = pane_id {
+            check_pane_scope(&scope, id, panes.get(id), "watch")?;
+        }
+        if let Some(id) = session_id
+            && !panes.values().any(|pane| {
+                pane.session_id.as_deref() == Some(id) && matches_scope(&scope, &pane.tags)
+            })
+        {
+            return Err(out_of_scope(&scope, &format!("Session {id}")));
+        }
+        Ok(Some(scope))
+    }
+
+    async fn record_in_scope(
+        &self,
+        record: &libslop::Record,
+        scope: Option<&str>,
+    ) -> Result<bool, McpError> {
+        let Some(scope) = scope else {
+            return Ok(true);
+        };
+        let Some(id) = record.pane_id.as_deref() else {
+            return Ok(false);
+        };
+        let live = self.live_pane_map().await?;
+        if let Some(pane) = live.get(id) {
+            return Ok(matches_scope(scope, &pane.tags));
+        }
+        Ok(self
+            .agent_events
+            .cached_pane(id)
+            .is_some_and(|p| matches_scope(scope, &p.tags)))
+    }
+
     async fn listen(
         &self,
         arguments: Option<&Map<String, Value>>,
@@ -2791,6 +2956,9 @@ impl SlopdMcp {
             events.session_id.clone(),
         )
         .map_err(slopd_error)?;
+        let scope = self
+            .event_scope(arguments, pane_id.as_deref(), session_id.as_deref())
+            .await?;
         let mut client = connect(&self.socket).await?;
         let mut subscription = if let Some(last_n) = replay {
             if !where_parsed.is_empty() {
@@ -2830,7 +2998,11 @@ impl SlopdMcp {
                 next.await?
             };
             match item {
-                Some(libslopctl::SubscriptionItem::Record(record)) => records.push(record),
+                Some(libslopctl::SubscriptionItem::Record(record)) => {
+                    if self.record_in_scope(&record, scope.as_deref()).await? {
+                        records.push(record);
+                    }
+                }
                 Some(libslopctl::SubscriptionItem::Subscribed) => {}
                 None => break,
             }
@@ -2854,6 +3026,9 @@ impl SlopdMcp {
             events.session_id.clone(),
         )
         .map_err(slopd_error)?;
+        let scope = self
+            .event_scope(arguments, pane_id.as_deref(), session_id.as_deref())
+            .await?;
         let filters = libslopctl::build_listen_filters(
             events.hooks.clone(),
             events.events.clone(),
@@ -2883,7 +3058,10 @@ impl SlopdMcp {
                     })
             }) {
                 let record = current_state_record(pane);
-                if libslop::predicates_match(&record.payload, &where_parsed)
+                if scope
+                    .as_deref()
+                    .is_none_or(|name| matches_scope(name, &pane.tags))
+                    && libslop::predicates_match(&record.payload, &where_parsed)
                     && libslop::predicates_match(&record.payload, &until)
                 {
                     return ok_json(json!({ "record": record, "snapshot": true }));
@@ -2895,7 +3073,9 @@ impl SlopdMcp {
             loop {
                 match subscription.next().await.map_err(slopd_error)? {
                     Some(libslopctl::SubscriptionItem::Record(record)) => {
-                        if libslop::predicates_match(&record.payload, &until) {
+                        if libslop::predicates_match(&record.payload, &until)
+                            && self.record_in_scope(&record, scope.as_deref()).await?
+                        {
                             return Ok::<_, McpError>(record);
                         }
                     }
@@ -2942,6 +3122,10 @@ impl SlopdMcp {
         remove: bool,
     ) -> Result<CallToolResult, McpError> {
         let pane_id = self.required_pane_id(arguments, "pane_id").await?;
+        if let Some(scope) = self.resolve_scope(arguments)? {
+            self.ensure_pane_in_scope(&scope, &pane_id, "edit tags on")
+                .await?;
+        }
         let tag = required_string(arguments, "tag")?;
         let mut client = connect(&self.socket).await?;
         let result = if remove {
@@ -2950,6 +3134,11 @@ impl SlopdMcp {
             client.tag(pane_id, tag).await
         };
         let (pane_id, tag) = self.slopd_result(result).await?;
+        if crate::scopes::scope_name_from_tag(&tag).is_some()
+            && let Ok(panes) = client.ps().await
+        {
+            self.agent_events.remember_panes(&panes);
+        }
         ok_json(json!({ "pane_id": pane_id, "tag": tag }))
     }
 
@@ -2958,6 +3147,10 @@ impl SlopdMcp {
         arguments: Option<&Map<String, Value>>,
     ) -> Result<CallToolResult, McpError> {
         let pane_id = self.required_pane_id(arguments, "pane_id").await?;
+        if let Some(scope) = self.resolve_scope(arguments)? {
+            self.ensure_pane_in_scope(&scope, &pane_id, "list tags on")
+                .await?;
+        }
         let mut client = connect(&self.socket).await?;
         let result = client.tags(pane_id.clone()).await;
         let tags = self.slopd_result(result).await?;
@@ -2988,8 +3181,12 @@ impl SlopdMcp {
             .clamp(1, 500) as usize;
         let raw = optional_bool(arguments, "raw")?.unwrap_or(false);
         let mut client = connect(&self.socket).await?;
-        let result = client.graveyard(boot, limit).await;
-        let entries = self.slopd_result(result).await?;
+        let entries = if let Some(scope) = self.resolve_scope(arguments)? {
+            self.graves(&mut client, boot, Some(&scope), limit).await?
+        } else {
+            let result = client.graveyard(boot, limit).await;
+            self.slopd_result(result).await?
+        };
         let count = entries.len();
         let entries = if raw {
             serde_json::to_value(entries).unwrap_or_default()
@@ -3003,19 +3200,58 @@ impl SlopdMcp {
         &self,
         arguments: Option<&Map<String, Value>>,
     ) -> Result<CallToolResult, McpError> {
-        let target = optional_string(arguments, "target");
+        let mut target = optional_string(arguments, "target");
         let boot = optional_i32(arguments, "boot")?;
         let env = environment(arguments)?;
         let active_scope = self.resolve_scope(arguments)?;
+        let mut tags =
+            creation_tags_with_scope(arguments, self.tag_limits, active_scope.as_deref())?;
         let mut client = connect(&self.socket).await?;
+        let provider = target
+            .as_deref()
+            .and_then(libslop::parse_provider_pane_id)
+            .is_some();
+        if active_scope.is_some() || provider {
+            let graves = self.graves(&mut client, boot, None, usize::MAX).await?;
+            // Pin the exact grave checked here. A concurrent close must not
+            // change which session a default or prefix selection will reopen.
+            let selected = if let Some(id) = &target {
+                let mut candidates = graves.iter().filter(|entry| {
+                    if id.starts_with('%') || provider {
+                        entry.pane.pane_id == *id || entry.grave_id == *id
+                    } else {
+                        !id.is_empty()
+                            && !entry.grave_id.contains(':')
+                            && entry.grave_id.starts_with(id)
+                    }
+                });
+                let first = candidates.next();
+                if candidates.next().is_some() {
+                    return Err(invalid_argument(
+                        "Ambiguous graveyard target. Use the full grave_id from list_dead_panes.",
+                    ));
+                }
+                first
+            } else {
+                graves.iter().find(|entry| {
+                    entry.revived_at.is_none()
+                        && active_scope
+                            .as_deref()
+                            .is_none_or(|s| self.grave_matches_scope(entry, s))
+                })
+            };
+            if let Some(scope) = &active_scope {
+                let grave = selected
+                    .filter(|g| self.grave_matches_scope(g, scope))
+                    .ok_or_else(|| out_of_scope(scope, "The requested graveyard entry"))?;
+                target = Some(grave.grave_id.clone());
+            }
+            if let Some(grave) = selected {
+                self.preserve_provider_scopes(grave, &mut tags);
+            }
+        }
         let result = client
-            .revive_with_tags(
-                target,
-                boot,
-                env,
-                creation_tags_with_scope(arguments, self.tag_limits, active_scope.as_deref())?,
-                provider_options(arguments),
-            )
+            .revive_with_tags(target, boot, env, tags, provider_options(arguments))
             .await;
         let (pane_id, grave_id) = self.slopd_result(result).await?;
         ok_json(json!({ "pane_id": pane_id, "grave_id": grave_id }))
@@ -3033,6 +3269,10 @@ impl SlopdMcp {
         let spawn = spawn_arguments(arguments)?;
         let parent_pane_id = self.optional_pane_id(arguments, "parent_pane_id").await?;
         let active_scope = self.resolve_scope(arguments)?;
+        if let (Some(scope), Some(parent)) = (&active_scope, &parent_pane_id) {
+            self.ensure_pane_in_scope(scope, parent, "create a child under")
+                .await?;
+        }
         let account = optional_string(arguments, "account");
         let backend = match optional_string(arguments, "backend") {
             Some(name) => Some(parse_backend(&name).map_err(invalid_argument)?),
@@ -3162,7 +3402,7 @@ impl ServerHandler for SlopdMcp {
                 .build(),
         )
         .with_server_info(Implementation::new("slopd-mcp", env!("CARGO_PKG_VERSION")))
-        .with_instructions(format!("{instructions} Agent scopes map 1-to-1 to pane tags (derived directly from live panes, no separate state file; an agent may belong to multiple scopes). Use list_scopes to see active scopes with their agents and counts, set_scope to focus on one scope or unscope (default: unscoped), and add_to_scope / remove_from_scope / rename_scope / delete_scope to manage membership. Stateful MCP sessions remember set_scope; stateless callers (such as claude.ai chats over MCP 2026-07-28) pass scope=\"<name>\" on each scoped tool call so concurrent chats hold independent scopes, and subscribe to slopd://scopes/<name>/events for scoped live events. When scoped, messaging, interrupting, closing, forking, and recovering agents refuse out-of-scope targets (pass scope=\"*\" for an explicit unscoped call), and start_new_agent / fork_agent auto-join new agents to the active scope. Tools added after this conversation started are missing from your tool list: discover_tools lists them and dispatch_tool calls them. configure_notifications creates filtered subscribable watch resources. The memory tools keep owner-shared facts across scopes (use namespace and tags to organize project notes)."))
+        .with_instructions(format!("{instructions} Agent scopes map 1-to-1 to pane tags (derived directly from live panes, no separate state file; an agent may belong to multiple scopes). Use list_scopes to see active scopes with their agents and counts, set_scope to focus on one scope or unscope (default: unscoped), and add_to_scope / remove_from_scope / rename_scope / delete_scope to manage membership. Stateful MCP sessions remember set_scope; stateless callers (such as claude.ai chats over MCP 2026-07-28) pass scope=\"<name>\" on each scoped tool call so concurrent chats hold independent scopes, and subscribe to slopd://scopes/<name>/events for scoped live events. When scoped, agent tools, request lookups, resources, subscriptions and tasks refuse out-of-scope targets (pass scope=\"*\" for an explicit unscoped call), and start_new_agent / fork_agent auto-join new agents to the active scope. Tools added after this conversation started are missing from your tool list: discover_tools lists them and dispatch_tool calls them. configure_notifications creates filtered subscribable watch resources. The memory tools keep owner-shared facts across scopes (use namespace and tags to organize project notes)."))
     }
 
     async fn list_tools(
@@ -3266,6 +3506,7 @@ impl ServerHandler for SlopdMcp {
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, McpError> {
+        self.ensure_resource_in_session_scope(&request.uri).await?;
         let value = if let Some(scope_name) = parse_scope_events_uri(&request.uri) {
             self.start_agent_event_feed();
             filtered_events_snapshot(self.agent_events.snapshot(), &request.uri, scope_name)
@@ -3296,6 +3537,7 @@ impl ServerHandler for SlopdMcp {
         request: SubscribeRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<(), McpError> {
+        self.ensure_resource_in_session_scope(&request.uri).await?;
         let mut changes = self.resource_changes(&request.uri)?;
         let mut subscriptions = self
             .resource_subscriptions
@@ -3304,11 +3546,12 @@ impl ServerHandler for SlopdMcp {
             .unwrap_or_else(|lock| lock.into_inner());
         subscriptions.retain(|_, task| !task.is_finished());
         if !subscriptions.contains_key(&request.uri) {
+            let handler = self.subscription_handler();
             let uri = request.uri.clone();
             subscriptions.insert(
                 request.uri,
                 tokio::spawn(async move {
-                    while changes.next().await {
+                    while changes.next_in_scope(&handler, &uri).await {
                         match tokio::time::timeout(
                             Duration::from_secs(2),
                             context.peer.notify_resource_updated(
@@ -3357,7 +3600,14 @@ impl ServerHandler for SlopdMcp {
     ) -> Option<SubscriptionFilter> {
         let mut accepted = requested.supported_by(&self.get_info().capabilities);
         if let Some(uris) = &mut accepted.resource_subscriptions {
-            uris.retain(|uri| self.resource_changes(uri).is_ok());
+            let active = self.current_session_scope();
+            let cached = HashMap::new();
+            uris.retain(|uri| {
+                active
+                    .as_deref()
+                    .is_none_or(|scope| self.resource_matches_scope(uri, scope, &cached))
+                    && self.resource_changes(uri).is_ok()
+            });
             uris.sort();
             uris.dedup();
         }
@@ -3367,11 +3617,13 @@ impl ServerHandler for SlopdMcp {
     async fn listen(&self, context: SubscriptionContext) -> Result<(), McpError> {
         let mut resources = JoinSet::new();
         for uri in context.accepted().resource_subscriptions.iter().flatten() {
+            self.ensure_resource_in_session_scope(uri).await?;
+            let handler = self.subscription_handler();
             let mut changes = self.resource_changes(uri)?;
             let uri = uri.clone();
             let sink = context.sink().clone();
             resources.spawn(async move {
-                while changes.next().await {
+                while changes.next_in_scope(&handler, &uri).await {
                     tokio::time::timeout(
                         Duration::from_secs(2),
                         sink.notify_resource_updated(uri.clone()),
@@ -3412,10 +3664,7 @@ impl ServerHandler for SlopdMcp {
         request: GetTaskParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<GetTaskResult, McpError> {
-        let entry = self
-            .mailbox
-            .get(&request.task_id)
-            .ok_or_else(|| invalid_argument(format!("unknown task_id {:?}", request.task_id)))?;
+        let entry = self.task_entry(&request.task_id).await?;
         Ok(GetTaskResult::new(entry.detailed_task()?))
     }
 
@@ -3424,10 +3673,7 @@ impl ServerHandler for SlopdMcp {
         request: CancelTaskParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<(), McpError> {
-        let entry = self
-            .mailbox
-            .get(&request.task_id)
-            .ok_or_else(|| invalid_argument(format!("unknown task_id {:?}", request.task_id)))?;
+        let entry = self.task_entry(&request.task_id).await?;
         entry.finish(MailboxState::Cancelled);
         Ok(())
     }
@@ -4847,6 +5093,46 @@ fn optional_pane_ids(arguments: Option<&Map<String, Value>>) -> Result<Vec<Strin
         }
     }
     Ok(ids)
+}
+
+fn out_of_scope(scope: &str, target: &str) -> McpError {
+    actionable_invalid_params(
+        "out_of_scope",
+        format!(
+            "{target} is outside scope {scope:?}. Switch scopes with set_scope or pass scope=\"*\" for an unscoped tool call."
+        ),
+        Some("list_scopes"),
+        Vec::new(),
+    )
+}
+
+fn check_pane_scope(
+    scope: &str,
+    pane_id: &str,
+    pane: Option<&libslop::PaneInfo>,
+    action: &str,
+) -> Result<(), McpError> {
+    let Some(pane) = pane else {
+        return Err(out_of_scope(scope, &format!("Pane {pane_id}")));
+    };
+    if matches_scope(scope, &pane.tags) {
+        return Ok(());
+    }
+    let other_scopes = scopes_for_tags(&pane.tags);
+    let membership = if other_scopes.is_empty() {
+        "none".to_string()
+    } else {
+        other_scopes.join(", ")
+    };
+    let title = pane.pane_title.as_deref().unwrap_or("untitled");
+    Err(actionable_invalid_params(
+        "out_of_scope",
+        format!(
+            "Refused to {action} pane {pane_id} ({title}): it is outside scope {scope:?} (member of: {membership}). Pass scope=\"*\" for an explicit unscoped call, or switch/unscope with set_scope."
+        ),
+        Some("list_scopes"),
+        Vec::new(),
+    ))
 }
 
 fn scope_agent_json(pane: &libslop::PaneInfo) -> Value {
@@ -6434,6 +6720,37 @@ mod tests {
         *cell.lock().unwrap() = None;
         tx.send(event(5, "scope-work")).unwrap();
         assert!(changes.next().await);
+    }
+
+    #[tokio::test]
+    async fn scoped_subscriptions_recheck_watches_when_the_session_changes_scope() {
+        use rmcp::handler::server::ServerHandler;
+        use rmcp::model::SubscriptionFilter;
+
+        let handler = SlopdMcp::new("/unused.sock".into());
+        let watch = handler
+            .notifications
+            .create(json!({"scope": "work"}), 60)
+            .unwrap();
+        let uri = watch.resource().uri.clone();
+        let mut request = SubscriptionFilter::new();
+        request.resource_subscriptions =
+            Some(vec![uri.clone(), "slopd://scopes/pets/events".into()]);
+        handler.set_session_scope(Some("work".into()));
+        let accepted = handler.accepted_subscription_filter(&request).unwrap();
+        assert_eq!(accepted.resource_subscriptions, Some(vec![uri.clone()]));
+
+        let subscriber = handler.subscription_handler();
+        let mut changes = handler.resource_changes(&uri).unwrap();
+        assert!(changes.next_in_scope(&subscriber, &uri).await);
+        handler.set_session_scope(Some("pets".into()));
+        watch.push(json!({"kind": "completed"}));
+        let next = changes.next_in_scope(&subscriber, &uri);
+        tokio::pin!(next);
+        assert!(futures_util::poll!(&mut next).is_pending());
+        handler.set_session_scope(Some("work".into()));
+        watch.push(json!({"kind": "closed"}));
+        assert!(next.await);
     }
 
     #[tokio::test]
