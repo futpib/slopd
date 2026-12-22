@@ -6555,6 +6555,17 @@ async fn handle_request(
             Ok(accounts) => libslop::ResponseBody::Accounts { accounts },
             Err(message) => libslop::ResponseBody::Error { message },
         },
+        libslop::RequestBody::ProviderTools => libslop::ResponseBody::ProviderTools {
+            tools: providers.tools().await,
+        },
+        libslop::RequestBody::CallProviderTool {
+            pane_id,
+            name,
+            arguments,
+        } => match providers.call_tool(&pane_id, name, arguments).await {
+            Ok(result) => libslop::ResponseBody::ProviderToolResult { result },
+            Err(message) => libslop::ResponseBody::Error { message },
+        },
         libslop::RequestBody::Status => {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)

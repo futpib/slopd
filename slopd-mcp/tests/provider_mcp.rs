@@ -57,16 +57,26 @@ for line in sys.stdin:
         emit({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "provider rejected options"}})
         continue
     if method == "initialize":
+        provider = params["providerName"]
         emit({"jsonrpc": "2.0", "id": mid, "result": {
             "protocolVersion": "1",
             "name": "mock-vm-provider",
             "version": "0.1.0",
+            "tools": [
+                {"name": "get_work_overview", "description": "Provider overview",
+                 "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}},
+                 "outputSchema": {"type": "array"}, "annotations": {"readOnlyHint": True}},
+                {"name": "wake", "description": "Wake this VM"},
+            ],
             "capabilities": {
                 "list": True, "transcript": True, "send": True, "interrupt": True,
                 "close": True, "start": True, "fork": True, "closed": True,
                 "recover": True, "tags": True, "events": True,
             },
         }})
+    elif method == "tools/call":
+        result = None if params["name"] == "wake" else [provider, params]
+        emit({"jsonrpc": "2.0", "id": mid, "result": result})
     elif method == "sessions/list":
         emit({"jsonrpc": "2.0", "id": mid, "result": {"sessions": list(sessions.values())}})
     elif method == "sessions/transcript":
@@ -294,6 +304,213 @@ async fn wait_for_request(
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+#[tokio::test]
+async fn provider_tools_are_dynamic_only_and_bound_to_the_pane() {
+    build_bin("slopd");
+    let env = TestEnv::new(None).expect("tmux required");
+    let dir = env.config_dir.path();
+    let script = dir.join("tools.py");
+    let log = dir.join("tools.jsonl");
+    std::fs::write(&script, MOCK_PROVIDER).unwrap();
+    std::fs::write(
+        dir.join("slopd/config.toml"),
+        format!(
+            r#"[tmux]
+socket = {:?}
+[providers.vm]
+command = ["python3", {script:?}]
+default_tags = ["scope-alpha"]
+env = {{ MOCK_LOG = {log:?} }}
+[providers.vm_2]
+command = ["python3", {script:?}]
+default_tags = ["scope-personal"]
+env = {{ MOCK_LOG = {log:?} }}
+"#,
+            env.tmux.socket
+        ),
+    )
+    .unwrap();
+    struct Daemon(Option<std::process::Child>);
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            kill_slopd(self.0.take().unwrap());
+        }
+    }
+    let _daemon = Daemon(Some(env.spawn_slopd()));
+    let addr = start_mcp(env.socket_path()).await;
+    let http = reqwest::Client::new();
+    for path in ["/mcp", "/mcp/slopctl"] {
+        let (session, _) = post_mcp_at(
+            &http,
+            addr,
+            None,
+            json!({
+                "jsonrpc":"2.0", "id":1, "method":"initialize",
+                "params":{"protocolVersion":"2025-11-25", "capabilities":{},
+                    "clientInfo":{"name":"test","version":"1"}}
+            }),
+            path,
+        )
+        .await;
+        let session = session.unwrap();
+        http.post(format!("http://{addr}{path}"))
+            .header("Mcp-Session-Id", &session)
+            .header("Accept", "application/json, text/event-stream")
+            .json(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let call = |id, name: &'static str, arguments: Value| {
+            post_mcp_at(
+                &http,
+                addr,
+                Some(&session),
+                json!({
+                    "jsonrpc":"2.0", "id":id, "method":"tools/call", "params":{"name":name,"arguments":arguments}
+                }),
+                path,
+            )
+        };
+        let (_, list) = post_mcp_at(
+            &http,
+            addr,
+            Some(&session),
+            json!({
+                "jsonrpc":"2.0","id":2,"method":"tools/list","params":{}
+            }),
+            path,
+        )
+        .await;
+        let builtins = list["result"]["tools"].as_array().unwrap();
+        assert!(
+            !builtins
+                .iter()
+                .any(|t| t["name"].as_str().unwrap().starts_with("provider."))
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let discovered = loop {
+            let (_, reply) = call(3, "discover_tools", json!({})).await;
+            let tools = reply["result"]["structuredContent"]["tools"]
+                .as_array()
+                .unwrap();
+            if tools.len() == builtins.len() + 4 {
+                break tools.clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "missing provider tools on {path}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(&discovered[..builtins.len()], builtins);
+        let dynamic = &discovered[builtins.len()..];
+        assert_eq!(dynamic[0]["name"], "provider.vm.get_work_overview");
+        assert_eq!(dynamic[2]["name"], "provider.vm_2.get_work_overview");
+        assert_eq!(
+            dynamic[0]["inputSchema"]["properties"]["input"]["properties"]["id"]["type"],
+            "string"
+        );
+        assert_eq!(
+            dynamic[0]["outputSchema"]["properties"]["result"]["type"],
+            "array"
+        );
+        assert_eq!(dynamic[0]["annotations"]["readOnlyHint"], true);
+
+        let pane = "vm:aab-1428";
+        let (_, direct) = call(4, "provider.vm.wake", json!({"pane_id":pane})).await;
+        assert!(direct.get("error").is_some(), "{direct}");
+        let (_, builtin) = call(
+            5,
+            "dispatch_tool",
+            json!({"name":"get_work_overview","arguments":{}}),
+        )
+        .await;
+        assert_eq!(
+            builtin["result"]["structuredContent"]["panes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let (_, selected) = call(6, "set_scope", json!({"scope":"alpha"})).await;
+        assert_eq!(
+            selected["result"]["structuredContent"]["persisted_in_session"], true,
+            "{selected}"
+        );
+        assert_eq!(
+            selected["result"]["structuredContent"]["live_count"], 1,
+            "{selected}"
+        );
+
+        let dispatch = |id, name: &'static str, args: Value| {
+            call(id, "dispatch_tool", json!({"name":name, "arguments":args}))
+        };
+        let input =
+            json!({"id":"unrelated", "scope":"personal", "pane_id":"other", "data":[null,false,1]});
+        let (_, echo) = dispatch(
+            7,
+            "provider.vm.get_work_overview",
+            json!({"pane_id":pane,"input":input}),
+        )
+        .await;
+        assert_eq!(
+            echo["result"]["structuredContent"],
+            json!({"result":["vm",{
+                "name":"get_work_overview","id":"aab-1428","arguments":input
+            }]}),
+            "{echo}"
+        );
+        let other = "vm_2:aab-1428";
+        let (_, denied) = dispatch(
+            8,
+            "provider.vm_2.wake",
+            json!({"pane_id":other,"input":{"scope":"*"}}),
+        )
+        .await;
+        assert_eq!(denied["error"]["data"]["code"], "out_of_scope", "{denied}");
+        let (_, woke) = dispatch(
+            9,
+            "provider.vm_2.wake",
+            json!({"pane_id":other,"scope":"*"}),
+        )
+        .await;
+        assert_eq!(
+            woke["result"]["structuredContent"],
+            json!({"result":null}),
+            "{woke}"
+        );
+        for (name, args) in [
+            ("provider.vm.wake", json!({"pane_id":other,"scope":"*"})),
+            ("provider.vm.wake", json!({"pane_id":"%1"})),
+            (
+                "provider.vm.wake",
+                json!({"pane_id":pane,"scope":"personal"}),
+            ),
+            ("provider.vm.wake", json!({"pane_id":pane,"id":"override"})),
+            ("provider.vm.wake", json!({})),
+            ("provider.vm.extra.wake", json!({"pane_id":pane})),
+            ("provider.vm.unknown", json!({"pane_id":pane})),
+            ("wake", json!({"pane_id":pane})),
+        ] {
+            let (_, rejected) = dispatch(10, name, args).await;
+            assert!(rejected.get("error").is_some(), "{name}: {rejected}");
+        }
+    }
+    let calls = std::fs::read_to_string(log).unwrap();
+    let methods: Vec<_> = calls
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["method"].clone())
+        .collect();
+    assert_eq!(methods.iter().filter(|m| **m == "tools/call").count(), 4);
+    assert!(
+        !methods
+            .iter()
+            .any(|m| m == "sessions/send" || m == "sessions/recover")
+    );
 }
 
 #[tokio::test]

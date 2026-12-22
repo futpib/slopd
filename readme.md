@@ -778,6 +778,59 @@ contents or use them to control sessions. Keys stay nested under
 stays omitted, including for local panes. Unlike `provider_options`, attributes
 describe a session and are not sent as operation arguments or replayed on recovery.
 
+### Provider tools
+
+A provider can offer operations specific to its panes. For example, a VM
+provider might offer `wake` for sleeping sessions that still appear in `ps`.
+The provider owns the operation, including validation and handling repeat calls.
+
+```sh
+slopctl provider list
+slopctl provider list --json
+slopctl provider call vm:worker-1 wake
+slopctl provider call vm:worker-1 wake '{"profile":"bare"}'
+```
+
+`list --json` groups tool definitions by the name in `[providers.<name>]`.
+`call` takes a provider pane ID and a local tool name and prints the provider's
+JSON result. The optional last argument can be any JSON value.
+
+To advertise tools, include an optional `tools` array in the provider's
+protocol v1 `initialize` result. For example, a provider could return this
+result alongside its usual capabilities.
+
+```json
+{
+  "protocolVersion": "1",
+  "name": "example-vm",
+  "capabilities": {"list": true},
+  "tools": [{
+    "name": "wake",
+    "description": "Wake a sleeping VM and return its current state.",
+    "inputSchema": {"type": "object", "properties": {"profile": {"type": "string"}}},
+    "outputSchema": {"type": "object", "properties": {"state": {"type": "string"}}},
+    "annotations": {"readOnlyHint": false, "idempotentHint": true}
+  }]
+}
+```
+
+Each tool needs a unique local `name` (1–64 ASCII letters, digits, underscores
+or hyphens) and a `description`. The schema and annotation objects are optional.
+Slopd ignores malformed entries and all definitions of a duplicate name.
+Discovery uses the current connection's catalog. Reconnecting replaces it.
+
+For the last example command, slopd sends the provider a `tools/call` request
+with the following `params`.
+
+```json
+{"id":"worker-1","name":"wake","arguments":{"profile":"bare"}}
+```
+
+Slopd gets the provider and local session ID from the pane ID. It forwards
+only advertised tool names. Omitted input leaves out `arguments`, and explicit
+`null` stays `null`. The provider returns a JSON-RPC result of any shape or
+an error. Slopd waits up to 30 seconds for a reply and does not replay calls.
+
 ### `slopctl info [--json]`
 
 Print the slopctl version and commit, selected slopd config and control-socket
@@ -2241,9 +2294,32 @@ Both endpoints also expose `discover_tools` and `dispatch_tool`. Clients such
 as Claude.ai keep the tool list a conversation started with, so a tool deployed
 later is invisible to that conversation even though `tools/list` already
 returns it. `discover_tools` returns the endpoint's current `tools/list`
-definitions, and `dispatch_tool` calls one of them by exact `name` with a JSON
-`arguments` object, through the same checks and handler as a direct call.
-Neither can be called through `dispatch_tool`.
+definitions followed by any [provider tools](#provider-tools). `dispatch_tool`
+calls a tool by exact `name` with a JSON `arguments` object. Built-ins go
+through the same checks and handler as a direct call. Neither helper can be
+called through `dispatch_tool`.
+
+The `provider.` prefix is reserved. Provider tools appear only in
+`discover_tools` and can only be called through `dispatch_tool`. A tool
+named `wake` from `[providers.vm]` is always `provider.vm.wake`, independent
+of the provider's self-reported name or other tools named `wake`.
+For example, pass these arguments to `dispatch_tool`.
+
+```json
+{
+  "name": "provider.vm.wake",
+  "arguments": {
+    "pane_id": "vm:worker-1",
+    "scope": "work",
+    "input": {"profile": "bare"}
+  }
+}
+```
+
+The pane must belong to the named provider. The optional `scope` follows
+the usual session and per-call rules. Only `input` becomes the provider's
+`arguments`. The structured response wraps the provider's JSON under
+`result`, for example `{"result":{"state":"waking"}}`.
 
 ### Delivery and conversation history
 

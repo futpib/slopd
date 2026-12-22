@@ -3548,6 +3548,19 @@ pub enum RequestBody {
     },
     /// List accounts from the daemon's active configuration.
     Accounts,
+    /// List the tools advertised by currently connected providers.
+    ProviderTools,
+    /// The provider is determined solely by the namespaced pane ID.
+    CallProviderTool {
+        pane_id: String,
+        name: String,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present_json",
+            skip_serializing_if = "Option::is_none"
+        )]
+        arguments: Option<serde_json::Value>,
+    },
     /// Select an eligible member, retaining a preferred member if it is healthy.
     SelectAccountPool {
         name: String,
@@ -3807,6 +3820,12 @@ pub enum ResponseBody {
     },
     Accounts {
         accounts: Vec<AccountInfo>,
+    },
+    ProviderTools {
+        tools: provider::ProviderTools,
+    },
+    ProviderToolResult {
+        result: serde_json::Value,
     },
     AccountPoolSelected {
         account: AccountInfo,

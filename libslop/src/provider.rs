@@ -12,6 +12,8 @@ use crate::{
 /// Current version of the JSON-RPC 2.0 session provider protocol.
 pub const PROVIDER_PROTOCOL_VERSION: &str = "1";
 
+pub const PROVIDER_TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Standard JSON-RPC 2.0 version tag.
 pub const JSONRPC_VERSION: &str = "2.0";
 
@@ -264,6 +266,88 @@ pub struct InitializeResult {
     pub version: String,
     #[serde(default)]
     pub capabilities: ProviderCapabilities,
+    /// Optional pane operations, valid only for the lifetime of this connection.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_provider_tools",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub tools: Vec<ProviderTool>,
+}
+
+/// Advertised tools keyed by the configured provider name.
+pub type ProviderTools = BTreeMap<String, Vec<ProviderTool>>;
+
+/// A provider describes its own arguments and result. Slopd supplies the
+/// session ID separately, so provider data cannot replace the routing fields.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderTool {
+    pub name: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub input_schema: serde_json::Map<String, Value>,
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub output_schema: serde_json::Map<String, Value>,
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub annotations: serde_json::Map<String, Value>,
+}
+
+/// Provider and tool names are separate segments of provider.<provider>.<tool>.
+pub fn is_valid_provider_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// A bad optional tool must not disable the provider's session operations.
+/// Keep the configured names unambiguous even if one declaration is malformed.
+fn deserialize_provider_tools<'de, D>(deserializer: D) -> Result<Vec<ProviderTool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Value::Array(items) = Value::deserialize(deserializer)? else {
+        tracing::warn!("ignoring non-array provider tools");
+        return Ok(Vec::new());
+    };
+    let mut by_name = BTreeMap::new();
+    for item in items {
+        let Some(name) = item
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| is_valid_provider_tool_name(s))
+        else {
+            tracing::warn!("ignoring invalid provider tool name");
+            continue;
+        };
+        match by_name.entry(name.to_owned()) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let tool = serde_json::from_value(item).map_err(|error| {
+                    tracing::warn!(tool = ?entry.key(), %error, "ignoring invalid provider tool");
+                });
+                entry.insert(tool.ok());
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                tracing::warn!(tool = ?entry.key(), "ignoring duplicate provider tool");
+                entry.insert(None);
+            }
+        }
+    }
+    Ok(by_name.into_values().flatten().collect())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderToolParams {
+    pub id: String,
+    pub name: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_present_json",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub arguments: Option<Value>,
 }
 
 /// Session record returned by `sessions/list` (and embedded in `sessions/list_closed`).
@@ -609,6 +693,30 @@ impl ProviderEventNotification {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_advertisements_are_optional_and_bad_entries_are_isolated() {
+        let mut hello = serde_json::json!({"protocolVersion":"1","name":"example"});
+        let parse = |value: Value| {
+            serde_json::from_value::<InitializeResult>(value)
+                .unwrap()
+                .tools
+        };
+        assert!(parse(hello.clone()).is_empty());
+        hello["tools"] = Value::Null;
+        assert!(parse(hello.clone()).is_empty());
+        hello["tools"] = serde_json::json!([
+            {"name":"wake","description":"Wake a VM"},
+            {"name":"broken","description":"Broken","inputSchema":17},
+            {"name":"a.b","description":"Nested"},
+            {"name":"echo","description":"Echo"},
+            {"name":"echo"},
+            {"name":"echo","description":"Echo again"}
+        ]);
+        let tools = parse(hello);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "wake");
+    }
 
     #[test]
     fn pane_id_helpers_accept_tmux_and_provider_ids() {

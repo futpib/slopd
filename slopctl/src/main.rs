@@ -112,6 +112,7 @@ async fn main() {
             "status",
             "status_json",
             "accounts",
+            "provider_tools",
             "pane_list",
             "run",
             "fork",

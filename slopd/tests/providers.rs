@@ -78,7 +78,18 @@ for line in sys.stdin:
             "name": "mock-stdio-provider",
             "version": "0.1.0",
             "capabilities": caps,
+            **({"tools": [
+                {"name": "echo", "description": "Echo arguments"},
+                {"name": "wake", "description": "Wake a session"},
+                {"name": "wake", "description": "Ambiguous duplicate"},
+                {"name": "other.echo", "description": "Invalid namespace"},
+            ]} if mode == "full" else {}),
         }})
+    elif method == "tools/call":
+        if params.get("arguments") == "reject":
+            emit({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": "tool refused input"}})
+        else:
+            emit({"jsonrpc": "2.0", "id": mid, "result": params.get("arguments", "omitted")})
     elif method == "sessions/list":
         emit({"jsonrpc": "2.0", "id": mid, "result": {"sessions": list(sessions.values())}})
     elif method == "sessions/transcript":
@@ -262,6 +273,53 @@ provider = "fake"
     assert_eq!(listed.get("provider_attributes"), Some(&Value::Null));
 
     let mut client = connect_client(&env).await;
+
+    // Only unique names advertised on this provider connection are callable.
+    let output = env.slopctl(&["provider", "list", "--json"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({
+            "fake": [{"name": "echo", "description": "Echo arguments"}]
+        })
+    );
+    let output = env.slopctl(&["provider", "list"]);
+    assert_eq!(output.stdout, b"fake\techo\tEcho arguments\n");
+    let output = env.slopctl(&["provider", "call", "fake:worker-1", "echo"]);
+    assert_eq!(output.stdout, b"\"omitted\"\n");
+    for input in [
+        Value::Null,
+        json!(-1),
+        json!(false),
+        json!([{"id":"other"}, null]),
+        json!("{text}"),
+    ] {
+        let output = env.slopctl(&[
+            "provider",
+            "call",
+            "fake:worker-1",
+            "echo",
+            &input.to_string(),
+        ]);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            input
+        );
+    }
+    for (pane, name) in [
+        ("%1", "echo"),
+        ("readonly:worker-1", "echo"),
+        ("fake:worker-1", "wake"),
+        ("fake:worker-1", "other.echo"),
+        ("fake:worker-1", "sessions/close"),
+    ] {
+        let output = env.slopctl(&["provider", "call", pane, name]);
+        assert!(!output.status.success(), "{pane} {name}: {output:?}");
+    }
+    let output = env.slopctl(&["provider", "call", "fake:worker-1", "echo", "\"reject\""]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("tool refused input"));
 
     // 2. Watch-only provider rejects mutating RPCs with a clear capability error.
     let ro_err = client
@@ -511,6 +569,16 @@ provider = "fake"
         .iter()
         .filter(|call| call["params"].get("options").is_some())
         .collect();
+    let tools: Vec<_> = calls
+        .iter()
+        .filter(|c| c["method"] == "tools/call")
+        .collect();
+    assert_eq!(tools.len(), 7);
+    assert_eq!(
+        tools[0]["params"],
+        json!({"name": "echo", "id": "worker-1"})
+    );
+    assert_eq!(tools[1]["params"].get("arguments"), Some(&Value::Null));
     assert_eq!(
         with_options.len(),
         operations.len() + direct.len() + multiplexed.len() + 1
@@ -587,6 +655,7 @@ async fn unix_socket_provider_and_sighup_hot_reload() {
                         "protocolVersion": "1",
                         "name": "mock-sock-provider",
                         "version": "0.1.0",
+                        "tools": [{"name": "wake", "description": "Wake a session"}],
                         "capabilities": { "list": true, "transcript": true, "events": true }
                     }
                 }),
@@ -631,6 +700,7 @@ async fn unix_socket_provider_and_sighup_hot_reload() {
 
     // Subscribe before reload so we catch the socket provider's push event.
     let mut sub_client = connect_client(&env).await;
+    assert!(sub_client.provider_tools().await.unwrap().is_empty());
     let mut sub = sub_client
         .subscribe(vec![libslop::EventFilter {
             source: Some("slopd".into()),
@@ -669,6 +739,27 @@ async fn unix_socket_provider_and_sighup_hot_reload() {
     assert_eq!(pane.state, PaneState::AwaitingInput);
     assert_eq!(pane.pane_title.as_deref(), Some("Socket worker"));
     assert!(pane.tags.contains(&"slopd-mcp".to_string()));
+    assert_eq!(
+        sub_client.provider_tools().await.unwrap()["sock"][0].name,
+        "wake"
+    );
+
+    std::fs::write(&cfg_path, &base_cfg).unwrap();
+    sighup_pid(slopd.id());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !sub_client.provider_tools().await.unwrap().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "removed provider still advertised"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        sub_client
+            .call_provider_tool("sock:sock-1".into(), "wake".into(), None)
+            .await
+            .is_err()
+    );
 
     kill_slopd(slopd);
     server.abort();

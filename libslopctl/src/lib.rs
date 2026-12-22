@@ -67,7 +67,30 @@ pub enum SelectMode {
 }
 
 #[derive(Subcommand)]
+pub enum ProviderCommand {
+    /// List tools advertised by connected providers.
+    List {
+        /// Include the full schemas and annotations as JSON, grouped by provider.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Call a provider tool on a pane and print its JSON result.
+    Call {
+        /// Provider-qualified pane ID, e.g. vm:worker-1.
+        pane_id: String,
+        /// Local tool name from provider list, e.g. wake.
+        name: String,
+        /// Optional provider-defined arguments, passed unchanged.
+        #[arg(value_name = "JSON", value_parser = parse_provider_options, allow_negative_numbers = true)]
+        arguments: Option<serde_json::Value>,
+    },
+}
+
+#[derive(Subcommand)]
 pub enum CommonCommand {
+    /// Discover and call provider-defined pane tools.
+    #[command(subcommand)]
+    Provider(ProviderCommand),
     /// List configured accounts and the daemon's default account.
     Accounts {
         /// Output as JSON array instead of table.
@@ -913,6 +936,9 @@ impl<R: tokio::io::AsyncRead + Unpin + Send + 'static, W: tokio::io::AsyncWrite 
                 libslop::RequestBody::Restore { .. } | libslop::RequestBody::Revive { .. } => {
                     libslop::RESTORE_READY_TIMEOUT * 2
                 }
+                libslop::RequestBody::CallProviderTool { .. } => {
+                    libslop::provider::PROVIDER_TOOL_TIMEOUT
+                }
                 _ => std::time::Duration::ZERO,
             };
         self.request_with_timeout(body, timeout).await
@@ -974,6 +1000,32 @@ impl<R: tokio::io::AsyncRead + Unpin + Send + 'static, W: tokio::io::AsyncWrite 
     pub async fn status(&mut self) -> Result<libslop::DaemonState, Error> {
         match self.request(libslop::RequestBody::Status).await? {
             libslop::ResponseBody::Status { state } => Ok(state),
+            other => Err(Error::UnexpectedResponse(format!("{:?}", other))),
+        }
+    }
+
+    pub async fn provider_tools(&mut self) -> Result<libslop::provider::ProviderTools, Error> {
+        match self.request(libslop::RequestBody::ProviderTools).await? {
+            libslop::ResponseBody::ProviderTools { tools } => Ok(tools),
+            other => Err(Error::UnexpectedResponse(format!("{:?}", other))),
+        }
+    }
+
+    pub async fn call_provider_tool(
+        &mut self,
+        pane_id: String,
+        name: String,
+        arguments: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, Error> {
+        match self
+            .request(libslop::RequestBody::CallProviderTool {
+                pane_id,
+                name,
+                arguments,
+            })
+            .await?
+        {
+            libslop::ResponseBody::ProviderToolResult { result } => Ok(result),
             other => Err(Error::UnexpectedResponse(format!("{:?}", other))),
         }
     }
@@ -2738,6 +2790,28 @@ where
     }
 
     match command {
+        CommonCommand::Provider(ProviderCommand::List { json }) => {
+            let tools = client.provider_tools().await?;
+            if json {
+                println!("{}", serde_json::to_string(&tools)?);
+            } else {
+                for (provider, tools) in tools {
+                    for tool in tools {
+                        println!("{provider}\t{}\t{}", tool.name, tool.description);
+                    }
+                }
+            }
+        }
+        CommonCommand::Provider(ProviderCommand::Call {
+            pane_id,
+            name,
+            arguments,
+        }) => {
+            println!(
+                "{}",
+                client.call_provider_tool(pane_id, name, arguments).await?
+            );
+        }
         CommonCommand::Accounts { json } => {
             let accounts = client.accounts().await?;
             if json {

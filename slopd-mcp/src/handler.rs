@@ -838,6 +838,66 @@ impl SlopdMcp {
         }
     }
 
+    async fn discover_tools(&self) -> Result<CallToolResult, McpError> {
+        let mut tools: Vec<_> = self.tools().into_iter().map(|tool| json!(tool)).collect();
+        // Keep local discovery working with an offline or pre-extension daemon.
+        let catalog = async {
+            connect(&self.socket)
+                .await?
+                .provider_tools()
+                .await
+                .map_err(slopd_error)
+        };
+        if let Ok(Ok(providers)) = tokio::time::timeout(Duration::from_secs(1), catalog).await {
+            for (provider, advertised) in providers {
+                tools.extend(
+                    advertised
+                        .into_iter()
+                        .map(|tool| crate::tools::provider_tool(&provider, tool)),
+                );
+            }
+        }
+        ok_json(json!({
+            "tools": tools,
+            "dispatch_excluded": ["discover_tools", "dispatch_tool"],
+        }))
+    }
+
+    async fn call_provider_tool(
+        &self,
+        qualified: &str,
+        arguments: Option<&Map<String, Value>>,
+    ) -> Result<CallToolResult, McpError> {
+        let (provider, name) = qualified
+            .split_once('.')
+            .filter(|(provider, name)| {
+                libslop::is_valid_provider_name(provider)
+                    && libslop::provider::is_valid_provider_tool_name(name)
+            })
+            .ok_or_else(|| {
+                invalid_argument("Expected provider.<provider>.<tool> from discover_tools")
+            })?;
+        reject_unknown_arguments(arguments, name, &["pane_id", "scope", "input"])?;
+        let pane_id = required_string(arguments, "pane_id")?;
+        if !matches!(libslop::parse_provider_pane_id(&pane_id), Some((owner, _)) if owner == provider)
+        {
+            return Err(invalid_argument(format!(
+                "Expected a {provider}:<session> pane_id"
+            )));
+        }
+        if let Some(scope) = self.resolve_scope(arguments)? {
+            self.ensure_pane_in_scope(&scope, &pane_id, "call a provider tool on")
+                .await?;
+        }
+        let input = arguments.and_then(|args| args.get("input")).cloned();
+        let mut client = connect(&self.socket).await?;
+        let result = client
+            .call_provider_tool(pane_id, name.to_owned(), input)
+            .await
+            .map_err(slopd_error)?;
+        ok_json(json!({ "result": result }))
+    }
+
     /// Turn a dispatch_tool call into a call of the tool it names, keeping the
     /// request's metadata, so that tool passes the same checks and runs the
     /// same handler as a direct call.
@@ -855,7 +915,9 @@ impl SlopdMcp {
                 "dispatch_tool cannot call discover_tools or dispatch_tool; call them directly",
             ));
         }
-        if !self.tools().iter().any(|tool| tool.name == arguments.name) {
+        if !arguments.name.starts_with(crate::tools::PROVIDER_PREFIX)
+            && !self.tools().iter().any(|tool| tool.name == arguments.name)
+        {
             return Err(invalid_argument(format!(
                 "tool {:?} is not on this endpoint; call discover_tools for the current tool names",
                 arguments.name
@@ -874,7 +936,18 @@ impl SlopdMcp {
         stateful_session: bool,
     ) -> Result<CallToolResponse, McpError> {
         let request = if request.name == "dispatch_tool" {
-            self.forwarded_tool_request(request)?
+            let forwarded = self.forwarded_tool_request(request)?;
+            if let Some(name) = forwarded.name.strip_prefix(crate::tools::PROVIDER_PREFIX) {
+                return self
+                    .call_provider_tool(name, forwarded.arguments.as_ref())
+                    .await
+                    .map(CallToolResponse::Complete);
+            }
+            forwarded
+        } else if request.name.starts_with(crate::tools::PROVIDER_PREFIX) {
+            return Err(invalid_argument(
+                "Provider tools can only be called via dispatch_tool",
+            ));
         } else {
             request
         };
@@ -929,10 +1002,7 @@ impl SlopdMcp {
                 {
                     return Err(invalid_argument("discover_tools takes no arguments"));
                 }
-                ok_json(json!({
-                    "tools": self.tools(),
-                    "dispatch_excluded": ["discover_tools", "dispatch_tool"],
-                }))
+                self.discover_tools().await
             }
             "get_status" => self.status().await,
             "switch_tmux_focus" => self.switch_tmux_focus(request.arguments.as_ref()).await,
@@ -3441,7 +3511,7 @@ impl ServerHandler for SlopdMcp {
                 .build(),
         )
         .with_server_info(Implementation::new("slopd-mcp", env!("CARGO_PKG_VERSION")))
-        .with_instructions(format!("{instructions} Agent scopes map 1-to-1 to pane tags (derived directly from live panes, no separate state file; an agent may belong to multiple scopes). Use list_scopes to see active scopes with their agents and counts, set_scope to focus on one scope or unscope (default: unscoped), and add_to_scope / remove_from_scope / rename_scope / delete_scope to manage membership. Stateful MCP sessions remember set_scope; stateless callers (such as claude.ai chats over MCP 2026-07-28) pass scope=\"<name>\" on each scoped tool call so concurrent chats hold independent scopes, and subscribe to slopd://scopes/<name>/events for scoped live events. When scoped, agent tools, request lookups, resources, subscriptions and tasks refuse out-of-scope targets (pass scope=\"*\" for an explicit unscoped call), and start_new_agent / fork_agent auto-join new agents to the active scope. Tools added after this conversation started are missing from your tool list: discover_tools lists them and dispatch_tool calls them. configure_notifications creates filtered subscribable watch resources. The memory tools keep owner-shared facts across scopes (use namespace and tags to organize project notes)."))
+        .with_instructions(format!("{instructions} Agent scopes map 1-to-1 to pane tags (derived directly from live panes, no separate state file; an agent may belong to multiple scopes). Use list_scopes to see active scopes with their agents and counts, set_scope to focus on one scope or unscope (default: unscoped), and add_to_scope / remove_from_scope / rename_scope / delete_scope to manage membership. Stateful MCP sessions remember set_scope; stateless callers (such as claude.ai chats over MCP 2026-07-28) pass scope=\"<name>\" on each scoped tool call so concurrent chats hold independent scopes, and subscribe to slopd://scopes/<name>/events for scoped live events. When scoped, agent tools, request lookups, resources, subscriptions and tasks refuse out-of-scope targets (pass scope=\"*\" for an explicit unscoped call), and start_new_agent / fork_agent auto-join new agents to the active scope. Tools added after this conversation started are missing from your tool list: discover_tools lists them and dispatch_tool calls them. Provider pane tools (provider.<provider>.<tool>) are available only through discover_tools and dispatch_tool. Use the matching pane_id and put provider arguments in input. configure_notifications creates filtered subscribable watch resources. The memory tools keep owner-shared facts across scopes (use namespace and tags to organize project notes)."))
     }
 
     async fn list_tools(
@@ -6294,6 +6364,18 @@ mod tests {
             expand_wait_transcripts(vec!["user".into()]),
             ["user", "userMessage", "user_message_chunk"]
         );
+    }
+
+    #[tokio::test]
+    async fn discovery_still_lists_builtins_without_a_daemon() {
+        let handler = SlopdMcp::new("/unused.sock".into());
+        let result = handler
+            .discover_tools()
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(result["tools"], json!(handler.tools()));
     }
 
     /// dispatch_tool hands the named tool the same request a direct call

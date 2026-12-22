@@ -8,8 +8,9 @@ use libslop::provider::{
     CloseParams, DaemonInfo, ForkParams, ForkResult, InitializeParams, InitializeResult,
     InterruptParams, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, ListClosedParams,
     ListClosedResult, ListSessionsResult, PROVIDER_PROTOCOL_VERSION, ProviderCapabilities,
-    ProviderConfig, ProviderEventNotification, RecoverParams, RecoverResult, SendParams,
-    StartParams, StartResult, TagParams, TranscriptParams, TranscriptResult,
+    ProviderConfig, ProviderEventNotification, ProviderTool, ProviderToolParams, RecoverParams,
+    RecoverResult, SendParams, StartParams, StartResult, TagParams, TranscriptParams,
+    TranscriptResult,
 };
 use libslop::{
     GraveEntry, GraveyardFilter, PaneInfo, Record, SlopdConfig, expand_path,
@@ -37,15 +38,17 @@ struct ActiveConnection {
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
     next_id: AtomicU64,
     capabilities: ProviderCapabilities,
+    tools: Vec<ProviderTool>,
 }
 
 impl ActiveConnection {
-    fn new(tx: mpsc::Sender<String>, capabilities: ProviderCapabilities) -> Self {
+    fn new(tx: mpsc::Sender<String>, init: InitializeResult) -> Self {
         Self {
             tx,
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(2),
-            capabilities,
+            capabilities: init.capabilities,
+            tools: init.tools,
         }
     }
 
@@ -210,6 +213,50 @@ impl ProviderManager {
             .get(provider)
             .cloned()
             .ok_or_else(|| format!("unknown session provider {:?}", provider))
+    }
+
+    /// Discovery reads the live handshake snapshots without making provider RPCs.
+    pub async fn tools(&self) -> libslop::provider::ProviderTools {
+        let handles: Vec<_> = self.providers.read().await.values().cloned().collect();
+        let mut tools = BTreeMap::new();
+        for handle in handles {
+            if let Some(conn) = handle.connection.read().await.as_ref()
+                && !conn.tools.is_empty()
+            {
+                tools.insert(handle.name.clone(), conn.tools.clone());
+            }
+        }
+        tools
+    }
+
+    pub async fn call_tool(
+        &self,
+        pane_id: &str,
+        name: String,
+        arguments: Option<Value>,
+    ) -> Result<Value, String> {
+        let (provider, id) = libslop::parse_provider_pane_id(pane_id)
+            .ok_or_else(|| "provider tools require a <provider>:<session> pane ID".to_string())?;
+        let handle = self.get_handle(provider).await?;
+        let conn = handle.active_connection().await?;
+        // Check and invoke on the same connection, even across provider restarts.
+        if !conn.tools.iter().any(|tool| tool.name == name) {
+            return Err(format!(
+                "provider {provider:?} does not advertise tool {name:?}"
+            ));
+        }
+        let params = serde_json::to_value(ProviderToolParams {
+            id: id.to_owned(),
+            name,
+            arguments,
+        })
+        .map_err(|e| e.to_string())?;
+        conn.call(
+            "tools/call",
+            params,
+            libslop::provider::PROVIDER_TOOL_TIMEOUT,
+        )
+        .await
     }
 
     async fn overlay_tags_for(&self, full_pane_id: &str) -> (Vec<String>, HashSet<String>) {
@@ -859,7 +906,7 @@ where
     );
 
     let (tx, mut rx) = mpsc::channel::<String>(128);
-    let conn = Arc::new(ActiveConnection::new(tx, init_result.capabilities));
+    let conn = Arc::new(ActiveConnection::new(tx, init_result));
     *handle.connection.write().await = Some(Arc::clone(&conn));
 
     let writer_task = tokio::spawn(async move {

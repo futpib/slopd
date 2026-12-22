@@ -3,6 +3,33 @@ use serde_json::{Value, json};
 
 use crate::schema;
 
+/// Only discover_tools and dispatch_tool expose this namespace.
+pub(crate) const PROVIDER_PREFIX: &str = "provider.";
+
+pub(crate) fn provider_tool(provider: &str, tool: libslop::provider::ProviderTool) -> Value {
+    json!({
+        "name": format!("{PROVIDER_PREFIX}{provider}.{}", tool.name),
+        "description": tool.description,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pane_id": { "type": "string", "pattern": format!(r"^{provider}:[^\s:]+$") },
+                "scope": { "type": "string", "description": "Use the selected scope by default, or * for an unscoped call." },
+                "input": tool.input_schema
+            },
+            "required": ["pane_id"],
+            "additionalProperties": false
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": { "result": tool.output_schema },
+            "required": ["result"],
+            "additionalProperties": false
+        },
+        "annotations": tool.annotations
+    })
+}
+
 const SIMPLE_NAMES: &[&str] = &[
     "save_memory",
     "get_memory",
@@ -400,12 +427,12 @@ pub fn all() -> Vec<Tool> {
         ),
         tool(
             "discover_tools",
-            "List current tools and full schemas, including ones added after this chat started; use when a tool or parameter seems missing. Your own tool list was fixed when the conversation began; this discovers and inspects every tool definition this endpoint has now.",
+            "List current tools and full schemas, including tools added after this chat started. Use when a tool or parameter seems missing. Provider pane tools appear only here as provider.<provider>.<tool>. Call them with dispatch_tool.",
             empty_schema(),
         ),
         tool(
             "dispatch_tool",
-            "Call any current tool by exact name, even one missing from your tool list or with parameters your copy lacks; use when a tool or parameter seems missing. Dispatches or invokes it with a JSON arguments object and returns its result unchanged. It cannot call itself or the tool-listing tool.",
+            "Call a tool by exact name from discover_tools with a JSON arguments object, even if your tool list is out of date. Provider tools require pane_id and accept optional scope and input. Only input goes to the provider as arguments. Its response is under result. Cannot call discover_tools or dispatch_tool.",
             json!({
                 "type": "object",
                 "properties": {
@@ -417,6 +444,12 @@ pub fn all() -> Vec<Tool> {
             }),
         ),
     ];
+    assert!(
+        tools
+            .iter()
+            .all(|tool| !tool.name.starts_with(PROVIDER_PREFIX)),
+        "the provider. namespace is reserved for dispatch_tool"
+    );
     tools
 }
 
@@ -743,7 +776,7 @@ fn output_schema(name: &str) -> Value {
             "untagged_panes": { "type": "array", "items": pane_id_schema() }
         }),
         "discover_tools" => json!({
-            "tools": { "type": "array", "items": { "type": "object" }, "description": "The current tools/list definitions for this endpoint." },
+            "tools": { "type": "array", "items": { "type": "object" }, "description": "This endpoint's tools/list definitions followed by tools advertised by connected providers." },
             "dispatch_excluded": { "type": "array", "items": { "type": "string" }, "description": "Tools callable directly but not through dispatch_tool." }
         }),
         // The selected tool's own result, whatever its shape.
