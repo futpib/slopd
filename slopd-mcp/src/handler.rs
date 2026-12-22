@@ -31,7 +31,7 @@ use crate::notifications::{
 use crate::request_store::{RequestStore, StoredRequest, StoredStatus};
 use crate::scopes::{
     SessionScopes, UNSCOPED_SENTINEL, matches_scope, parse_scope_events_uri, scope_events_uri,
-    scope_tag, scopes_for_tags, scopes_from_panes, validate_scope_name,
+    scope_name_from_tag, scope_tag, scopes_for_tags, scopes_from_panes, validate_scope_name,
 };
 
 const MCP_PANE_TAG: &str = "slopd-mcp";
@@ -694,7 +694,7 @@ impl SlopdMcp {
             tags.extend(
                 pane.tags
                     .iter()
-                    .filter(|tag| crate::scopes::scope_name_from_tag(tag).is_some())
+                    .filter(|tag| scope_name_from_tag(tag).is_some())
                     .cloned(),
             );
         }
@@ -1639,6 +1639,38 @@ impl SlopdMcp {
         ok_json(body)
     }
 
+    async fn inherit_parent_scopes(
+        &self,
+        client: &mut libslopctl::Client<
+            tokio::net::unix::OwnedReadHalf,
+            tokio::net::unix::OwnedWriteHalf,
+        >,
+        parent: &str,
+        tags: &mut Vec<String>,
+    ) -> Result<(), McpError> {
+        // A selected scope or an explicit scope tag takes precedence over inheritance.
+        if tags.iter().any(|tag| scope_name_from_tag(tag).is_some()) {
+            return Ok(());
+        }
+        let parent_tags = match client.tags(parent.to_owned()).await {
+            // Providers can fork sessions that are absent from their live list.
+            Err(libslopctl::Error::Server(_))
+                if libslop::parse_provider_pane_id(parent).is_some() =>
+            {
+                return Ok(());
+            }
+            result => self.slopd_result(result).await?,
+        };
+        for tag in parent_tags {
+            if scope_name_from_tag(&tag).is_some() {
+                tags.push(validate_tag(&tag, self.tag_limits)?);
+            }
+        }
+        tags.sort();
+        tags.dedup();
+        Ok(())
+    }
+
     async fn fork(
         &self,
         arguments: Option<&Map<String, Value>>,
@@ -1650,7 +1682,11 @@ impl SlopdMcp {
                 .await?;
         }
         let spawn = spawn_arguments(arguments)?;
+        let mut tags =
+            creation_tags_with_scope(arguments, self.tag_limits, active_scope.as_deref())?;
         let mut client = connect(&self.socket).await?;
+        self.inherit_parent_scopes(&mut client, &source_pane_id, &mut tags)
+            .await?;
         let mut subscription = if spawn.no_wait {
             None
         } else {
@@ -1663,7 +1699,7 @@ impl SlopdMcp {
                 spawn.start_directory,
                 spawn.env,
                 spawn.extra_args,
-                creation_tags_with_scope(arguments, self.tag_limits, active_scope.as_deref())?,
+                tags,
                 provider_options(arguments),
             )
             .await;
@@ -2390,12 +2426,7 @@ impl SlopdMcp {
             let source = explicit_pane_id
                 .ok_or_else(|| invalid_argument("fork_agent requires the source pane_id"))?;
             return self
-                .fork_agent_pane(
-                    source,
-                    entry,
-                    creation_tags_with_scope(arguments, self.tag_limits, active_scope)?,
-                    provider_options(arguments),
-                )
+                .fork_agent_pane(source, entry, provider_options(arguments))
                 .await
                 .map(|id| (id, true));
         }
@@ -2647,10 +2678,12 @@ impl SlopdMcp {
         &self,
         source: String,
         entry: &MailboxEntry,
-        tags: Vec<String>,
         options: Option<Value>,
     ) -> Result<String, McpError> {
         let mut client = connect(&self.socket).await?;
+        let mut tags = entry.tags.clone();
+        self.inherit_parent_scopes(&mut client, &source, &mut tags)
+            .await?;
         let result = client.subscribe(ready_event_filters()).await;
         let mut subscription = self.slopd_result(result).await?;
         let result = client
@@ -3134,7 +3167,7 @@ impl SlopdMcp {
             client.tag(pane_id, tag).await
         };
         let (pane_id, tag) = self.slopd_result(result).await?;
-        if crate::scopes::scope_name_from_tag(&tag).is_some()
+        if scope_name_from_tag(&tag).is_some()
             && let Ok(panes) = client.ps().await
         {
             self.agent_events.remember_panes(&panes);
@@ -3278,7 +3311,13 @@ impl SlopdMcp {
             Some(name) => Some(parse_backend(&name).map_err(invalid_argument)?),
             None => None,
         };
+        let mut tags =
+            creation_tags_with_scope(arguments, self.tag_limits, active_scope.as_deref())?;
         let mut client = connect(&self.socket).await?;
+        if let Some(parent) = &parent_pane_id {
+            self.inherit_parent_scopes(&mut client, parent, &mut tags)
+                .await?;
+        }
         let mut subscription = if spawn.no_wait {
             None
         } else {
@@ -3293,7 +3332,7 @@ impl SlopdMcp {
                 spawn.env,
                 account,
                 backend,
-                creation_tags_with_scope(arguments, self.tag_limits, active_scope.as_deref())?,
+                tags,
                 provider_options(arguments),
             )
             .await;

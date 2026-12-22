@@ -1047,6 +1047,73 @@ async fn scopes_isolate_callers_filter_tools_and_resources_and_survive_restart()
 }
 
 #[tokio::test]
+async fn forks_and_children_inherit_only_parent_scopes_unless_given_their_own() {
+    let Some((env, _daemon, _cfg)) = spawn_env() else {
+        eprintln!("skipping: tmux is unavailable");
+        return;
+    };
+    let (addr, server) = start_mcp(env.socket_path()).await;
+    let client = reqwest::Client::new();
+    let full = |id, name, args| call_tool_at(&client, addr, None, id, name, args, "/mcp/slopctl");
+    let parent = payload(
+        &full(
+            1,
+            "create_pane",
+            json!({"tags":["scope-work", "scope-review", "scope-Mixed", "parent-only"]}),
+        )
+        .await,
+    );
+    let source = parent["pane_id"].as_str().unwrap();
+    let request = payload(
+        &call_tool(
+            &client,
+            addr,
+            None,
+            2,
+            "fork_agent",
+            json!({"pane_id":source, "prompt":"review the change", "tag":"child"}),
+        )
+        .await,
+    );
+    let fork = wait_for_request(&client, addr, None, request["request_id"].as_str().unwrap()).await;
+    assert_eq!(fork["status"], "delivered", "{fork}");
+    let pane = payload(&full(3, "fork_pane", json!({"pane_id":source,"tag":"child"})).await);
+    let child = payload(
+        &full(
+            4,
+            "create_pane",
+            json!({"parent_pane_id":source,"tag":"child"}),
+        )
+        .await,
+    );
+    let selected = payload(&full(5, "fork_pane", json!({"pane_id":source,"scope":"work"})).await);
+    let tagged = payload(
+        &full(
+            6,
+            "create_pane",
+            json!({"parent_pane_id":source,"tags":["scope-other"]}),
+        )
+        .await,
+    );
+
+    let inherited = &["child", "scope-review", "scope-work", "slopd-mcp"][..];
+    for (id, result, expected) in [
+        (7, fork, inherited),
+        (8, pane, inherited),
+        (9, child, inherited),
+        (10, selected, &["scope-work", "slopd-mcp"]),
+        (11, tagged, &["scope-other", "slopd-mcp"]),
+    ] {
+        let mut listed =
+            payload(&full(id, "list_tags", json!({"pane_id":result["pane_id"]})).await);
+        let mut tags: Vec<String> = serde_json::from_value(listed["tags"].take()).unwrap();
+        tags.sort_unstable();
+        assert_eq!(tags, expected, "{result}");
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn direct_requests_tasks_watches_and_full_tools_follow_the_selected_scope() {
     let Some((env, _daemon, _cfg)) = spawn_env() else {
         return;

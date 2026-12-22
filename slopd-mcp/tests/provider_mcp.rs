@@ -127,7 +127,8 @@ for line in sys.stdin:
         src = params["id"]
         sid = f"{src}-fork-{next_n}"
         next_n += 1
-        sessions[sid] = dict(sessions[src], id=sid, session_id=f"sess-{sid}", state="ready", detailed_state="ready", title=f"vm: fork {src}")
+        source = sessions.get(src) or closed[src]["session"]
+        sessions[sid] = dict(source, id=sid, session_id=f"sess-{sid}", tags=[], state="ready", detailed_state="ready", title=f"vm: fork {src}")
         transcripts[sid] = list(transcripts.get(src, []))
         emit({"jsonrpc": "2.0", "id": mid, "result": {"id": sid, "session_id": f"sess-{sid}"}})
         emit({"jsonrpc": "2.0", "method": "notifications/event", "params": {
@@ -528,6 +529,19 @@ provider = "vm"
             .starts_with("vm:aab-1428-fork-")
     );
     assert_eq!(fork_res["status"], "delivered");
+    let scoped_fork = call_tool(
+        &http,
+        addr,
+        &session,
+        61,
+        "get_work_overview",
+        json!({"pane_id": fork_res["pane_id"], "scope": "work"}),
+    )
+    .await;
+    assert_eq!(
+        scoped_fork["panes"][0]["pane_id"], fork_res["pane_id"],
+        "{scoped_fork}"
+    );
 
     // close_agent -> list_closed_agents -> recover_agent.
     let close_res = call_tool(
@@ -704,12 +718,6 @@ provider = "vm"
             json!({"nested": [null, true]}),
         ),
         (
-            "fork_pane",
-            json!({"pane_id": "vm:aab-1428"}),
-            "sessions/fork",
-            json!(["full-fork"]),
-        ),
-        (
             "send_prompt",
             json!({"pane_id": "vm:aab-1428", "prompt": "full send"}),
             "sessions/send",
@@ -726,6 +734,13 @@ provider = "vm"
             json!({"pane_id": "vm:aab-1428"}),
             "sessions/close",
             json!(false),
+        ),
+        // A provider can fork a sleeping source even when it has no live tags to inherit.
+        (
+            "fork_pane",
+            json!({"pane_id": "vm:aab-1428"}),
+            "sessions/fork",
+            json!(["full-fork"]),
         ),
         (
             "revive_pane",

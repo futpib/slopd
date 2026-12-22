@@ -150,6 +150,8 @@ async fn creation_tag_limits_from_cli_and_env_round_trip_through_tmux() {
             // An existing tag can still be removed after lowering the limit.
             let tagged = call(423, "add_tag", json!({"pane_id":pane,"tag":"scope-work"})).await;
             assert!(tagged.get("error").is_none(), "{tagged}");
+            let child = call(426, "create_pane", json!({"parent_pane_id":pane})).await;
+            assert_eq!(child["error"]["code"], -32602, "{child}");
             let renamed = call(
                 424,
                 "rename_scope",

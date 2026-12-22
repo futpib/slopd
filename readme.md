@@ -2022,6 +2022,12 @@ recovery. To switch tmux focus while scoped, supply an in-scope `pane_id`.
 A window ID alone cannot establish scope membership. Creation and forking
 automatically add the selected scope tag.
 
+When no scope is selected and you supply no `scope-<name>` tag, `fork_agent`,
+`fork_pane` and `create_pane` with a `parent_pane_id` inherit the live parent's
+scopes. Other parent tags stay on the parent. For example, a fork of an agent
+in both `work` and `review` inherits both scopes by default. Passing
+`scope: "work"` gives the fork only the `work` scope.
+
 Resource reads, subscriptions and task operations follow the session's
 selection. Switch or clear the selection with `set_scope` to access another
 scope's resources or tasks. Renaming a scope also updates its watches.
