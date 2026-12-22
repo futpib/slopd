@@ -81,9 +81,6 @@ struct Session {
     start_directory: PathBuf,
     system_prompt: Option<String>,
     system_prompt_delivered: bool,
-    /// The next Codex turn must discard transcript history replayed while a
-    /// backend-native session binds its transcript path.
-    pending_resume_history: bool,
     active_turn: Option<ActiveTurn>,
     last_used: u64,
     last_touched_at: u64,
@@ -111,7 +108,6 @@ struct TurnLease {
     native_session_id: Option<String>,
     prompt: String,
     system_prompt_included: bool,
-    discard_replayed_history: bool,
     cancel: CancellationToken,
     steering: Arc<Semaphore>,
     done: CancellationToken,
@@ -309,7 +305,6 @@ impl Adapter {
                 start_directory,
                 system_prompt: None,
                 system_prompt_delivered: true,
-                pending_resume_history: false,
                 active_turn: None,
                 last_used: grave.destroyed_at.max(grave.pane.last_active),
                 last_touched_at: grave.destroyed_at.max(grave.pane.last_active),
@@ -373,7 +368,6 @@ impl Adapter {
                     start_directory,
                     system_prompt: None,
                     system_prompt_delivered: true,
-                    pending_resume_history: false,
                     active_turn: None,
                     last_used: pane.last_active.max(pane.created_at),
                     last_touched_at: pane.last_active.max(pane.created_at),
@@ -579,7 +573,6 @@ impl Adapter {
                     start_directory,
                     system_prompt: None,
                     system_prompt_delivered: true,
-                    pending_resume_history: false,
                     active_turn: None,
                     last_used: touched,
                     last_touched_at: touched,
@@ -886,7 +879,6 @@ impl Adapter {
                 start_directory,
                 system_prompt,
                 system_prompt_delivered: false,
-                pending_resume_history: false,
                 active_turn: None,
                 last_used: self.next_activity_id.fetch_add(1, Ordering::Relaxed),
                 last_touched_at: unix_now(),
@@ -1189,7 +1181,6 @@ impl Adapter {
                     .then_some(session.system_prompt.as_deref())
                     .flatten();
                 let prompt = frame_first_prompt(system_prompt, &user_prompt);
-                let discard_replayed_history = std::mem::take(&mut session.pending_resume_history);
                 let cancel = CancellationToken::new();
                 let steering = Arc::new(Semaphore::new(1));
                 let done = CancellationToken::new();
@@ -1208,7 +1199,6 @@ impl Adapter {
                     native_session_id: session.native_session_id.clone(),
                     prompt,
                     system_prompt_included: system_prompt.is_some(),
-                    discard_replayed_history,
                     cancel,
                     steering,
                     done,
@@ -1248,11 +1238,6 @@ impl Adapter {
                     session.active_turn = None;
                     if lease.system_prompt_included && was_accepted {
                         session.system_prompt_delivered = true;
-                    }
-                    if lease.discard_replayed_history && !was_accepted {
-                        session.pending_resume_history = true;
-                    } else if was_accepted {
-                        session.pending_resume_history = false;
                     }
                 }
             }
@@ -1345,8 +1330,6 @@ impl Adapter {
             .await;
 
         let mut projection = Projection::default();
-        let mut transcript_gate =
-            TurnTranscriptGate::new(lease.backend, &lease.prompt, lease.discard_replayed_history);
         let mut saw_busy = false;
         let mut saw_answer = false;
         let mut retry_pending = false;
@@ -1361,15 +1344,13 @@ impl Adapter {
                                     cursor = record.cursor,
                                     "received transcript record"
                                 );
-                                if transcript_gate.accepts(&record) {
-                                    saw_answer |= emit_record_updates(
-                                        &mut projection,
-                                        lease.backend,
-                                        &record,
-                                        session_id,
-                                        sender,
-                                    ).await;
-                                }
+                                saw_answer |= emit_record_updates(
+                                    &mut projection,
+                                    lease.backend,
+                                    &record,
+                                    session_id,
+                                    sender,
+                                ).await;
                             }
                             SubscriptionEvent::Subscribed => continue,
                             SubscriptionEvent::Closed => {
@@ -1428,7 +1409,6 @@ impl Adapter {
                                 return complete_turn(
                                     &mut transcript,
                                     &mut projection,
-                                    &mut transcript_gate,
                                     lease.backend,
                                     session_id,
                                     sender,
@@ -1440,10 +1420,7 @@ impl Adapter {
                                 &record.payload,
                             ) => {
                                 if self.config.account_pool.is_some() && record.payload["account_depleted"] == true {
-                                    drain_transcript(&mut transcript, &mut projection, &mut transcript_gate, lease.backend, session_id, sender).await?;
-                                    for record in transcript_gate.take_buffered() {
-                                        emit_record_updates(&mut projection, lease.backend, &record, session_id, sender).await;
-                                    }
+                                    drain_transcript(&mut transcript, &mut projection, lease.backend, session_id, sender).await?;
                                     return Ok(TurnResult { accepted: true, stop_reason: "end_turn", depleted: true });
                                 }
                                 if record
@@ -1489,7 +1466,6 @@ impl Adapter {
                                         return complete_turn(
                                             &mut transcript,
                                             &mut projection,
-                                            &mut transcript_gate,
                                             lease.backend,
                                             session_id,
                                             sender,
@@ -1973,8 +1949,6 @@ impl Adapter {
         session.backend = Some(started.backend);
         session.account = Some(started.account);
         session.native_session_id = started.native_session_id.or(native_session_id);
-        session.pending_resume_history =
-            resumed && session.backend == Some(libslop::Backend::Codex);
         if !resumed {
             session.system_prompt_delivered = false;
         }
@@ -2183,61 +2157,16 @@ impl Adapter {
                 return send_steer_outcome(sender, id, "failed").await;
             }
         };
-        let mut transcript = match client.subscribe_transcript(pane_id.clone(), 0).await {
-            Ok(transcript) => transcript,
-            Err(error) => {
-                tracing::warn!("{STEER_METHOD}: could not observe the session transcript: {error}");
-                return send_steer_outcome(sender, id, "failed").await;
-            }
-        };
-        let send = client.send_prompt(
-            pane_id,
-            prompt.clone(),
-            self.config.send_timeout_secs,
-            false,
-        );
-        tokio::pin!(send);
-        let mut send_pending = true;
-        let mut transcript_open = true;
-
-        let delivered = loop {
-            tokio::select! {
-                biased;
-                result = &mut send, if send_pending => {
-                    send_pending = false;
-                    match result {
-                        Ok(_) => break true,
-                        Err(error) if steer_send_is_ambiguous(&error) => {
-                            tracing::debug!("{STEER_METHOD}: waiting for transcript confirmation after {error}");
-                        }
-                        Err(error) => {
-                            tracing::warn!("{STEER_METHOD}: {error}");
-                            break false;
-                        }
-                    }
+        let delivered = tokio::select! {
+            biased;
+            result = client.send_prompt(pane_id, prompt, self.config.send_timeout_secs, false) => match result {
+                Ok(_) => true,
+                Err(error) => {
+                    tracing::warn!("{STEER_METHOD}: {error}");
+                    false
                 }
-                item = transcript.next(), if transcript_open => {
-                    match item {
-                        Ok(Some(libslopctl::SubscriptionItem::Record(record)))
-                            if value_contains_string(&record.payload, &prompt) => break true,
-                        Ok(Some(_)) => {}
-                        Ok(None) => {
-                            transcript_open = false;
-                            if !send_pending {
-                                break false;
-                            }
-                        }
-                        Err(error) => {
-                            tracing::warn!("{STEER_METHOD}: transcript observation failed: {error}");
-                            transcript_open = false;
-                            if !send_pending {
-                                break false;
-                            }
-                        }
-                    }
-                }
-                _ = done.cancelled() => break false,
-            }
+            },
+            _ = done.cancelled() => false,
         };
 
         if delivered {
@@ -2388,75 +2317,14 @@ fn hook_matches_session(
     }
 }
 
-/// Discard Codex history that a newly resumed pane can replay before its
-/// current prompt appears. Fresh and resumed Codex panes learn their transcript
-/// path from SessionStart, which fires only after submission; a subscription
-/// established before `send` therefore cannot snapshot the old file boundary.
-/// The echoed user message is the unambiguous boundary for this turn.
-struct TurnTranscriptGate<'a> {
-    prompt: Option<&'a str>,
-    saw_boundary: bool,
-    buffered: Vec<libslop::Record>,
-}
-
-impl<'a> TurnTranscriptGate<'a> {
-    fn new(backend: libslop::Backend, prompt: &'a str, discard_replayed_history: bool) -> Self {
-        let gated = matches!(backend, libslop::Backend::Codex | libslop::Backend::Claude)
-            && discard_replayed_history;
-        Self {
-            prompt: gated.then_some(prompt),
-            saw_boundary: false,
-            buffered: Vec::new(),
-        }
-    }
-
-    fn accepts(&mut self, record: &libslop::Record) -> bool {
-        let Some(prompt) = self.prompt else {
-            return true;
-        };
-        if (record.event_type == "userMessage"
-            && record.payload.get("text").and_then(Value::as_str) == Some(prompt))
-            || (record.event_type == "user"
-                && content_text(record.payload.pointer("/message/content")).is_some_and(|text| {
-                    text.trim_end_matches(['\r', '\n']) == prompt.trim_end_matches(['\r', '\n'])
-                }))
-        {
-            // A repeated prompt can also occur in the replayed history. Keep
-            // only records after the last matching user echo; Stop provides
-            // the authoritative point at which that boundary is final.
-            self.saw_boundary = true;
-            self.buffered.clear();
-        } else if self.saw_boundary {
-            self.buffered.push(record.clone());
-        }
-        false
-    }
-
-    fn take_buffered(&mut self) -> Vec<libslop::Record> {
-        std::mem::take(&mut self.buffered)
-    }
-}
-
 async fn complete_turn(
     transcript: &mut libslopctl::Subscription,
     projection: &mut Projection,
-    transcript_gate: &mut TurnTranscriptGate<'_>,
     backend: libslop::Backend,
     session_id: &str,
     sender: &Sender,
 ) -> Result<TurnResult, String> {
-    drain_transcript(
-        transcript,
-        projection,
-        transcript_gate,
-        backend,
-        session_id,
-        sender,
-    )
-    .await?;
-    for record in transcript_gate.take_buffered() {
-        emit_record_updates(projection, backend, &record, session_id, sender).await;
-    }
+    drain_transcript(transcript, projection, backend, session_id, sender).await?;
     for update in projection.finish_open_tools() {
         wire::send(sender, wire::session_update(session_id, update)).await;
     }
@@ -2517,7 +2385,6 @@ fn acp_startup_settle() -> Duration {
 async fn drain_transcript(
     transcript: &mut libslopctl::Subscription,
     projection: &mut Projection,
-    transcript_gate: &mut TurnTranscriptGate<'_>,
     backend: libslop::Backend,
     session_id: &str,
     sender: &Sender,
@@ -2537,10 +2404,7 @@ async fn drain_transcript(
                             cursor = record.cursor,
                             "drained transcript record"
                         );
-                        if transcript_gate.accepts(&record) {
-                            emit_record_updates(projection, backend, &record, session_id, sender)
-                                .await;
-                        }
+                        emit_record_updates(projection, backend, &record, session_id, sender).await;
                     }
                     // A subscription acknowledgement is not an EOF marker. Keep
                     // the quiet-window drain open for the transcript record that
@@ -2832,24 +2696,6 @@ fn launch_args(base: &[String], native_session_id: Option<&str>) -> Vec<String> 
 
 async fn send_steer_outcome(sender: &Sender, id: Value, outcome: &str) {
     wire::send(sender, wire::ok(id, json!({ "outcome": outcome }))).await;
-}
-
-fn steer_send_is_ambiguous(error: &libslopctl::Error) -> bool {
-    matches!(error, libslopctl::Error::Timeout)
-        || matches!(error, libslopctl::Error::Server(message) if message.contains("timed out"))
-}
-
-fn value_contains_string(value: &Value, expected: &str) -> bool {
-    match value {
-        Value::String(value) => value == expected,
-        Value::Array(values) => values
-            .iter()
-            .any(|value| value_contains_string(value, expected)),
-        Value::Object(values) => values
-            .values()
-            .any(|value| value_contains_string(value, expected)),
-        _ => false,
-    }
 }
 
 fn frame_first_prompt(system_prompt: Option<&str>, user_prompt: &str) -> String {
@@ -3198,36 +3044,25 @@ fn assistant_text(
     opencode_message_id: Option<&str>,
     opencode_progress: bool,
 ) -> Option<AssistantText> {
-    match backend {
-        libslop::Backend::Codex if record.event_type == "agentMessage" => Some(AssistantText {
-            text: record
-                .payload
-                .get("text")
-                .and_then(Value::as_str)?
-                .to_string(),
-            message_id: record
-                .payload
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            progress: record.payload.get("phase").and_then(Value::as_str) == Some("commentary"),
-        }),
-        libslop::Backend::Claude if record.event_type == "assistant" => Some(AssistantText {
-            text: content_text(record.payload.pointer("/message/content"))?,
-            message_id: record
-                .payload
-                .pointer("/message/id")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            progress: record
-                .payload
-                .pointer("/message/stop_reason")
-                .and_then(Value::as_str)
-                == Some("tool_use"),
-        }),
-        libslop::Backend::Opencode
-            if record.event_type == "text" && opencode_role == Some("assistant") =>
-        {
+    match (backend, record.event_type.as_str()) {
+        (libslop::Backend::Codex, "agentMessage") | (libslop::Backend::Claude, "assistant") => {
+            let message = libslop::transcript::message(record)?;
+            let id_path = if backend == libslop::Backend::Codex {
+                "/id"
+            } else {
+                "/message/id"
+            };
+            Some(AssistantText {
+                text: message.text,
+                message_id: record
+                    .payload
+                    .pointer(id_path)
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                progress: message.progress,
+            })
+        }
+        (libslop::Backend::Opencode, "text") if opencode_role == Some("assistant") => {
             let part = record.payload.get("part")?;
             Some(AssistantText {
                 text: opencode_part_delta(&record.payload, opencode_previous)?,
@@ -3265,21 +3100,6 @@ fn opencode_part_delta(
         .to_string();
     *previous = text.to_string();
     Some(delta)
-}
-
-fn content_text(value: Option<&Value>) -> Option<String> {
-    let value = value?;
-    if let Some(text) = value.as_str() {
-        return Some(text.to_string());
-    }
-    let text = value
-        .as_array()?
-        .iter()
-        .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
-        .filter_map(|part| part.get("text").and_then(Value::as_str))
-        .collect::<Vec<_>>()
-        .join("");
-    (!text.is_empty()).then_some(text)
 }
 
 fn projected_tool(
@@ -3581,18 +3401,6 @@ mod tests {
     }
 
     #[test]
-    fn transcript_confirmation_is_shape_agnostic() {
-        assert!(value_contains_string(
-            &json!({"nested": [{"content": "STEER_CANARY"}]}),
-            "STEER_CANARY"
-        ));
-        assert!(!value_contains_string(
-            &json!({"nested": [{"content": "other"}]}),
-            "STEER_CANARY"
-        ));
-    }
-
-    #[test]
     fn grok_transcript_updates_pass_through_without_projection_loss() {
         let native = json!({
             "sessionUpdate": "tool_call",
@@ -3671,22 +3479,6 @@ mod tests {
             Some("main-session"),
             &helper,
         ));
-    }
-
-    #[test]
-    fn codex_turn_gate_discards_resumed_history_before_current_prompt() {
-        let mut gate = TurnTranscriptGate::new(libslop::Backend::Codex, "current prompt", true);
-        assert!(!gate.accepts(&record("agentMessage", json!({"text":"historical answer"}),)));
-        assert!(!gate.accepts(&record("userMessage", json!({"text":"current prompt"}),)));
-        assert!(!gate.accepts(&record(
-            "agentMessage",
-            json!({"text":"older matching answer"}),
-        )));
-        assert!(!gate.accepts(&record("userMessage", json!({"text":"current prompt"}),)));
-        assert!(!gate.accepts(&record("agentMessage", json!({"text":"current answer"}),)));
-        let buffered = gate.take_buffered();
-        assert_eq!(buffered.len(), 1);
-        assert_eq!(buffered[0].payload["text"], "current answer");
     }
 
     #[test]

@@ -544,7 +544,7 @@ pub(crate) async fn enrich_record(
     record: &libslop::Record,
 ) -> Value {
     let mut live_pane = None;
-    let mut reply = record
+    let reply = record
         .payload
         .get("last_assistant_message")
         .and_then(Value::as_str)
@@ -554,21 +554,10 @@ pub(crate) async fn enrich_record(
         && kind != "closed"
         && let Ok(Ok(mut meta_client)) =
             tokio::time::timeout(METADATA_TIMEOUT, connect_raw(socket)).await
+        && let Ok(Ok(panes)) = tokio::time::timeout(METADATA_TIMEOUT, meta_client.ps()).await
     {
-        if let Ok(Ok(panes)) = tokio::time::timeout(METADATA_TIMEOUT, meta_client.ps()).await {
-            live_pane = panes.iter().find(|p| p.pane_id == pane_id).cloned();
-            cache.update_panes(panes);
-        }
-        if matches!(kind, "completed" | "failed")
-            && reply.is_none()
-            && let Ok(Ok(records)) = tokio::time::timeout(
-                METADATA_TIMEOUT,
-                meta_client.read_transcript(pane_id.to_owned(), None, 40),
-            )
-            .await
-        {
-            reply = crate::handler::latest_reply_text(&records);
-        }
+        live_pane = panes.iter().find(|p| p.pane_id == pane_id).cloned();
+        cache.update_panes(panes);
     }
     let event = cache.enrich(kind, record, live_pane.as_ref(), reply);
     if kind == "closed"

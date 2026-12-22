@@ -701,7 +701,7 @@ fn session_limit_evicts_and_lazily_restores_lru_inactive_panes() {
         return;
     };
     env.append_config(&format!(
-        "\n[accounts.acp-codex]\nbackend = \"codex\"\nexecutable = {:?}\nconfig_dir = {:?}\n",
+        "\n[accounts.acp-codex]\nbackend = \"codex\"\nexecutable = [{:?}, \"--mock-session-start=lazy\"]\nconfig_dir = {:?}\n",
         mock.to_str().unwrap(),
         codex_home.path().to_str().unwrap(),
     ));
@@ -754,6 +754,10 @@ fn session_limit_evicts_and_lazily_restores_lru_inactive_panes() {
     assert!(
         streamed_text(&notifications).contains("RESTORED_SESSION_CANARY"),
         "restored session did not run its prompt: {notifications:?}"
+    );
+    assert!(
+        !streamed_text(&notifications).contains("SECOND_CONTEXT_CANARY"),
+        "resumed session replayed old assistant messages: {notifications:?}"
     );
     assert!(
         !streamed_text(&notifications).contains("RESUMED_SYSTEM_PROMPT_CANARY"),

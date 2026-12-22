@@ -283,7 +283,7 @@ async fn wait_for_request(
             addr,
             session,
             id,
-            "get_agent_result",
+            "get_delivery_status",
             json!({ "request_id": request_id }),
         )
         .await;
@@ -396,7 +396,7 @@ async fn scopes_isolate_callers_filter_tools_and_resources_and_survive_restart()
         req_work["request_id"].as_str().unwrap(),
     )
     .await;
-    assert_eq!(done_work["status"], "completed", "{done_work}");
+    assert_eq!(done_work["status"], "delivered", "{done_work}");
     let pane_work = done_work["pane_id"].as_str().unwrap().to_string();
 
     let req_pets = payload(
@@ -412,7 +412,7 @@ async fn scopes_isolate_callers_filter_tools_and_resources_and_survive_restart()
     );
     let req_pets_id = req_pets["request_id"].as_str().unwrap().to_string();
     let done_pets = wait_for_request(&client, addr, Some(&session_pets), &req_pets_id).await;
-    assert_eq!(done_pets["status"], "completed", "{done_pets}");
+    assert_eq!(done_pets["status"], "delivered", "{done_pets}");
     let pane_pets = done_pets["pane_id"].as_str().unwrap().to_string();
 
     let req_shared = payload(
@@ -433,7 +433,7 @@ async fn scopes_isolate_callers_filter_tools_and_resources_and_survive_restart()
         req_shared["request_id"].as_str().unwrap(),
     )
     .await;
-    assert_eq!(done_shared["status"], "completed", "{done_shared}");
+    assert_eq!(done_shared["status"], "delivered", "{done_shared}");
     let pane_shared = done_shared["pane_id"].as_str().unwrap().to_string();
 
     // 5. Verify list_scopes counts and unscoped_agents.
@@ -574,7 +574,7 @@ async fn scopes_isolate_callers_filter_tools_and_resources_and_survive_restart()
             addr,
             Some(&session_pets),
             33,
-            "get_agent_result",
+            "get_delivery_status",
             json!({}),
         )
         .await,
@@ -602,13 +602,14 @@ async fn scopes_isolate_callers_filter_tools_and_resources_and_survive_restart()
     .await;
     assert_eq!(done_pets_msg["pane_id"], pane_pets);
 
-    // 9. Out-of-scope state-changing tools REFUSE cleanly; explicit scope="*" succeeds!
+    // 9. Scoped tools reject panes outside the selected scope.
     for (id, tool_name, args) in [
         (
             40,
             "message_existing_agent",
             json!({ "pane_id": pane_pets, "prompt": "should be blocked" }),
         ),
+        (43, "read_transcript", json!({"pane_id": pane_pets})),
         (41, "interrupt_agent", json!({ "pane_id": pane_pets })),
         (42, "close_agent", json!({ "pane_id": pane_pets })),
         (
@@ -649,7 +650,7 @@ async fn scopes_isolate_callers_filter_tools_and_resources_and_survive_restart()
         unscoped_msg["request_id"].as_str().unwrap(),
     )
     .await;
-    assert_eq!(done_unscoped["status"], "completed", "{done_unscoped}");
+    assert_eq!(done_unscoped["status"], "delivered", "{done_unscoped}");
     assert_eq!(done_unscoped["pane_id"], pane_pets);
 
     // 10. Scoped notification watch and event resources filter by scope.
@@ -770,7 +771,7 @@ async fn scopes_isolate_callers_filter_tools_and_resources_and_survive_restart()
         fork_req["request_id"].as_str().unwrap(),
     )
     .await;
-    assert_eq!(done_fork["status"], "completed", "{done_fork}");
+    assert_eq!(done_fork["status"], "delivered", "{done_fork}");
     let pane_pets_fork = done_fork["pane_id"].as_str().unwrap().to_string();
     assert_ne!(pane_pets_fork, pane_pets);
 

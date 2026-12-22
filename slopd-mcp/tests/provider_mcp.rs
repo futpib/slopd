@@ -277,7 +277,7 @@ async fn wait_for_request(
             addr,
             session,
             id,
-            "get_agent_result",
+            "get_delivery_status",
             json!({ "request_id": request_id }),
         )
         .await;
@@ -391,17 +391,22 @@ provider = "vm"
         "unexpected summary: {vm_pane}"
     );
 
-    // read_agent_reply returns the verbatim latest reply.
+    // Conversation history is available on the natural surface.
     let reply = call_tool(
         &http,
         addr,
         &session,
         3,
-        "read_agent_reply",
-        json!({ "pane_id": "vm:aab-1428" }),
+        "read_transcript",
+        json!({ "pane_id": "vm:aab-1428","role":"assistant","limit":1 }),
     )
     .await;
-    assert!(reply["text"].as_str().unwrap().contains("Supabase"));
+    assert!(
+        reply["records"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Supabase")
+    );
 
     // Provider acceptance does not imply readiness. Preserve its observed
     // state and pass opaque options through without sending another prompt.
@@ -434,8 +439,21 @@ provider = "vm"
     let msg_id = msg_pending["request_id"].as_str().unwrap();
     let msg_res = wait_for_request(&http, addr, &session, msg_id).await;
     assert_eq!(msg_res["pane_id"], "vm:aab-1428");
-    assert_eq!(msg_res["status"], "completed");
-    assert_eq!(msg_res["reply"], "Handled: Use the fallback query");
+    assert_eq!(msg_res["status"], "delivered");
+    assert!(msg_res.get("reply").is_none());
+    let history = call_tool(
+        &http,
+        addr,
+        &session,
+        41,
+        "read_transcript",
+        json!({"pane_id":msg_res["pane_id"],"role":"assistant","limit":1}),
+    )
+    .await;
+    assert_eq!(
+        history["records"][0]["text"],
+        "Handled: Use the fallback query"
+    );
 
     // start_new_agent on account "vm" creates a new provider session and sends prompt.
     let start_pending = call_tool(
@@ -450,8 +468,17 @@ provider = "vm"
     let start_id = start_pending["request_id"].as_str().unwrap();
     let start_res = wait_for_request(&http, addr, &session, start_id).await;
     assert_eq!(start_res["pane_id"], "vm:started-2");
-    assert_eq!(start_res["status"], "completed");
-    assert_eq!(start_res["reply"], "Handled: Investigate DEE-99");
+    assert_eq!(start_res["status"], "delivered");
+    let history = call_tool(
+        &http,
+        addr,
+        &session,
+        42,
+        "read_transcript",
+        json!({"pane_id":start_res["pane_id"],"role":"assistant","limit":1}),
+    )
+    .await;
+    assert_eq!(history["records"][0]["text"], "Handled: Investigate DEE-99");
     let started_overview = call_tool(
         &http,
         addr,
@@ -498,7 +525,7 @@ provider = "vm"
             .unwrap()
             .starts_with("vm:aab-1428-fork-")
     );
-    assert_eq!(fork_res["status"], "completed");
+    assert_eq!(fork_res["status"], "delivered");
 
     // close_agent -> list_closed_agents -> recover_agent.
     let close_res = call_tool(
@@ -547,7 +574,7 @@ provider = "vm"
         different["request_id"].as_str().unwrap(),
     )
     .await;
-    assert_eq!(different_result["status"], "completed");
+    assert_eq!(different_result["status"], "delivered");
     let repeated = call_tool(&http, addr, &session, 11, "message_existing_agent",
         json!({"pane_id": "vm:aab-1428", "prompt": "Use the fallback query", "provider_options": 99})).await;
     assert_eq!(repeated["request_id"], different["request_id"]);
@@ -727,7 +754,7 @@ provider = "vm"
             .as_str()
             .unwrap();
         let completed = wait_for_request(&http, addr, &session, request_id).await;
-        assert_eq!(completed["status"], "completed", "{completed}");
+        assert_eq!(completed["status"], "delivered", "{completed}");
     }
     let later_calls: Vec<Value> =
         std::fs::read_to_string(env.config_dir.path().join("provider-calls.jsonl"))

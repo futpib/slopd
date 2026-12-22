@@ -183,11 +183,9 @@ impl Adapter {
             session.pane_id = Some(pane_id.clone());
             session.grave_id = None;
             session.native_session_id = native_id.clone();
-            session.pending_resume_history = resumable;
         }
         let old = std::mem::replace(&mut lease.pane_id, pane_id);
         lease.native_session_id = native_id;
-        lease.discard_replayed_history = resumable;
         // The replacement's generation makes it authoritative even if the
         // adapter dies between publication and retiring the source pane.
         client

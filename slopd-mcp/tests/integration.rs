@@ -106,7 +106,7 @@ fn http_client() -> reqwest::Client {
         .unwrap()
 }
 
-async fn wait_for_request_result(
+async fn wait_for_delivery(
     client: &reqwest::Client,
     addr: SocketAddr,
     token: Option<&str>,
@@ -124,7 +124,7 @@ async fn wait_for_request_result(
             session,
             path,
             id,
-            "get_agent_result",
+            "get_delivery_status",
             json!({ "request_id": request_id }),
         )
         .await;
@@ -136,6 +136,41 @@ async fn wait_for_request_result(
         assert!(
             std::time::Instant::now() < deadline,
             "timed out waiting for request {request_id}: {payload}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn wait_for_assistant_text(
+    client: &reqwest::Client,
+    addr: SocketAddr,
+    session: Option<&str>,
+    path: &str,
+    pane_id: &str,
+    expected: &str,
+) -> Value {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let page = call_tool_at(
+            client,
+            addr,
+            None,
+            session,
+            path,
+            9300,
+            "read_transcript",
+            json!({"pane_id":pane_id,"role":"assistant","limit":1}),
+        )
+        .await;
+        let page = tool_payload(&page);
+        if page["records"][0]["text"].as_str().map(str::trim_end) == Some(expected) {
+            assert_eq!(page["count"], 1);
+            assert_eq!(page["records"][0]["role"], "assistant");
+            return page;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected {expected}, got {page}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -159,7 +194,7 @@ async fn wait_for_request_pane(
             session,
             path,
             id,
-            "get_agent_result",
+            "get_delivery_status",
             json!({ "request_id": request_id }),
         )
         .await;
@@ -469,7 +504,7 @@ async fn modern_protocol_results_carry_required_cache_fields() {
                     .as_array()
                     .unwrap()
                     .iter()
-                    .any(|tool| tool["name"] == "read_agent_reply"),
+                    .any(|tool| tool["name"] == "read_transcript"),
                 "{body}"
             );
         }
@@ -528,7 +563,10 @@ async fn lists_supervisor_tools_and_requires_bearer() {
         instructions.contains("message_existing_agent"),
         "{initialized}"
     );
-    assert!(instructions.contains("get_agent_result"), "{initialized}");
+    assert!(
+        instructions.contains("get_delivery_status"),
+        "{initialized}"
+    );
     assert!(instructions.contains("ask_or_tell_agent"), "{initialized}");
 
     let listed = rpc_json(
@@ -568,10 +606,8 @@ async fn lists_supervisor_tools_and_requires_bearer() {
             "fork_pane",
             "kill_pane",
             "ask_or_tell_agent",
-            "get_agent_result",
-            "read_agent_reply",
+            "get_delivery_status",
             "send_prompt",
-            "wait_for_reply",
             "interrupt_pane",
             "read_transcript",
             "add_tag",
@@ -612,29 +648,29 @@ async fn lists_supervisor_tools_and_requires_bearer() {
     assert_eq!(send["annotations"]["idempotentHint"], false);
     assert_eq!(send["annotations"]["openWorldHint"], false);
     assert_eq!(send["outputSchema"]["type"], "object");
-    let get_agent_result = listed["result"]["tools"]
+    let get_delivery_status = listed["result"]["tools"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|tool| tool["name"] == "get_agent_result")
+        .find(|tool| tool["name"] == "get_delivery_status")
         .unwrap();
     assert!(
-        get_agent_result["inputSchema"]["properties"]
+        get_delivery_status["inputSchema"]["properties"]
             .get("wait_seconds")
             .is_none()
     );
     assert!(
-        get_agent_result["inputSchema"]["properties"]
+        get_delivery_status["inputSchema"]["properties"]
             .get("limit")
             .is_none()
     );
-    let result_properties = &get_agent_result["outputSchema"]["properties"];
-    assert_eq!(result_properties["reply"]["type"], "string");
+    let result_properties = &get_delivery_status["outputSchema"]["properties"];
+    assert!(result_properties.get("reply").is_none());
     assert_eq!(result_properties["finished"]["type"], "boolean");
     assert_eq!(result_properties["resource_uri"]["type"], "string");
     assert_eq!(
         result_properties["status"]["enum"],
-        json!(["pending", "completed", "failed", "cancelled", "not_found"])
+        json!(["pending", "delivered", "failed", "cancelled", "not_found"])
     );
     for removed in [
         "answer",
@@ -721,9 +757,8 @@ async fn lists_supervisor_tools_and_requires_bearer() {
         ("fork_pane", false, false, false),
         ("kill_pane", false, true, true),
         ("ask_or_tell_agent", false, false, false),
-        ("get_agent_result", true, false, true),
+        ("get_delivery_status", true, false, true),
         ("send_prompt", false, false, false),
-        ("wait_for_reply", true, false, true),
         ("interrupt_pane", false, true, false),
         ("read_transcript", true, false, true),
         ("add_tag", false, false, true),
@@ -820,8 +855,8 @@ async fn natural_surface_separates_new_and_existing_agents() {
             "close_agent",
             "list_closed_agents",
             "recover_agent",
-            "get_agent_result",
-            "read_agent_reply",
+            "get_delivery_status",
+            "read_transcript",
             "list_scopes",
             "set_scope",
             "rename_scope",
@@ -836,7 +871,7 @@ async fn natural_surface_separates_new_and_existing_agents() {
         "start_new_agent",
         "fork_agent",
         "message_existing_agent",
-        "get_agent_result",
+        "get_delivery_status",
     ] {
         let tool = listed["result"]["tools"]
             .as_array()
@@ -881,7 +916,7 @@ async fn natural_surface_separates_new_and_existing_agents() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|tool| tool["name"] == "get_agent_result")
+        .find(|tool| tool["name"] == "get_delivery_status")
         .unwrap();
     assert!(
         result["description"].as_str().unwrap().contains("progress"),
@@ -941,7 +976,7 @@ async fn natural_surface_separates_new_and_existing_agents() {
         }),
     )
     .await;
-    let missing = wait_for_request_result(
+    let missing = wait_for_delivery(
         &client,
         addr,
         None,
@@ -974,7 +1009,7 @@ async fn natural_surface_separates_new_and_existing_agents() {
         }),
     )
     .await;
-    let started = wait_for_request_result(
+    let started = wait_for_delivery(
         &client,
         addr,
         None,
@@ -983,13 +1018,16 @@ async fn natural_surface_separates_new_and_existing_agents() {
         tool_payload(&started)["request_id"].as_str().unwrap(),
     )
     .await;
-    assert_eq!(started["status"], "completed", "{started}");
-    assert!(
-        started["reply"]
-            .as_str()
-            .is_some_and(|reply| reply.contains("NEW_INTENT_CANARY")),
-        "{started}"
-    );
+    assert_eq!(started["status"], "delivered", "{started}");
+    wait_for_assistant_text(
+        &client,
+        addr,
+        session.as_deref(),
+        "/mcp",
+        started["pane_id"].as_str().unwrap(),
+        "mock response: NEW_INTENT_CANARY",
+    )
+    .await;
     let pane_id = started["pane_id"].as_str().unwrap().to_string();
 
     let messaged = call_tool_at(
@@ -1006,7 +1044,7 @@ async fn natural_surface_separates_new_and_existing_agents() {
         }),
     )
     .await;
-    let messaged = wait_for_request_result(
+    let messaged = wait_for_delivery(
         &client,
         addr,
         None,
@@ -1015,14 +1053,17 @@ async fn natural_surface_separates_new_and_existing_agents() {
         tool_payload(&messaged)["request_id"].as_str().unwrap(),
     )
     .await;
-    assert_eq!(messaged["status"], "completed", "{messaged}");
+    assert_eq!(messaged["status"], "delivered", "{messaged}");
     assert_eq!(messaged["pane_id"], pane_id, "{messaged}");
-    assert!(
-        messaged["reply"]
-            .as_str()
-            .is_some_and(|reply| reply.contains("EXISTING_INTENT_CANARY")),
-        "{messaged}"
-    );
+    wait_for_assistant_text(
+        &client,
+        addr,
+        session.as_deref(),
+        "/mcp",
+        messaged["pane_id"].as_str().unwrap(),
+        "mock response: EXISTING_INTENT_CANARY",
+    )
+    .await;
 
     let overview = call_tool_at(
         &client,
@@ -1155,7 +1196,7 @@ async fn new_agents_launch_with_the_requested_model_and_existing_ones_refuse_it(
         }),
     )
     .await;
-    let started = wait_for_request_result(
+    let started = wait_for_delivery(
         &client,
         addr,
         None,
@@ -1164,8 +1205,16 @@ async fn new_agents_launch_with_the_requested_model_and_existing_ones_refuse_it(
         tool_payload(&started)["request_id"].as_str().unwrap(),
     )
     .await;
-    assert_eq!(started["status"], "completed", "{started}");
-    assert_eq!(started["reply"], "mock response: MODEL_CANARY");
+    assert_eq!(started["status"], "delivered", "{started}");
+    wait_for_assistant_text(
+        &client,
+        addr,
+        session.as_deref(),
+        "/mcp",
+        started["pane_id"].as_str().unwrap(),
+        "mock response: MODEL_CANARY",
+    )
+    .await;
     let pane_id = started["pane_id"].as_str().unwrap().to_string();
     let args = pane_process_args(&env, &pane_id);
     assert!(
@@ -1267,7 +1316,7 @@ async fn claude_agents_take_effort_and_existing_ones_refuse_it() {
         json!({ "prompt": "EFFORT_CANARY", "effort": "max" }),
     )
     .await;
-    let started = wait_for_request_result(
+    let started = wait_for_delivery(
         &client,
         addr,
         None,
@@ -1320,15 +1369,6 @@ async fn natural_surface_blocks_unconfirmed_parallel_starts() {
     .await;
     let first = tool_payload(&first);
     assert_eq!(first["status"], "pending", "{first}");
-    let first_pane = wait_for_request_pane(
-        &client,
-        addr,
-        None,
-        session.as_deref(),
-        "/mcp",
-        first["request_id"].as_str().unwrap(),
-    )
-    .await;
 
     let blocked = call_tool_at(
         &client,
@@ -1344,7 +1384,17 @@ async fn natural_surface_blocks_unconfirmed_parallel_starts() {
     assert_eq!(blocked["result"]["isError"], true, "{blocked}");
     let blocked = tool_payload(&blocked);
     assert_eq!(blocked["status"], "blocked_pending_agent", "{blocked}");
-    assert_eq!(blocked["pane_id"], first_pane, "{blocked}");
+    assert_eq!(blocked["request_id"], first["request_id"], "{blocked}");
+    let first_pane = wait_for_request_pane(
+        &client,
+        addr,
+        None,
+        session.as_deref(),
+        "/mcp",
+        first["request_id"].as_str().unwrap(),
+    )
+    .await;
+
     assert!(
         blocked["message"]
             .as_str()
@@ -1381,7 +1431,7 @@ async fn natural_surface_blocks_unconfirmed_parallel_starts() {
         }),
     )
     .await;
-    let parallel = wait_for_request_result(
+    let parallel = wait_for_delivery(
         &client,
         addr,
         None,
@@ -1574,7 +1624,7 @@ async fn natural_surface_discovers_and_dispatches_tools_by_name() {
         }),
     )
     .await;
-    let started = wait_for_request_result(
+    let started = wait_for_delivery(
         &client,
         addr,
         None,
@@ -1583,7 +1633,7 @@ async fn natural_surface_discovers_and_dispatches_tools_by_name() {
         tool_payload(&started)["request_id"].as_str().unwrap(),
     )
     .await;
-    assert_eq!(started["status"], "completed", "{started}");
+    assert_eq!(started["status"], "delivered", "{started}");
     let source = started["pane_id"].as_str().unwrap().to_string();
     let forked = call(
         196,
@@ -1594,7 +1644,7 @@ async fn natural_surface_discovers_and_dispatches_tools_by_name() {
         }),
     )
     .await;
-    let forked = wait_for_request_result(
+    let forked = wait_for_delivery(
         &client,
         addr,
         None,
@@ -1603,7 +1653,7 @@ async fn natural_surface_discovers_and_dispatches_tools_by_name() {
         tool_payload(&forked)["request_id"].as_str().unwrap(),
     )
     .await;
-    assert_eq!(forked["status"], "completed", "{forked}");
+    assert_eq!(forked["status"], "delivered", "{forked}");
     assert_ne!(forked["pane_id"], source, "{forked}");
 
     let invalid = call(
@@ -1679,7 +1729,7 @@ async fn natural_surface_forks_an_agent_with_its_conversation() {
         json!({ "prompt": "FORK_SOURCE_CANARY", "tag": "project-a", "tags": ["worker"] }),
     )
     .await;
-    let started = wait_for_request_result(
+    let started = wait_for_delivery(
         &client,
         addr,
         None,
@@ -1688,7 +1738,7 @@ async fn natural_surface_forks_an_agent_with_its_conversation() {
         tool_payload(&started)["request_id"].as_str().unwrap(),
     )
     .await;
-    assert_eq!(started["status"], "completed", "{started}");
+    assert_eq!(started["status"], "delivered", "{started}");
     let source = started["pane_id"].as_str().unwrap().to_string();
 
     let forked = call(
@@ -1697,7 +1747,7 @@ async fn natural_surface_forks_an_agent_with_its_conversation() {
         json!({ "pane_id": source, "prompt": "FORK_CHILD_CANARY", "tags": ["review"] }),
     )
     .await;
-    let forked = wait_for_request_result(
+    let forked = wait_for_delivery(
         &client,
         addr,
         None,
@@ -1706,12 +1756,16 @@ async fn natural_surface_forks_an_agent_with_its_conversation() {
         tool_payload(&forked)["request_id"].as_str().unwrap(),
     )
     .await;
-    assert_eq!(forked["status"], "completed", "{forked}");
-    assert_eq!(
-        forked["reply"].as_str().map(str::trim),
-        Some("mock response to: FORK_CHILD_CANARY"),
-        "{forked}"
-    );
+    assert_eq!(forked["status"], "delivered", "{forked}");
+    wait_for_assistant_text(
+        &client,
+        addr,
+        session.as_deref(),
+        "/mcp",
+        forked["pane_id"].as_str().unwrap(),
+        "mock response to: FORK_CHILD_CANARY",
+    )
+    .await;
     assert!(forked.get("request_reused").is_none(), "{forked}");
     let fork = forked["pane_id"].as_str().unwrap().to_string();
     assert_ne!(fork, source, "{forked}");
@@ -1758,7 +1812,7 @@ async fn natural_surface_forks_an_agent_with_its_conversation() {
         json!({ "prompt": "FORK_FOLLOW_UP_CANARY" }),
     )
     .await;
-    let followed = wait_for_request_result(
+    let followed = wait_for_delivery(
         &client,
         addr,
         None,
@@ -1775,7 +1829,7 @@ async fn natural_surface_forks_an_agent_with_its_conversation() {
         json!({ "pane_id": "%999999", "prompt": "FORK_UNKNOWN_CANARY" }),
     )
     .await;
-    let unknown = wait_for_request_result(
+    let unknown = wait_for_delivery(
         &client,
         addr,
         None,
@@ -1859,7 +1913,7 @@ async fn natural_surface_lists_and_recovers_closed_agents() {
         json!({ "prompt": "RECOVER_SOURCE_CANARY" }),
     )
     .await;
-    let started = wait_for_request_result(
+    let started = wait_for_delivery(
         &client,
         addr,
         None,
@@ -1868,7 +1922,7 @@ async fn natural_surface_lists_and_recovers_closed_agents() {
         tool_payload(&started)["request_id"].as_str().unwrap(),
     )
     .await;
-    assert_eq!(started["status"], "completed", "{started}");
+    assert_eq!(started["status"], "delivered", "{started}");
     let source = started["pane_id"].as_str().unwrap().to_string();
     let closed = call(212, "close_agent", json!({ "pane_id": source })).await;
     assert_eq!(tool_payload(&closed)["closed"], true, "{closed}");
@@ -1979,7 +2033,7 @@ async fn natural_surface_lists_and_recovers_closed_agents() {
         json!({ "pane_id": revived, "prompt": "RECOVER_FOLLOW_UP_CANARY" }),
     )
     .await;
-    let followed = wait_for_request_result(
+    let followed = wait_for_delivery(
         &client,
         addr,
         None,
@@ -1988,12 +2042,16 @@ async fn natural_surface_lists_and_recovers_closed_agents() {
         tool_payload(&followed)["request_id"].as_str().unwrap(),
     )
     .await;
-    assert_eq!(followed["status"], "completed", "{followed}");
-    assert_eq!(
-        followed["reply"].as_str().map(str::trim),
-        Some("mock response to: RECOVER_FOLLOW_UP_CANARY"),
-        "{followed}"
-    );
+    assert_eq!(followed["status"], "delivered", "{followed}");
+    wait_for_assistant_text(
+        &client,
+        addr,
+        session.as_deref(),
+        "/mcp",
+        followed["pane_id"].as_str().unwrap(),
+        "mock response to: RECOVER_FOLLOW_UP_CANARY",
+    )
+    .await;
 
     // Closing the recovered pane leaves two graves of one conversation; the
     // list shows only the newest, and its old pane_id recovers it again
@@ -2091,7 +2149,7 @@ async fn natural_surface_returns_immediately_without_blocking() {
             "fork_agent",
             json!({ "pane_id": "%1", "prompt": "hi", "wait_seconds": 5 }),
         ),
-        (18, "get_agent_result", json!({ "wait_seconds": 5 })),
+        (18, "get_delivery_status", json!({ "wait_seconds": 5 })),
     ] {
         let rejected = call_tool_at(
             &client,
@@ -2159,12 +2217,8 @@ async fn natural_surface_returns_immediately_without_blocking() {
     );
 }
 
-/// A restart used to forget every mailbox request. A request whose prompt was
-/// delivered must come back and resolve from the transcript, even when the
-/// agent finished while slopd-mcp was down; one whose delivery was never
-/// confirmed must fail plainly instead of staying pending.
 #[tokio::test]
-async fn delivered_requests_resume_after_a_restart() {
+async fn restart_recovers_delivery_only_and_drops_legacy_reply_text() {
     let Some((env, _daemon, _claude_config)) = spawn_env() else {
         eprintln!("skipping: tmux is unavailable");
         return;
@@ -2173,8 +2227,6 @@ async fn delivered_requests_resume_after_a_restart() {
     assert!(run.status.success(), "slopctl run failed: {run:?}");
     let pane_id = String::from_utf8_lossy(&run.stdout).trim().to_string();
     let prompt = "summarise the pipeline";
-    let sent = env.slopctl_raw(&["send", &pane_id, prompt]);
-    assert!(sent.status.success(), "slopctl send failed: {sent:?}");
 
     let state = env
         .socket_path()
@@ -2189,7 +2241,8 @@ async fn delivered_requests_resume_after_a_restart() {
                 .unwrap()
                 .as_millis() as u64,
             "delivered": delivered,
-            "after_cursor": null,
+            "after_cursor": 42,
+            "reply": "must never be returned",
             "status": "pending",
         })
     };
@@ -2207,29 +2260,21 @@ async fn delivered_requests_resume_after_a_restart() {
     let client = http_client();
     let (_, session) = initialize_at(&client, addr, None, "/mcp").await;
     let result =
-        wait_for_request_result(&client, addr, None, session.as_deref(), "/mcp", "delivered").await;
-    assert_eq!(result["status"], "completed", "{result}");
-    assert_eq!(
-        result["reply"].as_str().map(str::trim_end),
-        Some(format!("mock response to: {prompt}").as_str()),
-        "{result}"
-    );
-
-    let page = call_tool_at(
+        wait_for_delivery(&client, addr, None, session.as_deref(), "/mcp", "delivered").await;
+    assert_eq!(result["status"], "delivered", "{result}");
+    assert!(result.get("reply").is_none());
+    let invalid = call_tool_at(
         &client,
         addr,
         None,
         session.as_deref(),
         "/mcp",
         4,
-        "read_agent_reply",
-        json!({ "request_id": "delivered" }),
+        "read_transcript",
+        json!({"request_id":"delivered", "pane_id":pane_id}),
     )
     .await;
-    let page = tool_payload(&page);
-    assert_eq!(page["status"], "completed", "{page}");
-    assert_eq!(page["text"], result["reply"], "{page}");
-    assert_eq!(page["next_offset"], Value::Null, "{page}");
+    assert_eq!(invalid["error"]["code"], -32602, "{invalid}");
 
     let result = call_tool_at(
         &client,
@@ -2238,7 +2283,7 @@ async fn delivered_requests_resume_after_a_restart() {
         session.as_deref(),
         "/mcp",
         3,
-        "get_agent_result",
+        "get_delivery_status",
         json!({ "request_id": "undelivered" }),
     )
     .await;
@@ -2259,7 +2304,10 @@ async fn delivered_requests_resume_after_a_restart() {
             .iter()
             .map(|request| request["status"].as_str().unwrap().to_string())
             .collect::<Vec<_>>();
-        if statuses == ["completed", "failed"] {
+        if statuses == ["delivered", "failed"] {
+            assert_eq!(saved["version"], 2);
+            assert!(saved["requests"][0].get("reply").is_none());
+            assert!(saved["requests"][0].get("after_cursor").is_none());
             break;
         }
         assert!(std::time::Instant::now() < deadline, "{saved}");
@@ -2267,10 +2315,8 @@ async fn delivered_requests_resume_after_a_restart() {
     }
 }
 
-/// get_work_overview only excerpts a reply; read_agent_reply returns all of
-/// it, in pages a caller can concatenate back into the exact text.
 #[tokio::test]
-async fn read_agent_reply_pages_a_long_final_reply() {
+async fn transcript_pages_preserve_whole_messages_and_exclusive_cursors() {
     let Some((env, _daemon, _claude_config)) = spawn_env() else {
         eprintln!("skipping: tmux is unavailable");
         return;
@@ -2305,7 +2351,7 @@ async fn read_agent_reply_pages_a_long_final_reply() {
         )
         .await;
         let overview = tool_payload(&overview);
-        if overview["panes"][0]["reply_complete"] == true {
+        if overview["panes"][0]["latest_reply_excerpt"].is_string() {
             break overview;
         }
         assert!(std::time::Instant::now() < deadline, "{overview}");
@@ -2316,33 +2362,86 @@ async fn read_agent_reply_pages_a_long_final_reply() {
         "{overview}"
     );
 
-    let mut text = String::new();
-    let mut offset = 0;
-    let mut pages = 0;
-    loop {
-        let page = call_tool_at(
-            &client,
-            addr,
-            None,
-            session,
-            "/mcp",
-            3 + pages,
-            "read_agent_reply",
-            json!({ "pane_id": pane_id, "offset": offset, "max_chars": 100 }),
+    let page = wait_for_assistant_text(&client, addr, session, "/mcp", &pane_id, &expected).await;
+    let cursor = page["records"][0]["cursor"].as_u64().unwrap();
+    assert_eq!(page["next_before"], cursor);
+    let before = call_tool_at(
+        &client,
+        addr,
+        None,
+        session,
+        "/mcp",
+        3,
+        "read_transcript",
+        json!({"pane_id":pane_id, "before":cursor,"role":"user"}),
+    )
+    .await;
+    let before = tool_payload(&before);
+    assert_eq!(before["count"], 1);
+    assert_eq!(
+        before["records"][0]["text"].as_str().unwrap().trim_end(),
+        prompt
+    );
+    assert!(before["records"][0]["cursor"].as_u64().unwrap() < cursor);
+    assert!(before["next_before"].is_null());
+
+    // Put two assistant messages more than a raw page apart in the test
+    // pane's JSONL. A user steer after both must leave both messages visible.
+    use std::io::Write;
+    let panes: Vec<libslop::PaneInfo> =
+        serde_json::from_slice(&env.slopctl(&["ps", "--json"]).stdout).unwrap();
+    let path = panes
+        .iter()
+        .find(|p| p.pane_id == pane_id)
+        .unwrap()
+        .transcript_path
+        .as_ref()
+        .unwrap();
+    let mut transcript = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    for _ in 0..45 {
+        writeln!(
+            transcript,
+            "{}",
+            json!({"type":"user", "isCompactSummary":true,"message":{"content":"summary"}})
         )
-        .await;
-        let page = tool_payload(&page);
-        assert_eq!(page["status"], "completed", "{page}");
-        assert_eq!(page["offset"], offset, "{page}");
-        text.push_str(page["text"].as_str().unwrap());
-        pages += 1;
-        match page["next_offset"].as_u64() {
-            Some(next) => offset = next,
-            None => break,
-        }
+        .unwrap();
     }
-    assert!(pages > 3, "{pages}");
-    assert_eq!(text.trim_end(), expected);
+    for record in [
+        json!({"type":"assistant","message":{"content":[{"type":"text","text":"Extra note"}]}}),
+        json!({"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","prompt":"again"}}),
+    ] {
+        writeln!(transcript, "{record}").unwrap();
+    }
+    let filtered = call_tool_at(
+        &client,
+        addr,
+        None,
+        session,
+        "/mcp",
+        5,
+        "read_transcript",
+        json!({"pane_id":pane_id,"limit":2,"role":"assistant"}),
+    )
+    .await;
+    let filtered = tool_payload(&filtered);
+    assert_eq!(filtered["count"], 2, "{filtered}");
+    assert_eq!(filtered["records"][0], page["records"][0]);
+    assert_eq!(filtered["records"][1]["text"], "Extra note");
+    assert_eq!(filtered["next_before"], cursor);
+    let recent = call_tool_at(
+        &client,
+        addr,
+        None,
+        session,
+        "/mcp",
+        6,
+        "read_transcript",
+        json!({"pane_id":pane_id,"limit":2}),
+    )
+    .await;
+    let recent = tool_payload(&recent);
+    assert_eq!(recent["records"][0], filtered["records"][1]);
+    assert_eq!(recent["records"][1]["text"], "again");
 }
 
 #[tokio::test]
@@ -2888,7 +2987,7 @@ async fn wait_assistant_alias_catches_a_codex_reply() {
             json!({ "pane_id": malformed, "prompt": "must not be sent" }),
         ),
         ("get_work_overview", json!({ "pane_id": malformed })),
-        ("get_agent_result", json!({ "pane_id": malformed })),
+        ("get_delivery_status", json!({ "pane_id": malformed })),
         (
             "send_prompt",
             json!({ "pane_id": malformed, "prompt": "must not be sent" }),
@@ -2996,7 +3095,7 @@ async fn wait_assistant_alias_catches_a_codex_reply() {
 }
 
 #[tokio::test]
-async fn codex_wait_for_reply_crosses_retry_and_reports_terminal_failure() {
+async fn codex_delivery_is_independent_of_retries_and_terminal_failures() {
     let Some((env, _daemon, _codex_home)) = spawn_codex_env() else {
         eprintln!("skipping: tmux is unavailable");
         return;
@@ -3004,103 +3103,6 @@ async fn codex_wait_for_reply_crosses_retry_and_reports_terminal_failure() {
     let addr = start_mcp(env.socket_path(), None).await;
     let client = http_client();
     let (_, control_session) = initialize(&client, addr, None).await;
-    let created = call_tool(
-        &client,
-        addr,
-        None,
-        control_session.as_deref(),
-        170,
-        "create_pane",
-        json!({ "account": "codex", "backend": "codex", "ready_timeout": 20 }),
-    )
-    .await;
-    let pane_id = tool_payload(&created)["pane_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-
-    let (_, wait_session) = initialize(&client, addr, None).await;
-    let (_, send_session) = initialize(&client, addr, None).await;
-    let wait = call_tool(
-        &client,
-        addr,
-        None,
-        wait_session.as_deref(),
-        171,
-        "wait_for_reply",
-        json!({ "pane_id": pane_id.clone(), "timeout": 10 }),
-    );
-    let send = async {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        call_tool(
-            &client,
-            addr,
-            None,
-            send_session.as_deref(),
-            172,
-            "send_prompt",
-            json!({ "pane_id": pane_id.clone(), "prompt": "FAIL_CAPACITY_ONCE" }),
-        )
-        .await
-    };
-    let (waited, sent) = tokio::join!(wait, send);
-    assert_eq!(tool_payload(&sent)["pane_ids"], json!([pane_id.clone()]));
-    assert_eq!(
-        tool_payload(&waited)["reply"],
-        "mock response: continue",
-        "{waited}"
-    );
-
-    let created = call_tool(
-        &client,
-        addr,
-        None,
-        control_session.as_deref(),
-        173,
-        "create_pane",
-        json!({ "account": "codex", "backend": "codex", "ready_timeout": 20 }),
-    )
-    .await;
-    let terminal_pane_id = tool_payload(&created)["pane_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let (_, wait_session) = initialize(&client, addr, None).await;
-    let (_, send_session) = initialize(&client, addr, None).await;
-    let wait = call_tool(
-        &client,
-        addr,
-        None,
-        wait_session.as_deref(),
-        174,
-        "wait_for_reply",
-        json!({ "pane_id": terminal_pane_id.clone(), "timeout": 10 }),
-    );
-    let send = async {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        call_tool(
-            &client,
-            addr,
-            None,
-            send_session.as_deref(),
-            175,
-            "send_prompt",
-            json!({ "pane_id": terminal_pane_id.clone(), "prompt": "FAIL_AUTHENTICATION" }),
-        )
-        .await
-    };
-    let (failed, sent) = tokio::join!(wait, send);
-    assert_eq!(tool_payload(&sent)["pane_ids"], json!([terminal_pane_id]));
-    assert_eq!(failed["result"]["isError"], true, "{failed}");
-    let failure = tool_payload(&failed);
-    assert!(
-        failure["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("authentication_error")
-                && message.contains("Authentication failed")),
-        "{failure}"
-    );
-
     let recovered = call_tool(
         &client,
         addr,
@@ -3116,7 +3118,7 @@ async fn codex_wait_for_reply_crosses_retry_and_reports_terminal_failure() {
         }),
     )
     .await;
-    let recovered = wait_for_request_result(
+    let recovered = wait_for_delivery(
         &client,
         addr,
         None,
@@ -3125,8 +3127,16 @@ async fn codex_wait_for_reply_crosses_retry_and_reports_terminal_failure() {
         tool_payload(&recovered)["request_id"].as_str().unwrap(),
     )
     .await;
-    assert_eq!(recovered["status"], "completed", "{recovered}");
-    assert_eq!(recovered["reply"], "mock response: continue", "{recovered}");
+    assert_eq!(recovered["status"], "delivered", "{recovered}");
+    wait_for_assistant_text(
+        &client,
+        addr,
+        control_session.as_deref(),
+        "/mcp/slopctl",
+        recovered["pane_id"].as_str().unwrap(),
+        "mock response: continue",
+    )
+    .await;
 
     let terminal = call_tool(
         &client,
@@ -3143,7 +3153,7 @@ async fn codex_wait_for_reply_crosses_retry_and_reports_terminal_failure() {
         }),
     )
     .await;
-    let terminal = wait_for_request_result(
+    let terminal = wait_for_delivery(
         &client,
         addr,
         None,
@@ -3152,13 +3162,36 @@ async fn codex_wait_for_reply_crosses_retry_and_reports_terminal_failure() {
         tool_payload(&terminal)["request_id"].as_str().unwrap(),
     )
     .await;
-    assert_eq!(terminal["status"], "failed", "{terminal}");
-    assert!(
-        terminal["error"]
-            .as_str()
-            .is_some_and(|error| error.contains("authentication_error")
-                && error.contains("Authentication failed")),
-        "{terminal}"
+    assert_eq!(terminal["status"], "delivered", "{terminal}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let page = call_tool(
+            &client,
+            addr,
+            None,
+            control_session.as_deref(),
+            178,
+            "get_work_overview",
+            json!({"pane_id":terminal["pane_id"]}),
+        )
+        .await;
+        if tool_payload(&page)["panes"][0]["turn_failure"]["error_code"] == "authentication_error" {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{page}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        wait_for_delivery(
+            &client,
+            addr,
+            None,
+            control_session.as_deref(),
+            "/mcp/slopctl",
+            terminal["request_id"].as_str().unwrap()
+        )
+        .await,
+        terminal
     );
 }
 
@@ -3213,7 +3246,7 @@ async fn implicit_mutations_create_owned_panes_instead_of_using_untagged_matches
         }),
     )
     .await;
-    let explicitly_messaged = wait_for_request_result(
+    let explicitly_messaged = wait_for_delivery(
         &client,
         addr,
         None,
@@ -3225,11 +3258,16 @@ async fn implicit_mutations_create_owned_panes_instead_of_using_untagged_matches
     )
     .await;
     assert_eq!(explicitly_messaged["pane_id"], unowned);
-    assert_eq!(explicitly_messaged["status"], "completed");
-    assert_eq!(
-        explicitly_messaged["reply"],
-        "mock response: EXPLICIT_UNOWNED_CANARY"
-    );
+    assert_eq!(explicitly_messaged["status"], "delivered");
+    wait_for_assistant_text(
+        &client,
+        addr,
+        simple_session.as_deref(),
+        "/mcp",
+        explicitly_messaged["pane_id"].as_str().unwrap(),
+        "mock response: EXPLICIT_UNOWNED_CANARY",
+    )
+    .await;
 
     let asked = call_tool(
         &client,
@@ -3245,7 +3283,7 @@ async fn implicit_mutations_create_owned_panes_instead_of_using_untagged_matches
         }),
     )
     .await;
-    let asked = wait_for_request_result(
+    let asked = wait_for_delivery(
         &client,
         addr,
         None,
@@ -3256,8 +3294,16 @@ async fn implicit_mutations_create_owned_panes_instead_of_using_untagged_matches
     .await;
     let owned = asked["pane_id"].as_str().unwrap().to_string();
     assert_ne!(owned, unowned);
-    assert_eq!(asked["status"], "completed");
-    assert_eq!(asked["reply"], "mock response: IMPLICIT_OWNERSHIP_CANARY");
+    assert_eq!(asked["status"], "delivered");
+    wait_for_assistant_text(
+        &client,
+        addr,
+        session.as_deref(),
+        "/mcp/slopctl",
+        asked["pane_id"].as_str().unwrap(),
+        "mock response: IMPLICIT_OWNERSHIP_CANARY",
+    )
+    .await;
 
     let tags = call_tool(
         &client,
@@ -3328,7 +3374,7 @@ async fn failed_agent_start_is_current_deduplicated_and_not_silently_replaced() 
         first_arguments.clone(),
     )
     .await;
-    let first = wait_for_request_result(
+    let first = wait_for_delivery(
         &client,
         addr,
         None,
@@ -3378,7 +3424,7 @@ async fn failed_agent_start_is_current_deduplicated_and_not_silently_replaced() 
         }),
     )
     .await;
-    let follow_up = wait_for_request_result(
+    let follow_up = wait_for_delivery(
         &client,
         addr,
         None,
@@ -3403,7 +3449,7 @@ async fn failed_agent_start_is_current_deduplicated_and_not_silently_replaced() 
         None,
         session.as_deref(),
         203,
-        "get_agent_result",
+        "get_delivery_status",
         json!({}),
     )
     .await;
@@ -3427,7 +3473,7 @@ async fn failed_agent_start_is_current_deduplicated_and_not_silently_replaced() 
 }
 
 #[tokio::test]
-async fn simple_mode_hides_events_and_waits_for_the_final_reply() {
+async fn transcript_history_is_independent_of_delivery_and_steering() {
     let Some((env, _daemon, _codex_home)) = spawn_codex_env() else {
         eprintln!("skipping: tmux is unavailable");
         return;
@@ -3438,7 +3484,7 @@ async fn simple_mode_hides_events_and_waits_for_the_final_reply() {
     assert!(
         initialized["result"]["instructions"]
             .as_str()
-            .is_some_and(|text| text.contains("get_agent_result")),
+            .is_some_and(|text| text.contains("get_delivery_status")),
         "{initialized}"
     );
     let listed = rpc_json(
@@ -3451,8 +3497,10 @@ async fn simple_mode_hides_events_and_waits_for_the_final_reply() {
     .await;
     let names = tool_names(&listed);
     assert!(names.iter().any(|name| name == "ask_or_tell_agent"));
-    assert!(names.iter().any(|name| name == "get_agent_result"));
-    assert!(names.iter().any(|name| name == "wait_for_reply"));
+    assert!(names.iter().any(|name| name == "get_delivery_status"));
+    for removed in ["get_agent_result", "read_agent_reply", "wait_for_reply"] {
+        assert!(!names.iter().any(|name| name == removed));
+    }
     assert!(!names.iter().any(|name| name == "collect_events"));
     assert!(!names.iter().any(|name| name == "wait_for_event"));
     let transcript_tool = listed["result"]["tools"]
@@ -3468,7 +3516,9 @@ async fn simple_mode_hides_events_and_waits_for_the_final_reply() {
             .keys()
             .cloned()
             .collect::<Vec<_>>(),
-        ["advanced", "limit", "pane_id"]
+        [
+            "advanced", "before", "limit", "pane_id", "raw", "role", "scope"
+        ]
     );
     let ask_tool = listed["result"]["tools"]
         .as_array()
@@ -3527,35 +3577,26 @@ async fn simple_mode_hides_events_and_waits_for_the_final_reply() {
     )
     .await;
     let pane_id = tool_payload(&run)["pane_id"].as_str().unwrap().to_string();
-    let (_, wait_session) = initialize(&client, addr, None).await;
-    let (_, send_session) = initialize(&client, addr, None).await;
-    let wait = call_tool(
+    let sent = call_tool(
         &client,
         addr,
         None,
-        wait_session.as_deref(),
-        83,
-        "wait_for_reply",
-        json!({ "pane_id": pane_id.clone(), "timeout": 10 }),
-    );
-    let send = async {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        call_tool(
-            &client,
-            addr,
-            None,
-            send_session.as_deref(),
-            84,
-            "send_prompt",
-            json!({ "pane_id": pane_id.clone(), "prompt": "FOREIGN_HELPER_CANARY" }),
-        )
-        .await
-    };
-    let (waited, sent) = tokio::join!(wait, send);
+        control_session.as_deref(),
+        84,
+        "send_prompt",
+        json!({"pane_id":pane_id, "prompt":"FOREIGN_HELPER_CANARY"}),
+    )
+    .await;
     assert_eq!(tool_payload(&sent)["pane_ids"], json!([pane_id]));
-    let waited = tool_payload(&waited);
-    assert_eq!(waited["pane_id"], pane_id);
-    assert_eq!(waited["reply"], "main session finished");
+    wait_for_assistant_text(
+        &client,
+        addr,
+        control_session.as_deref(),
+        "/mcp/slopctl",
+        &pane_id,
+        "main session finished",
+    )
+    .await;
 
     let asked = call_tool(
         &client,
@@ -3570,7 +3611,7 @@ async fn simple_mode_hides_events_and_waits_for_the_final_reply() {
         }),
     )
     .await;
-    let asked = wait_for_request_result(
+    let asked = wait_for_delivery(
         &client,
         addr,
         None,
@@ -3580,8 +3621,16 @@ async fn simple_mode_hides_events_and_waits_for_the_final_reply() {
     )
     .await;
     assert_eq!(asked["pane_id"], pane_id);
-    assert_eq!(asked["status"], "completed");
-    assert_eq!(asked["reply"], "mock response: MAILBOX_SYNC_CANARY");
+    assert_eq!(asked["status"], "delivered");
+    wait_for_assistant_text(
+        &client,
+        addr,
+        control_session.as_deref(),
+        "/mcp/slopctl",
+        asked["pane_id"].as_str().unwrap(),
+        "mock response: MAILBOX_SYNC_CANARY",
+    )
+    .await;
 
     let transcript = call_tool(
         &client,
@@ -3597,7 +3646,9 @@ async fn simple_mode_hides_events_and_waits_for_the_final_reply() {
     let records = transcript["records"].as_array().unwrap();
     assert!(records.iter().all(|record| {
         record.as_object().is_some_and(|record| {
-            record.len() == 2 && record.contains_key("role") && record.contains_key("text")
+            record.contains_key("cursor")
+                && record.contains_key("role")
+                && record.contains_key("text")
         })
     }));
     assert!(
@@ -3610,11 +3661,9 @@ async fn simple_mode_hides_events_and_waits_for_the_final_reply() {
             .iter()
             .any(|record| record["text"] == "main session finished")
     );
-    assert!(
-        !records
-            .iter()
-            .any(|record| { record["text"] == "I am still working after the helper runs." })
-    );
+    assert!(records.iter().any(|record| record["text"]
+        == "I am still working after the helper runs."
+        && record["progress"] == true));
 
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let overview = loop {
@@ -3706,20 +3755,29 @@ async fn simple_mode_hides_events_and_waits_for_the_final_reply() {
     let pending_id = pending["request_id"].as_str().unwrap().to_string();
 
     let (_, fresh_session) = initialize(&client, addr, None).await;
+    let receipt = wait_for_delivery(
+        &client,
+        addr,
+        None,
+        fresh_session.as_deref(),
+        "/mcp/slopctl",
+        &pending_id,
+    )
+    .await;
+    assert_eq!(receipt["status"], "delivered");
     let mailbox = call_tool(
         &client,
         addr,
         None,
         fresh_session.as_deref(),
         91,
-        "get_agent_result",
+        "get_delivery_status",
         json!({}),
     )
     .await;
     let mailbox = tool_payload(&mailbox);
     assert_eq!(mailbox["request_id"], pending_id);
-    assert_eq!(mailbox["status"], "pending");
-    assert_eq!(mailbox["finished"], false);
+    assert_eq!(mailbox, receipt);
 
     let steered = call_tool(
         &client,
@@ -3733,7 +3791,7 @@ async fn simple_mode_hides_events_and_waits_for_the_final_reply() {
     .await;
     assert_eq!(tool_payload(&steered)["pane_ids"], json!([pane_id]));
 
-    let completed = wait_for_request_result(
+    let completed = wait_for_delivery(
         &client,
         addr,
         None,
@@ -3743,9 +3801,18 @@ async fn simple_mode_hides_events_and_waits_for_the_final_reply() {
     )
     .await;
     assert_eq!(completed["request_id"], pending_id);
-    assert_eq!(completed["status"], "completed");
+    assert_eq!(completed["status"], "delivered");
     assert_eq!(completed["finished"], true);
-    assert_eq!(completed["reply"], "steered: MAILBOX_ASYNC_FINISH");
+    assert_eq!(completed, receipt);
+    wait_for_assistant_text(
+        &client,
+        addr,
+        fresh_session.as_deref(),
+        "/mcp/slopctl",
+        &pane_id,
+        "steered: MAILBOX_ASYNC_FINISH",
+    )
+    .await;
     assert!(completed.get("error").is_none(), "{completed}");
 
     let killed = call_tool(
@@ -3758,7 +3825,7 @@ async fn simple_mode_hides_events_and_waits_for_the_final_reply() {
         json!({ "pane_id": pane_id }),
     )
     .await;
-    assert_eq!(tool_payload(&killed)["pane_id"], waited["pane_id"]);
+    assert_eq!(tool_payload(&killed)["pane_id"], pane_id);
 }
 
 #[tokio::test]

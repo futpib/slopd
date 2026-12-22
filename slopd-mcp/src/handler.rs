@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use futures_util::FutureExt;
+use libslop::transcript::{
+    agy_tool_calls, conversation_role, message, transcript_text, without_paste_markers,
+};
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams,
@@ -36,22 +38,9 @@ const MCP_PANE_TAG: &str = "slopd-mcp";
 const MAILBOX_LIMIT: usize = 100;
 const REQUEST_RESOURCE_PREFIX: &str = "slopd://requests/";
 const MAILBOX_DEDUPE_WINDOW_MS: u64 = 60_000;
-const MAILBOX_WORKER_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+const TASK_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const TASK_POLL_INTERVAL_MS: u64 = 2_000;
-/// Re-read a pending request's pane at least this often, so a missed or
-/// coalesced event cannot leave a finished request pending.
-const MAILBOX_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
-/// Wait before reconnecting a request watcher whose slopd connection dropped.
-const MAILBOX_RECONNECT_DELAY: Duration = Duration::from_secs(5);
-/// A request watcher's first read of a refresh. Most refreshes find a few new
-/// records, and a page of screenshots can be megabytes, so pages start small
-/// and double up to TRANSCRIPT_TAIL_PAGE_LIMIT while every record is new.
-const TRANSCRIPT_TAIL_FIRST_PAGE: u64 = 8;
-const TRANSCRIPT_TAIL_PAGE_LIMIT: u64 = 200;
-const READ_REPLY_DEFAULT_CHARS: u64 = 6_000;
-const READ_REPLY_MAX_CHARS: u64 = 50_000;
-/// How far back read_agent_reply looks for the turn's prompt (500 records each).
-const READ_REPLY_MAX_PAGES: usize = 40;
+const TRANSCRIPT_MAX_PAGES: usize = 40;
 const OVERVIEW_CONTEXT_LIMIT: u64 = 100;
 const OVERVIEW_PAGE_LIMIT: u64 = 500;
 const OVERVIEW_MAX_PAGES: usize = 3;
@@ -110,28 +99,19 @@ struct Mailbox {
 struct MailboxEntry {
     request_id: String,
     pane_id: Mutex<Option<String>>,
-    prompt: String,
     tags: Vec<String>,
     selector_key: String,
     dedupe_key: String,
     created_at_unix_ms: u64,
     updated_at_unix_ms: Mutex<u64>,
-    delivery: Mutex<Option<Delivery>>,
     state: watch::Sender<MailboxState>,
     changed: Arc<Notify>,
-}
-
-/// slopd confirmed the prompt was submitted. The reply is the first matching
-/// prompt after `after_cursor` (None: the transcript was empty) and what follows.
-#[derive(Clone, Copy)]
-struct Delivery {
-    after_cursor: Option<u64>,
 }
 
 #[derive(Clone)]
 enum MailboxState {
     Pending,
-    Completed(String),
+    Delivered,
     Failed(String),
     Cancelled,
 }
@@ -142,8 +122,12 @@ enum MailboxInsert {
 }
 
 impl Mailbox {
-    fn entry(&self, prompt: String, selector_key: String, dedupe_key: String) -> MailboxEntry {
-        MailboxEntry::new(prompt, selector_key, dedupe_key, Arc::clone(&self.changed))
+    fn entry(&self, selector_key: String, dedupe_key: &str) -> MailboxEntry {
+        MailboxEntry::new(
+            selector_key,
+            crate::request_store::delivery_key(dedupe_key),
+            Arc::clone(&self.changed),
+        )
     }
 
     /// Load requests saved by an earlier process and keep saving every change.
@@ -265,18 +249,16 @@ impl Mailbox {
 }
 
 impl MailboxEntry {
-    fn new(prompt: String, selector_key: String, dedupe_key: String, changed: Arc<Notify>) -> Self {
+    fn new(selector_key: String, dedupe_key: String, changed: Arc<Notify>) -> Self {
         let now = unix_ms();
         Self {
             request_id: uuid::Uuid::new_v4().to_string(),
             pane_id: Mutex::new(None),
-            prompt,
             tags: Vec::new(),
             selector_key,
             dedupe_key,
             created_at_unix_ms: now,
             updated_at_unix_ms: Mutex::new(now),
-            delivery: Mutex::new(None),
             state: watch::channel(MailboxState::Pending).0,
             changed,
         }
@@ -285,47 +267,39 @@ impl MailboxEntry {
     fn restored(request: StoredRequest, changed: Arc<Notify>) -> Self {
         let state = match request.status {
             StoredStatus::Pending => MailboxState::Pending,
-            StoredStatus::Completed => MailboxState::Completed(request.reply.unwrap_or_default()),
+            StoredStatus::Delivered => MailboxState::Delivered,
             StoredStatus::Failed => MailboxState::Failed(request.error.unwrap_or_default()),
             StoredStatus::Cancelled => MailboxState::Cancelled,
         };
         Self {
             request_id: request.request_id,
             pane_id: Mutex::new(request.pane_id),
-            prompt: request.prompt,
             tags: request.tags,
             selector_key: request.selector_key,
             dedupe_key: request.dedupe_key,
             created_at_unix_ms: request.created_at_unix_ms,
             updated_at_unix_ms: Mutex::new(request.created_at_unix_ms),
-            delivery: Mutex::new(request.delivered.then_some(Delivery {
-                after_cursor: request.after_cursor,
-            })),
             state: watch::channel(state).0,
             changed,
         }
     }
 
     fn stored(&self) -> StoredRequest {
-        let delivery = self.delivery();
-        let (status, reply, error) = match self.state() {
-            MailboxState::Pending => (StoredStatus::Pending, None, None),
-            MailboxState::Completed(reply) => (StoredStatus::Completed, Some(reply), None),
-            MailboxState::Failed(error) => (StoredStatus::Failed, None, Some(error)),
-            MailboxState::Cancelled => (StoredStatus::Cancelled, None, None),
+        let (status, error) = match self.state() {
+            MailboxState::Pending => (StoredStatus::Pending, None),
+            MailboxState::Delivered => (StoredStatus::Delivered, None),
+            MailboxState::Failed(error) => (StoredStatus::Failed, Some(error)),
+            MailboxState::Cancelled => (StoredStatus::Cancelled, None),
         };
         StoredRequest {
             request_id: self.request_id.clone(),
             pane_id: self.pane_id(),
-            prompt: self.prompt.clone(),
             tags: self.tags.clone(),
             selector_key: self.selector_key.clone(),
             dedupe_key: self.dedupe_key.clone(),
             created_at_unix_ms: self.created_at_unix_ms,
-            delivered: delivery.is_some(),
-            after_cursor: delivery.and_then(|delivery| delivery.after_cursor),
+            legacy_delivered: false,
             status,
-            reply,
             error,
         }
     }
@@ -342,22 +316,6 @@ impl MailboxEntry {
             .updated_at_unix_ms
             .lock()
             .unwrap_or_else(|lock| lock.into_inner())
-    }
-
-    fn delivery(&self) -> Option<Delivery> {
-        *self
-            .delivery
-            .lock()
-            .unwrap_or_else(|lock| lock.into_inner())
-    }
-
-    fn set_delivered(&self, after_cursor: Option<u64>) {
-        *self
-            .delivery
-            .lock()
-            .unwrap_or_else(|lock| lock.into_inner()) = Some(Delivery { after_cursor });
-        self.touch();
-        self.changed.notify_one();
     }
 
     fn pane_id(&self) -> Option<String> {
@@ -402,13 +360,10 @@ impl MailboxEntry {
             self.resource_uri(),
             format!("Agent request {}", self.request_id),
         )
-        .with_description("An agent request's status and its reply or error. Subscribe to be notified when it finishes.")
+        .with_description("Prompt delivery status. Subscribe for updates until delivery finishes.")
         .with_mime_type("application/json")
     }
 
-    /// The request's facts: what it is, where it runs, and how it ended.
-    /// Fields that do not apply (a reply before completion, an error without
-    /// a failure, a pane before one was allocated) are left out.
     fn json(&self) -> Value {
         let mut result = json!({
             "request_id": self.request_id,
@@ -419,10 +374,7 @@ impl MailboxEntry {
         }
         let (status, finished) = match self.state() {
             MailboxState::Pending => ("pending", false),
-            MailboxState::Completed(reply) => {
-                result["reply"] = json!(reply);
-                ("completed", true)
-            }
+            MailboxState::Delivered => ("delivered", true),
             MailboxState::Failed(error) => {
                 result["error"] = json!(error);
                 ("failed", true)
@@ -451,11 +403,11 @@ impl MailboxEntry {
             MailboxState::Pending => (
                 TaskStatus::Working,
                 match self.pane_id() {
-                    Some(pane_id) => format!("Working in pane {pane_id}"),
+                    Some(pane_id) => format!("Delivering prompt to pane {pane_id}"),
                     None => "Starting agent".to_string(),
                 },
             ),
-            MailboxState::Completed(_) => (TaskStatus::Completed, "Completed".to_string()),
+            MailboxState::Delivered => (TaskStatus::Completed, "Prompt delivered".to_string()),
             MailboxState::Failed(error) => (TaskStatus::Failed, error),
             MailboxState::Cancelled => (TaskStatus::Cancelled, "Cancelled".to_string()),
         };
@@ -466,7 +418,7 @@ impl MailboxEntry {
             format_rfc3339_utc(self.updated_at_unix_ms()),
         )
         .with_status_message(message)
-        .with_ttl_ms(MAILBOX_WORKER_TIMEOUT.as_millis() as u64)
+        .with_ttl_ms(TASK_TTL.as_millis() as u64)
         .with_poll_interval_ms(TASK_POLL_INTERVAL_MS)
     }
 
@@ -474,7 +426,7 @@ impl MailboxEntry {
         let task = self.mcp_task();
         let payload = match self.state() {
             MailboxState::Pending => TaskPayload::Working,
-            MailboxState::Completed(_) => {
+            MailboxState::Delivered => {
                 let call_result = self.tool_result(false)?;
                 let result = serde_json::to_value(call_result)
                     .ok()
@@ -525,7 +477,7 @@ impl ResourceChanges {
     async fn next(&mut self) -> bool {
         match self {
             Self::Request(changes) => match changes.take() {
-                Some(changes) => wait_for_completion(changes).await,
+                Some(changes) => wait_for_delivery(changes).await,
                 None => false,
             },
             Self::Events { changes, initial } => {
@@ -789,10 +741,7 @@ impl SlopdMcp {
         uri.strip_prefix(REQUEST_RESOURCE_PREFIX)
             .and_then(|request_id| self.mailbox.get(request_id))
             .ok_or_else(|| {
-                McpError::resource_not_found(
-                    "Unknown agent result resource",
-                    Some(json!({"uri": uri})),
-                )
+                McpError::resource_not_found("Unknown delivery resource", Some(json!({"uri": uri})))
             })
     }
 
@@ -946,14 +895,12 @@ impl SlopdMcp {
             "close_agent" => self.close_agent(request.arguments.as_ref()).await,
             "list_closed_agents" => self.list_closed_agents(request.arguments.as_ref()).await,
             "recover_agent" => self.recover_agent(request.arguments.as_ref()).await,
-            "get_agent_result" => self.get_agent_result(request.arguments.as_ref()).await,
-            "read_agent_reply" => self.read_agent_reply(request.arguments.as_ref()).await,
+            "get_delivery_status" => self.get_delivery_status(request.arguments.as_ref()).await,
             "configure_notifications" => {
                 self.configure_notifications(request.arguments.as_ref())
                     .await
             }
             "send_prompt" => self.send(request.arguments.as_ref()).await,
-            "wait_for_reply" => self.wait_for_reply(request.arguments.as_ref()).await,
             "interrupt_pane" => self.interrupt(request.arguments.as_ref()).await,
             "collect_events" => self.listen(request.arguments.as_ref()).await,
             "wait_for_event" => self.wait(request.arguments.as_ref()).await,
@@ -1317,20 +1264,24 @@ impl SlopdMcp {
             if arguments.is_some_and(|args| args.contains_key("events")) {
                 return Err(invalid_argument("events must not be empty"));
             }
-            events = vec!["completed".into(), "failed".into()];
+            events = if request_id.is_some() {
+                vec!["delivered".into(), "failed".into(), "cancelled".into()]
+            } else {
+                vec!["completed".into(), "failed".into()]
+            };
         }
         if events.iter().any(|event| {
-            !matches!(
-                event.as_str(),
-                "completed" | "failed" | "awaiting_input" | "closed"
-            )
-        }) || (request_id.is_some()
-            && events
-                .iter()
-                .any(|event| matches!(event.as_str(), "closed" | "awaiting_input")))
-        {
+            if request_id.is_some() {
+                !matches!(event.as_str(), "delivered" | "failed" | "cancelled")
+            } else {
+                !matches!(
+                    event.as_str(),
+                    "completed" | "failed" | "awaiting_input" | "closed"
+                )
+            }
+        }) {
             return Err(invalid_argument(
-                "events may contain completed, failed, awaiting_input, or closed; request_id supports completed and failed",
+                "request_id supports delivered, failed and cancelled. Agent watches support completed, failed, awaiting_input and closed",
             ));
         }
         let duration = optional_u64(arguments, "duration_seconds")?.unwrap_or(3600);
@@ -1357,10 +1308,15 @@ impl SlopdMcp {
                 .map_err(invalid_argument)?;
             let weak = Arc::downgrade(&watch);
             watch.start(tokio::spawn(async move {
-                let completed = tokio::time::timeout(Duration::from_secs(duration), wait_for_completion(changes)).await;
+                let completed = tokio::time::timeout(Duration::from_secs(duration), wait_for_delivery(changes)).await;
                 if let Some(watch) = weak.upgrade() {
                     if matches!(completed, Ok(true)) {
-                        let kind = match entry.state() { MailboxState::Completed(_) => "completed", _ => "failed" };
+                        let kind = match entry.state() {
+                            MailboxState::Delivered => "delivered",
+                            MailboxState::Cancelled => "cancelled",
+                            MailboxState::Failed(_) => "failed",
+                            MailboxState::Pending => return,
+                        };
                         if events.iter().any(|event| event == kind) {
                             watch.push(json!({"kind": kind, "request_id": entry.request_id, "pane_id": entry.pane_id(), "result": entry.json()}));
                         }
@@ -1915,46 +1871,87 @@ impl SlopdMcp {
         &self,
         arguments: Option<&Map<String, Value>>,
     ) -> Result<CallToolResult, McpError> {
+        reject_unknown_arguments(
+            arguments,
+            "read_transcript",
+            &[
+                "pane_id", "scope", "role", "limit", "before", "advanced", "raw",
+            ],
+        )?;
         let pane_id = self.required_pane_id(arguments, "pane_id").await?;
+        if let Some(scope) = self.resolve_scope(arguments)? {
+            self.ensure_pane_in_scope(&scope, &pane_id, "read the transcript of")
+                .await?;
+        }
         let advanced = optional_bool(arguments, "advanced")?.unwrap_or(false);
-        if !advanced
-            && arguments
-                .is_some_and(|values| values.contains_key("before") || values.contains_key("raw"))
+        let raw = optional_bool(arguments, "raw")?;
+        if !advanced && raw.is_some() {
+            return Err(invalid_argument("raw requires advanced=true"));
+        }
+        let role = optional_string(arguments, "role");
+        if arguments.is_some_and(|args| args.contains_key("role"))
+            && (advanced || !matches!(role.as_deref(), Some("user" | "assistant")))
         {
             return Err(invalid_argument(
-                "read_transcript only accepts pane_id and limit by default; pass advanced=true for cursors and raw records",
+                "role must be user or assistant and requires conversation mode",
             ));
         }
         let limit = optional_u64(arguments, "limit")?.unwrap_or(if advanced { 50 } else { 20 });
+        if !(1..=500).contains(&limit) {
+            return Err(invalid_argument("limit must be between 1 and 500"));
+        }
+        let mut before = optional_u64(arguments, "before")?;
         let mut client = connect(&self.socket).await?;
-        let result = if advanced {
-            client
-                .read_transcript(
-                    pane_id,
-                    optional_u64(arguments, "before")?,
-                    limit.clamp(1, 500),
-                )
-                .await
+        let mut records = Vec::new();
+        // Scan backwards to apply the limit to matching messages. Bound work on
+        // sparse transcripts, returning a cursor even for an empty filtered page.
+        let mut page_size = if advanced {
+            limit
         } else {
-            client.read_transcript(pane_id, None, 500).await
+            limit.clamp(32, 500)
         };
-        let records = self.slopd_result(result).await?;
-        let records = if advanced {
-            if optional_bool(arguments, "raw")?.unwrap_or(true) {
-                serde_json::to_value(records).unwrap_or_default()
-            } else {
-                Value::Array(records.iter().map(compact_record).collect())
+        'pages: for _ in 0..TRANSCRIPT_MAX_PAGES {
+            let result = client
+                .read_transcript(pane_id.clone(), before, page_size)
+                .await;
+            let page = self.slopd_result(result).await?;
+            let full = page.len() == page_size as usize;
+            for (index, record) in page.iter().enumerate().rev() {
+                let item = if advanced {
+                    if raw.unwrap_or(true) {
+                        json!(record)
+                    } else {
+                        compact_record(record)
+                    }
+                } else {
+                    let Some(item) = simple_record(record) else {
+                        continue;
+                    };
+                    if role.as_deref().is_some_and(|role| item["role"] != role) {
+                        continue;
+                    }
+                    item
+                };
+                records.push(item);
+                if records.len() == limit as usize {
+                    before = record
+                        .cursor
+                        .filter(|cursor| *cursor != 0 && (index > 0 || full));
+                    break 'pages;
+                }
             }
-        } else {
-            let mut records = records.iter().filter_map(simple_record).collect::<Vec<_>>();
-            let keep = limit.clamp(1, 100) as usize;
-            if records.len() > keep {
-                records.drain(..records.len() - keep);
+            let next = page
+                .first()
+                .and_then(|r| r.cursor)
+                .filter(|cursor| *cursor != 0 && full && Some(*cursor) != before);
+            before = next;
+            if before.is_none() || advanced {
+                break;
             }
-            Value::Array(records)
-        };
-        let count = records.as_array().map_or(0, Vec::len);
-        ok_json(json!({ "count": count, "records": records }))
+            page_size = (page_size * 2).min(500);
+        }
+        records.reverse();
+        ok_json(json!({ "count": records.len(), "records": records, "next_before": before }))
     }
 
     async fn ask_agent(
@@ -2159,9 +2156,7 @@ impl SlopdMcp {
                 text_hash(&options.to_string())
             ));
         }
-        let mut candidate = self
-            .mailbox
-            .entry(prompt.clone(), selector_key.clone(), dedupe_key);
+        let mut candidate = self.mailbox.entry(selector_key.clone(), &dedupe_key);
         candidate.tags = tags;
         let candidate = Arc::new(candidate);
         if !matches!(target, AgentTarget::Fork | AgentTarget::New)
@@ -2176,7 +2171,7 @@ impl SlopdMcp {
                 let pane_id = entry.pane_id();
                 let target = pane_id.as_deref().unwrap_or("the current agent");
                 let message = format!(
-                    "Agent {target} already has pending work. Message it with message_existing_agent, or pass parallel=true to start another agent alongside it."
+                    "Agent {target} already has a pending delivery. Message it with message_existing_agent, or pass parallel=true to start another agent alongside it."
                 );
                 return tool_json_error(json!({
                     "message": message,
@@ -2201,7 +2196,8 @@ impl SlopdMcp {
                         explicit_pane_id,
                         target,
                         &selector_key,
-                        Arc::clone(&worker_entry),
+                        &worker_entry,
+                        prompt,
                         interrupt,
                         worker_scope.as_deref(),
                     )
@@ -2230,33 +2226,33 @@ impl SlopdMcp {
         explicit_pane_id: Option<String>,
         target: AgentTarget,
         selector_key: &str,
-        entry: Arc<MailboxEntry>,
+        entry: &MailboxEntry,
+        prompt: String,
         interrupt: bool,
         active_scope: Option<&str>,
     ) -> Result<(), McpError> {
+        if !matches!(entry.state(), MailboxState::Pending) {
+            return Ok(());
+        }
         let (pane_id, created) = self
             .resolve_agent_pane(
                 arguments,
                 explicit_pane_id,
                 target,
                 selector_key,
-                &entry,
+                entry,
                 active_scope,
             )
             .await?;
         entry.set_pane_id(pane_id.clone());
         let mut client = connect(&self.socket).await?;
-        let after_cursor = client
-            .read_transcript(pane_id.clone(), None, 20)
-            .await
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|record| record.cursor)
-            .max();
+        if !matches!(entry.state(), MailboxState::Pending) {
+            return Ok(());
+        }
         let result = client
             .send_prompt_with_options(
-                pane_id.clone(),
-                entry.prompt.clone(),
+                pane_id,
+                prompt,
                 60,
                 interrupt,
                 if created {
@@ -2267,19 +2263,11 @@ impl SlopdMcp {
             )
             .await;
         self.slopd_result(result).await?;
-        entry.set_delivered(after_cursor);
-        tokio::spawn(watch_request(
-            self.socket.clone(),
-            entry,
-            pane_id,
-            after_cursor,
-        ));
+        entry.finish(MailboxState::Delivered);
         Ok(())
     }
 
-    /// Restore the request mailbox saved by an earlier slopd-mcp and resume
-    /// watching every delivered request that was still pending, so a restart
-    /// does not strand work that finishes while the server is down.
+    /// Restore delivery receipts without resubmitting unconfirmed prompts.
     pub(crate) fn with_request_store(self, path: PathBuf) -> std::io::Result<Self> {
         let (store, requests) = RequestStore::open(path)?;
         self.mailbox.persist(store, requests);
@@ -2287,25 +2275,13 @@ impl SlopdMcp {
             if !matches!(entry.state(), MailboxState::Pending) {
                 continue;
             }
-            match (entry.pane_id(), entry.delivery()) {
-                (Some(pane_id), Some(delivery)) => {
-                    tokio::spawn(watch_request(
-                        self.socket.clone(),
-                        entry,
-                        pane_id,
-                        delivery.after_cursor,
-                    ));
-                }
-                (pane_id, _) => {
-                    let target = pane_id.map_or_else(
-                        || "an agent".to_string(),
-                        |pane_id| format!("pane {pane_id}"),
-                    );
-                    entry.finish(MailboxState::Failed(format!(
-                        "slopd-mcp restarted before it confirmed this prompt reached {target}; check get_work_overview before sending it again"
-                    )));
-                }
-            }
+            let target = entry.pane_id().map_or_else(
+                || "an agent".to_string(),
+                |pane_id| format!("pane {pane_id}"),
+            );
+            entry.finish(MailboxState::Failed(format!(
+                "slopd-mcp restarted before it confirmed this prompt reached {target}. Check get_work_overview before sending it again"
+            )));
         }
         Ok(self)
     }
@@ -2601,13 +2577,13 @@ impl SlopdMcp {
         Ok(pane_id)
     }
 
-    async fn get_agent_result(
+    async fn get_delivery_status(
         &self,
         arguments: Option<&Map<String, Value>>,
     ) -> Result<CallToolResult, McpError> {
         reject_unknown_arguments(
             arguments,
-            "get_agent_result",
+            "get_delivery_status",
             &["request_id", "pane_id", "scope"],
         )?;
         let request_id = optional_string(arguments, "request_id");
@@ -2617,7 +2593,7 @@ impl SlopdMcp {
         let entry = if let Some(request_id) = request_id {
             Some(self.mailbox.get(&request_id).ok_or_else(|| {
                 invalid_argument(format!(
-                    "unknown agent request_id {request_id:?}; omit request_id to get the latest agent result"
+                    "unknown agent request_id {request_id:?}; omit request_id to get the latest delivery status"
                 ))
             })?)
         } else if let Some(ref scope) = active_scope {
@@ -2636,117 +2612,6 @@ impl SlopdMcp {
             return ok_json(json!({ "status": "not_found" }));
         };
         entry.tool_result(false)
-    }
-
-    /// The complete final reply of a request or of a pane's latest turn,
-    /// paged by character offset so a long write-up can be read in parts.
-    async fn read_agent_reply(
-        &self,
-        arguments: Option<&Map<String, Value>>,
-    ) -> Result<CallToolResult, McpError> {
-        let request_id = optional_string(arguments, "request_id");
-        let pane_id = self.optional_pane_id(arguments, "pane_id").await?;
-        let offset = optional_u64(arguments, "offset")?.unwrap_or(0) as usize;
-        let max_chars = optional_u64(arguments, "max_chars")?
-            .unwrap_or(READ_REPLY_DEFAULT_CHARS)
-            .clamp(1, READ_REPLY_MAX_CHARS) as usize;
-
-        let (pane_id, status, text, error) = if let Some(request_id) = request_id.as_deref() {
-            let entry = self.mailbox.get(request_id).ok_or_else(|| {
-                invalid_argument(format!(
-                    "unknown agent request_id {request_id:?}; pass pane_id to read that agent's latest reply"
-                ))
-            })?;
-            match entry.state() {
-                MailboxState::Completed(reply) => (entry.pane_id(), "completed", Some(reply), None),
-                MailboxState::Pending => (entry.pane_id(), "pending", None, None),
-                MailboxState::Failed(error) => (entry.pane_id(), "failed", None, Some(error)),
-                MailboxState::Cancelled => (entry.pane_id(), "cancelled", None, None),
-            }
-        } else {
-            let pane_id = pane_id.ok_or_else(|| {
-                invalid_argument("pass request_id or pane_id to choose whose reply to read")
-            })?;
-            let (status, text, error) = self.latest_pane_reply(&pane_id).await?;
-            (Some(pane_id), status, text, error)
-        };
-
-        let total_chars = text.as_deref().map_or(0, |text| text.chars().count());
-        let page = text.as_deref().map(|text| {
-            text.chars()
-                .skip(offset)
-                .take(max_chars)
-                .collect::<String>()
-        });
-        let end = offset.saturating_add(page.as_deref().map_or(0, |page| page.chars().count()));
-        let next_offset = (end < total_chars).then_some(end);
-        ok_json(json!({
-            "request_id": request_id,
-            "pane_id": pane_id,
-            "status": status,
-            "text": page,
-            "offset": offset,
-            "next_offset": next_offset,
-            "total_chars": total_chars,
-            "error": error,
-        }))
-    }
-
-    /// The reply to a pane's latest prompt: status, text, and failure message.
-    async fn latest_pane_reply(
-        &self,
-        pane_id: &str,
-    ) -> Result<(&'static str, Option<String>, Option<String>), McpError> {
-        let mut client = connect(&self.socket).await?;
-        let result = client.ps().await;
-        let panes = self.slopd_result(result).await?;
-        let pane = panes
-            .into_iter()
-            .find(|pane| pane.pane_id == pane_id)
-            .ok_or_else(|| invalid_argument(format!("pane {pane_id} no longer exists")))?;
-        let latest_prompt = |records: &[libslop::Record]| {
-            records.iter().rposition(|record| {
-                prompt_record(record)
-                    && transcript_text(&record.payload).is_some_and(|text| !internal_text(&text))
-            })
-        };
-        let mut records = Vec::new();
-        let mut before = None;
-        for _ in 0..READ_REPLY_MAX_PAGES {
-            let result = client
-                .read_transcript(pane_id.to_string(), before, OVERVIEW_PAGE_LIMIT)
-                .await;
-            let mut older = self.slopd_result(result).await?;
-            if older.is_empty() {
-                break;
-            }
-            let next_before = older.first().and_then(|record| record.cursor);
-            older.append(&mut records);
-            records = older;
-            if latest_prompt(&records).is_some() || next_before.is_none() || next_before == before {
-                break;
-            }
-            before = next_before;
-        }
-        let snapshot = match latest_prompt(&records) {
-            Some(index) => reply_snapshot_from(&records, index),
-            None => reply_snapshot(&records),
-        };
-        if let Some(failure) = snapshot.failure.as_ref() {
-            return Ok((
-                "failed",
-                snapshot.reply,
-                Some(reply_failure_message(failure)),
-            ));
-        }
-        let status = match snapshot.reply {
-            None => "no_reply",
-            Some(_) if snapshot.explicit_complete || pane.state == libslop::PaneState::Ready => {
-                "completed"
-            }
-            Some(_) => "in_progress",
-        };
-        Ok((status, snapshot.reply, None))
     }
 
     async fn send(
@@ -2839,82 +2704,6 @@ impl SlopdMcp {
             }
         };
         ok_json(json!({ "pane_ids": pane_ids }))
-    }
-
-    async fn wait_for_reply(
-        &self,
-        arguments: Option<&Map<String, Value>>,
-    ) -> Result<CallToolResult, McpError> {
-        let pane_id = self.required_pane_id(arguments, "pane_id").await?;
-        let timeout = optional_u64(arguments, "timeout")?
-            .unwrap_or(120)
-            .clamp(1, 300);
-        let mut client = connect(&self.socket).await?;
-        let result = client.subscribe(reply_event_filters(&pane_id)).await;
-        let mut subscription = self.slopd_result(result).await?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout);
-        let mut retry_pending = false;
-
-        loop {
-            let result = client.read_transcript(pane_id.clone(), None, 500).await;
-            let records = self.slopd_result(result).await?;
-            let snapshot = reply_snapshot(&records);
-            let result = client.ps().await;
-            let panes = self.slopd_result(result).await?;
-            let pane = panes
-                .iter()
-                .find(|pane| pane.pane_id == pane_id)
-                .ok_or_else(|| invalid_argument(format!("pane {pane_id} no longer exists")))?;
-            if let Some(failure) = snapshot.failure.as_ref() {
-                if failure_retry_scheduled(failure) == Some(false) || !failure_retryable(failure) {
-                    return tool_error(reply_failure_message(failure));
-                }
-                if failure_retry_scheduled(failure) == Some(true) {
-                    retry_pending = true;
-                }
-            } else if let Some(reply) = snapshot.reply
-                && !retry_pending
-                && (snapshot.explicit_complete || pane.state == libslop::PaneState::Ready)
-            {
-                return ok_json(json!({ "pane_id": pane_id, "reply": reply }));
-            }
-
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return tool_error(format!(
-                    "timed out after {timeout}s waiting for pane {pane_id} to finish; do not resend the prompt automatically"
-                ));
-            }
-            match tokio::time::timeout(remaining, subscription.next()).await {
-                Ok(Ok(Some(libslopctl::SubscriptionItem::Record(record))))
-                    if record.source == "slopd" && record.event_type == "PaneDestroyed" =>
-                {
-                    return tool_error(format!("pane {pane_id} exited before replying"));
-                }
-                Ok(Ok(Some(libslopctl::SubscriptionItem::Record(record))))
-                    if record.source == "hook" && record.event_type == "StopFailure" =>
-                {
-                    if failure_retry_scheduled(&record.payload) != Some(true) {
-                        return tool_error(reply_failure_message(&record.payload));
-                    }
-                    retry_pending = true;
-                }
-                Ok(Ok(Some(libslopctl::SubscriptionItem::Record(record)))) => {
-                    if event_starts_retry(&record) {
-                        retry_pending = false;
-                    }
-                }
-                Ok(Ok(Some(libslopctl::SubscriptionItem::Subscribed))) => {}
-                Ok(Ok(None)) | Ok(Err(_)) => {
-                    return Err(internal_failure("reply subscription closed"));
-                }
-                Err(_) => {
-                    return tool_error(format!(
-                        "timed out after {timeout}s waiting for pane {pane_id} to finish; do not resend the prompt automatically"
-                    ));
-                }
-            }
-        }
     }
 
     async fn interrupt_agent(
@@ -3385,10 +3174,10 @@ impl ServerHandler for SlopdMcp {
     fn get_info(&self) -> ServerInfo {
         let instructions = match self.surface {
             ToolSurface::Simple => {
-                "Supervisor for slopd coding agents, each running in a tmux pane or session provider. start_new_agent starts an agent, fork_agent starts one from a copy of another agent's conversation, and message_existing_agent gives an existing agent more work; get_work_overview shows what each agent is doing. Those three return right away with a pending request_id and subscribable resource (slopd://requests/<id>), or an MCP task handle when the client supports io.modelcontextprotocol/tasks. Subscribe to slopd://requests/<id> or slopd://events/agents for push updates, or follow up with get_agent_result rather than sending the prompt again. read_agent_reply returns whole replies, interrupt_agent interrupts the current turn without sending a prompt, close_agent closes an agent, and list_closed_agents and recover_agent reopen one."
+                "Supervisor for slopd coding agents. start_new_agent starts an agent, fork_agent copies a conversation and message_existing_agent gives an agent more work. These return a pending request_id or MCP task for delivery only. Use get_delivery_status or subscribe to slopd://requests/<id> to check submission. Use get_work_overview or slopd://events/agents for agent activity and read_transcript for chronological messages. interrupt_agent stops a turn, close_agent closes an agent, and list_closed_agents and recover_agent reopen one."
             }
             ToolSurface::Full => {
-                "Full slopctl-compatible control of slopd agent panes. start_new_agent, fork_agent, message_existing_agent, and ask_or_tell_agent (which picks or creates an agent and sends it a prompt in one call) return right away with a pending request_id and subscribable resource (slopd://requests/<id>), or an MCP task handle when the client supports io.modelcontextprotocol/tasks. Subscribe to slopd://requests/<id> or slopd://events/agents for push updates, or follow up with get_agent_result rather than sending the prompt again. get_work_overview shows what each agent is doing, interrupt_agent interrupts the current turn without sending a prompt, and list_closed_agents and recover_agent reopen a closed one. create_pane, send_prompt, wait_for_reply, list_dead_panes, and revive_pane are the low-level controls."
+                "Full slopctl-compatible control of slopd agent panes. start_new_agent, fork_agent, message_existing_agent and ask_or_tell_agent return a pending request_id or MCP task for delivery only. Use get_delivery_status or subscribe to slopd://requests/<id> to check submission. Use get_work_overview or slopd://events/agents for agent activity and read_transcript for chronological messages. Use list_closed_agents and recover_agent to reopen a closed agent. Low-level controls include create_pane, send_prompt, list_dead_panes and revive_pane."
             }
         };
         ServerInfo::new(
@@ -3424,11 +3213,11 @@ impl ServerHandler for SlopdMcp {
         let templates = vec![
             ResourceTemplate::new(
                 "slopd://requests/{request_id}",
-                "Agent request result",
+                "Prompt delivery status",
             )
-            .with_title("Agent request result")
+            .with_title("Prompt delivery status")
             .with_description(
-                "Status and final reply or error of an async agent request. Subscribe for notifications/resources/updated when it finishes.",
+                "Prompt delivery status. Subscribe for notifications/resources/updated when delivery finishes.",
             )
             .with_mime_type("application/json"),
             ResourceTemplate::new(
@@ -3543,15 +3332,31 @@ impl ServerHandler for SlopdMcp {
         subscriptions.retain(|_, task| !task.is_finished());
         if !subscriptions.contains_key(&request.uri) {
             let uri = request.uri.clone();
-            subscriptions.insert(request.uri, tokio::spawn(async move {
-                while changes.next().await {
-                    match tokio::time::timeout(Duration::from_secs(2), context.peer.notify_resource_updated(ResourceUpdatedNotificationParam::new(uri.clone()))).await {
-                        Ok(Ok(())) => tracing::debug!("sent MCP agent result notification"),
-                        Ok(Err(error)) => { tracing::debug!(%error, "MCP agent result notification not delivered"); break; }
-                        Err(_) => { tracing::warn!("MCP agent result notification timed out"); break; }
+            subscriptions.insert(
+                request.uri,
+                tokio::spawn(async move {
+                    while changes.next().await {
+                        match tokio::time::timeout(
+                            Duration::from_secs(2),
+                            context.peer.notify_resource_updated(
+                                ResourceUpdatedNotificationParam::new(uri.clone()),
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => tracing::debug!("sent MCP delivery notification"),
+                            Ok(Err(error)) => {
+                                tracing::debug!(%error, "MCP delivery notification not delivered");
+                                break;
+                            }
+                            Err(_) => {
+                                tracing::warn!("MCP delivery notification timed out");
+                                break;
+                            }
+                        }
                     }
-                }
-            }));
+                }),
+            );
         }
         Ok(())
     }
@@ -3599,11 +3404,9 @@ impl ServerHandler for SlopdMcp {
                         sink.notify_resource_updated(uri.clone()),
                     )
                     .await
-                    .map_err(|_| {
-                        McpError::internal_error("agent result notification timed out", None)
-                    })?
+                    .map_err(|_| McpError::internal_error("delivery notification timed out", None))?
                     .map_err(|error| McpError::internal_error(error.to_string(), None))?;
-                    tracing::debug!("sent MCP agent result subscription notification");
+                    tracing::debug!("sent MCP delivery subscription notification");
                 }
                 Ok::<_, McpError>(())
             });
@@ -3652,16 +3455,7 @@ impl ServerHandler for SlopdMcp {
             .mailbox
             .get(&request.task_id)
             .ok_or_else(|| invalid_argument(format!("unknown task_id {:?}", request.task_id)))?;
-        if entry.finish(MailboxState::Cancelled)
-            && let Some(pane_id) = entry.pane_id()
-        {
-            let socket = self.socket.clone();
-            tokio::spawn(async move {
-                if let Ok(mut client) = connect(&socket).await {
-                    let _ = client.interrupt(pane_id).await;
-                }
-            });
-        }
+        entry.finish(MailboxState::Cancelled);
         Ok(())
     }
 }
@@ -3688,270 +3482,7 @@ async fn connect(
     Ok(libslopctl::Client::new(reader, writer))
 }
 
-/// Follow a delivered request until its reply, a terminal failure, or the
-/// 24-hour deadline (counted from when the request was made, so a resumed
-/// request keeps its original deadline). A dropped slopd connection reconnects
-/// instead of failing the request: the agent keeps working without us.
-async fn watch_request(
-    socket: PathBuf,
-    entry: Arc<MailboxEntry>,
-    pane_id: String,
-    after_cursor: Option<u64>,
-) {
-    let age = Duration::from_millis(unix_ms().saturating_sub(entry.created_at_unix_ms));
-    let deadline = tokio::time::Instant::now() + MAILBOX_WORKER_TIMEOUT.saturating_sub(age);
-    let mut tail = TranscriptTail::new(after_cursor);
-    let mut done_watch = entry.state.subscribe();
-    let state = loop {
-        let result = tokio::select! {
-            _ = wait_for_completion(done_watch.clone()) => return,
-            result = wait_for_mailbox_reply(&socket, &pane_id, &entry.prompt, &mut tail, deadline) => result,
-        };
-        match result {
-            Ok(reply) => break MailboxState::Completed(reply),
-            Err(ReplyWait::Failed(error)) => break MailboxState::Failed(error),
-            Err(ReplyWait::Disconnected(error)) => {
-                if tokio::time::Instant::now() >= deadline {
-                    break MailboxState::Failed(format!(
-                        "pane {pane_id} did not reply within 24 hours"
-                    ));
-                }
-                tracing::warn!(
-                    "request {} lost its slopd connection ({error}); reconnecting",
-                    entry.request_id
-                );
-                tokio::select! {
-                    _ = wait_for_completion(done_watch.clone()) => return,
-                    _ = tokio::time::sleep(MAILBOX_RECONNECT_DELAY) => {}
-                }
-            }
-        }
-        // Refresh watch receiver before looping.
-        done_watch.borrow_and_update();
-    };
-    entry.finish(state);
-}
-
-enum ReplyWait {
-    /// The request is over without a reply.
-    Failed(String),
-    /// slopd went away; the agent may still be working.
-    Disconnected(String),
-}
-
-async fn wait_for_mailbox_reply(
-    socket: &Path,
-    pane_id: &str,
-    prompt: &str,
-    tail: &mut TranscriptTail,
-    deadline: tokio::time::Instant,
-) -> Result<String, ReplyWait> {
-    let mut client = connect(socket)
-        .await
-        .map_err(|error| ReplyWait::Disconnected(error.message.into_owned()))?;
-    // Subscribe before the first read so nothing between them is missed.
-    let mut subscription = client
-        .subscribe(reply_event_filters(pane_id))
-        .await
-        .map_err(|error| ReplyWait::Disconnected(error.to_string()))?;
-    let mut retry_pending = false;
-    loop {
-        if let Err(error) = tail.refresh(&mut client, pane_id).await {
-            tracing::debug!("failed to read transcript of {pane_id}: {error}");
-        }
-        let snapshot = request_reply_snapshot(&tail.records, prompt);
-        let panes = client
-            .ps()
-            .await
-            .map_err(|error| ReplyWait::Disconnected(error.to_string()))?;
-        let pane = panes
-            .iter()
-            .find(|pane| pane.pane_id == pane_id)
-            .ok_or_else(|| ReplyWait::Failed(format!("pane {pane_id} no longer exists")))?;
-        if let Some(failure) = snapshot.failure.as_ref() {
-            if failure_retry_scheduled(failure) == Some(false) || !failure_retryable(failure) {
-                return Err(ReplyWait::Failed(reply_failure_message(failure)));
-            }
-            if failure_retry_scheduled(failure) == Some(true) {
-                retry_pending = true;
-            }
-        } else if let Some(reply) = snapshot.reply
-            && !retry_pending
-            && (snapshot.explicit_complete || pane.state == libslop::PaneState::Ready)
-        {
-            return Ok(reply);
-        }
-
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(ReplyWait::Failed(format!(
-                "pane {pane_id} did not reply within 24 hours"
-            )));
-        }
-        // A timeout is the periodic re-check; the deadline is tested at the top
-        // of the loop.
-        if let Ok(item) =
-            tokio::time::timeout(remaining.min(MAILBOX_RECHECK_INTERVAL), subscription.next()).await
-        {
-            reply_event(item, pane_id, &mut retry_pending)?;
-            // Take everything else already queued before re-checking once. The
-            // queue is unbounded and each item is a whole transcript record, so
-            // re-checking per item let a busy pane outrun the watcher.
-            while let Some(item) = subscription.next().now_or_never() {
-                reply_event(item, pane_id, &mut retry_pending)?;
-            }
-        }
-    }
-}
-
-/// Apply one item of a request's reply subscription: a terminal event ends
-/// the wait, and retry events update `retry_pending`.
-fn reply_event(
-    item: Result<Option<libslopctl::SubscriptionItem>, libslopctl::Error>,
-    pane_id: &str,
-    retry_pending: &mut bool,
-) -> Result<(), ReplyWait> {
-    match item {
-        Ok(Some(libslopctl::SubscriptionItem::Record(record)))
-            if record.source == "slopd" && record.event_type == "PaneDestroyed" =>
-        {
-            Err(ReplyWait::Failed(format!(
-                "pane {pane_id} exited before replying"
-            )))
-        }
-        Ok(Some(libslopctl::SubscriptionItem::Record(record)))
-            if record.source == "hook" && record.event_type == "StopFailure" =>
-        {
-            if failure_retry_scheduled(&record.payload) != Some(true) {
-                return Err(ReplyWait::Failed(reply_failure_message(&record.payload)));
-            }
-            *retry_pending = true;
-            Ok(())
-        }
-        Ok(Some(libslopctl::SubscriptionItem::Record(record))) => {
-            if event_starts_retry(&record) {
-                *retry_pending = false;
-            }
-            Ok(())
-        }
-        Ok(Some(libslopctl::SubscriptionItem::Subscribed)) => Ok(()),
-        Ok(None) | Err(_) => Err(ReplyWait::Disconnected("reply subscription closed".into())),
-    }
-}
-
-trait TranscriptPages {
-    /// Up to `limit` records strictly before `before` (newest when None), oldest first.
-    async fn page(
-        &mut self,
-        pane_id: &str,
-        before: Option<u64>,
-        limit: u64,
-    ) -> Result<Vec<libslop::Record>, String>;
-}
-
-impl TranscriptPages
-    for libslopctl::Client<tokio::net::unix::OwnedReadHalf, tokio::net::unix::OwnedWriteHalf>
-{
-    async fn page(
-        &mut self,
-        pane_id: &str,
-        before: Option<u64>,
-        limit: u64,
-    ) -> Result<Vec<libslop::Record>, String> {
-        self.read_transcript(pane_id.to_string(), before, limit)
-            .await
-            .map_err(|error| error.to_string())
-    }
-}
-
-/// The transcript records after a request's starting cursor that can decide
-/// its reply, oldest first, each cut down by `reply_record`. A request can
-/// stay pending for hours on a pane whose transcript grows by megabytes of
-/// tool output and screenshots, so only this text is kept. A refresh pages
-/// backwards from the newest record only until it reaches what was already
-/// read, so a long turn can never push the request's own prompt out of a
-/// fixed-size window (Claude writes ~10 records per step).
-struct TranscriptTail {
-    /// The newest cursor read so far; the request's starting cursor at first.
-    read_through: Option<u64>,
-    records: Vec<libslop::Record>,
-}
-
-impl TranscriptTail {
-    fn new(after_cursor: Option<u64>) -> Self {
-        Self {
-            read_through: after_cursor,
-            records: Vec::new(),
-        }
-    }
-
-    async fn refresh(
-        &mut self,
-        pages: &mut impl TranscriptPages,
-        pane_id: &str,
-    ) -> Result<(), String> {
-        let known = self.read_through;
-        let is_new = |record: &libslop::Record| {
-            record
-                .cursor
-                .is_some_and(|cursor| known.is_none_or(|known| cursor > known))
-        };
-        let mut newer: Vec<libslop::Record> = Vec::new();
-        let mut newest = known;
-        let mut before = None;
-        let mut limit = TRANSCRIPT_TAIL_FIRST_PAGE;
-        loop {
-            let page = pages.page(pane_id, before, limit).await?;
-            let oldest = page.first().and_then(|record| record.cursor);
-            let exhausted = (page.len() as u64) < limit
-                || page.first().is_none_or(|record| !is_new(record))
-                || oldest.is_none()
-                || oldest == before;
-            newest = newest.max(page.iter().filter_map(|record| record.cursor).max());
-            let mut page = page
-                .into_iter()
-                .filter(is_new)
-                .filter_map(reply_record)
-                .collect::<Vec<_>>();
-            page.append(&mut newer);
-            newer = page;
-            if exhausted {
-                break;
-            }
-            before = oldest;
-            limit = (limit * 2).min(TRANSCRIPT_TAIL_PAGE_LIMIT);
-        }
-        self.records.append(&mut newer);
-        self.read_through = newest;
-        Ok(())
-    }
-}
-
-/// `record` with only what `request_reply_snapshot` reads, or None when the
-/// record cannot change a request's reply: tool results, meta messages,
-/// commentary, assistant records without text, and bookkeeping records.
-fn reply_record(record: libslop::Record) -> Option<libslop::Record> {
-    let payload = if matches!(record.event_type.as_str(), "turn_failed" | "turn_completed") {
-        record.payload
-    } else if prompt_record(&record) {
-        let mut payload = json!({ "role": "user" });
-        if let Some(text) = transcript_text(&record.payload) {
-            payload["text"] = json!(text);
-        }
-        payload
-    } else if conversation_role(&record) == Some("assistant") && !progress_record(&record) {
-        let mut payload = json!({ "role": "assistant", "text": transcript_text(&record.payload)? });
-        if let Some(phase) = record.payload.get("phase") {
-            payload["phase"] = phase.clone();
-        }
-        payload
-    } else {
-        return None;
-    };
-    Some(libslop::Record { payload, ..record })
-}
-
-async fn wait_for_completion(mut changes: watch::Receiver<MailboxState>) -> bool {
+async fn wait_for_delivery(mut changes: watch::Receiver<MailboxState>) -> bool {
     loop {
         if !matches!(*changes.borrow_and_update(), MailboxState::Pending) {
             return true;
@@ -4208,11 +3739,22 @@ fn pane_state_counts(panes: &[libslop::PaneInfo]) -> Value {
 
 #[derive(Clone)]
 struct OverviewMessage {
-    source_index: usize,
     role: &'static str,
     kind: &'static str,
     text: String,
     chunked: bool,
+}
+
+fn latest_failure(records: &[libslop::Record]) -> Option<&Value> {
+    for record in records.iter().rev() {
+        match record.event_type.as_str() {
+            "turn_failed" => return Some(&record.payload),
+            "turn_completed" => return None,
+            _ if conversation_role(record) == Some("assistant") => return None,
+            _ => {}
+        }
+    }
+    None
 }
 
 fn overview_pane(
@@ -4232,19 +3774,13 @@ fn overview_pane(
             .find(|message| message.role == "assistant")
             .map(|message| brief(&message.text))
     });
-    let current_activity = last_user.and_then(|index| {
-        messages[index + 1..]
-            .iter()
-            .rev()
-            .find(|message| message.kind == "progress")
-            .map(|message| brief(&message.text))
-    });
-    let latest_tool_name = last_user.and_then(|index| {
-        records[messages[index].source_index + 1..]
-            .iter()
-            .rev()
-            .find_map(tool_name)
-    });
+    let current_activity = messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "assistant")
+        .filter(|message| message.kind == "progress")
+        .map(|message| brief(&message.text));
+    let latest_tool_name = records.iter().rev().find_map(tool_name);
     let (before, after, more_before, more_after) = if let Some(index) = last_user {
         let earlier = &messages[..index];
         let later = &messages[index + 1..];
@@ -4262,15 +3798,16 @@ fn overview_pane(
     } else {
         (Vec::new(), Vec::new(), false, false)
     };
-    let reply = reply_snapshot(records);
-    let latest_reply = reply.reply.as_deref().map(brief);
-    let latest_reply_truncated = reply.reply.as_deref().is_some_and(|text| {
+    let latest_text = messages
+        .iter()
+        .rev()
+        .find(|m| m.kind == "reply")
+        .map(|m| m.text.as_str());
+    let latest_reply = latest_text.map(brief);
+    let latest_reply_truncated = latest_text.is_some_and(|text| {
         latest_reply.as_deref().map(str::len)
             != Some(text.split_whitespace().collect::<Vec<_>>().join(" ").len())
     });
-    let reply_complete = reply.failure.is_none()
-        && (reply.explicit_complete
-            || (latest_reply.is_some() && pane.state == libslop::PaneState::Ready));
     json!({
         "pane_id": pane.pane_id,
         "backend": pane.backend,
@@ -4286,8 +3823,7 @@ fn overview_pane(
         "latest_tool_name": latest_tool_name,
         "latest_reply_excerpt": latest_reply,
         "latest_reply_truncated": latest_reply_truncated,
-        "reply_complete": reply_complete,
-        "turn_failure": reply.failure,
+        "turn_failure": latest_failure(records),
         "context_before": before,
         "context_after": after,
         "more_before": more_before,
@@ -4296,29 +3832,73 @@ fn overview_pane(
     })
 }
 
+/// What an agy model step is doing, in a few words per tool call: agy's own
+/// `toolSummary`, the current step of an `update_steps` plan, else the tool
+/// name and its file, command, query or prompt.
+fn agy_activity(payload: &Value) -> Option<String> {
+    let activities: Vec<String> = agy_tool_calls(payload)?
+        .iter()
+        .filter_map(agy_tool_activity)
+        .collect();
+    (!activities.is_empty()).then(|| activities.join("; "))
+}
+
+fn agy_tool_activity(call: &Value) -> Option<String> {
+    let name = call.get("name")?.as_str()?;
+    let args = call.get("args");
+    let arg = |key: &str| {
+        args.and_then(|args| args.get(key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    if let Some(summary) = arg("toolSummary") {
+        return Some(summary.to_string());
+    }
+    if name == "update_steps"
+        && let Some(steps) = args
+            .and_then(|args| args.get("steps"))
+            .and_then(Value::as_array)
+        && let Some((index, title)) = steps.iter().enumerate().find_map(|(index, step)| {
+            (step.get("status").and_then(Value::as_str) == Some("in_progress"))
+                .then(|| step.get("title").and_then(Value::as_str))
+                .flatten()
+                .map(|title| (index, title))
+        })
+    {
+        return Some(format!("Step {}/{}: {title}", index + 1, steps.len()));
+    }
+    let detail = ["CommandLine", "Path", "query", "Prompt", "Action"]
+        .into_iter()
+        .find_map(arg)
+        .and_then(|detail| detail.lines().next());
+    Some(match detail {
+        Some(detail) => format!("{name} {detail}"),
+        None => name.to_string(),
+    })
+}
+
 fn overview_messages(records: &[libslop::Record]) -> Vec<OverviewMessage> {
     let mut messages: Vec<OverviewMessage> = Vec::new();
-    for (source_index, record) in records.iter().enumerate() {
-        let Some(role) = conversation_role(record) else {
+    for record in records {
+        let Some(libslop::transcript::Message {
+            role,
+            text,
+            progress,
+        }) = message(record).or_else(|| {
+            // Tool descriptions belong to the activity overview only.
+            Some(libslop::transcript::Message {
+                role: "assistant",
+                text: agy_activity(&record.payload)?,
+                progress: true,
+            })
+        })
+        else {
             continue;
-        };
-        if role == "user" && !prompt_record(record) {
-            continue;
-        }
-        let Some(text) = transcript_text(&record.payload) else {
-            continue;
-        };
-        let text = if role == "user" {
-            match overview_prompt_text(record, &text) {
-                Some(text) => without_paste_markers(&text),
-                None => continue,
-            }
-        } else {
-            text
         };
         let kind = if role == "user" {
             "request"
-        } else if progress_record(record) {
+        } else if progress {
             "progress"
         } else {
             "reply"
@@ -4331,11 +3911,9 @@ fn overview_messages(records: &[libslop::Record]) -> Vec<OverviewMessage> {
         {
             let message = messages.last_mut().unwrap();
             message.text.push_str(&text);
-            message.source_index = source_index;
             continue;
         }
         messages.push(OverviewMessage {
-            source_index,
             role,
             kind,
             text,
@@ -4405,44 +3983,6 @@ fn brief(text: &str) -> String {
         .find(|(_, character)| character.is_whitespace())
         .map_or(prefix.len(), |(index, _)| index);
     prefix[..end].trim_end().into()
-}
-
-/// The text of a prompt as the person or agent who sent it wrote it, or None
-/// for the user-role records Claude Code adds itself: background-task
-/// notifications, compaction summaries, interruptions, shell-command echoes,
-/// and local slash commands. A slash command with arguments is a real task.
-fn overview_prompt_text(record: &libslop::Record, text: &str) -> Option<String> {
-    let flagged = |key: &str| record.payload.get(key).and_then(Value::as_bool) == Some(true);
-    if flagged("isCompactSummary") || flagged("isVisibleInTranscriptOnly") || internal_text(text) {
-        return None;
-    }
-    let trimmed = text.trim_start();
-    if trimmed.starts_with("<command-name>") || trimmed.starts_with("<command-message>") {
-        let name = tag_text(trimmed, "command-name")?;
-        let args = tag_text(trimmed, "command-args").filter(|args| !args.is_empty())?;
-        return Some(format!("{name} {args}"));
-    }
-    const GENERATED: &[&str] = &[
-        "<task-notification>",
-        "<bash-input>",
-        "<bash-stdout>",
-        "<bash-stderr>",
-        "<local-command-",
-        "<system-reminder>",
-        "<artifact-content-authored-by-others",
-        "<user-prompt-submit-hook>",
-        "Caveat: The messages below were generated",
-        "[Request interrupted by user",
-        "This session is being continued from a previous conversation",
-    ];
-    (!GENERATED.iter().any(|prefix| trimmed.starts_with(prefix))).then(|| text.to_string())
-}
-
-fn tag_text<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
-    let open = format!("<{tag}>");
-    let start = text.find(&open)? + open.len();
-    let end = text[start..].find(&format!("</{tag}>"))? + start;
-    Some(text[start..end].trim())
 }
 
 #[derive(Default)]
@@ -4556,17 +4096,13 @@ fn overview_brief(
         (Some(task), None) => Some(task_label(&task.text)),
         _ => pane.pane_title.clone(),
     };
-    let latest_text = last_user.and_then(|index| {
-        messages[index + 1..]
-            .iter()
-            .rev()
-            .find(|message| message.role == "assistant")
-    });
-    let snapshot = reply_snapshot(records);
-    let complete = snapshot.failure.is_none()
-        && (snapshot.explicit_complete
-            || (latest_text.is_some() && pane.state == libslop::PaneState::Ready));
-    let summary = if let Some(failure) = &snapshot.failure {
+    let latest_text = messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "assistant");
+    let failure = latest_failure(records);
+    let complete = failure.is_none() && pane.state == libslop::PaneState::Ready;
+    let summary = if let Some(failure) = failure {
         let message = failure
             .pointer("/error/message")
             .and_then(Value::as_str)
@@ -4585,7 +4121,7 @@ fn overview_brief(
         request: last_user.map_or(0, |index| text_hash(&messages[index].text)),
         reply: latest_text.map_or(0, |message| text_hash(&message.text)),
         complete,
-        failed: snapshot.failure.is_some(),
+        failed: failure.is_some(),
     }
 }
 
@@ -5175,252 +4711,13 @@ fn recovered_agent(
     record
 }
 
-struct ReplySnapshot {
-    reply: Option<String>,
-    explicit_complete: bool,
-    failure: Option<Value>,
-}
-
-fn reply_event_filters(pane_id: &str) -> Vec<libslop::EventFilter> {
-    vec![
-        libslop::EventFilter {
-            source: Some("transcript".into()),
-            pane_id: Some(pane_id.into()),
-            ..Default::default()
-        },
-        libslop::EventFilter {
-            source: Some("slopd".into()),
-            event_type: Some("DetailedStateChange".into()),
-            pane_id: Some(pane_id.into()),
-            ..Default::default()
-        },
-        libslop::EventFilter {
-            source: Some("slopd".into()),
-            event_type: Some("PaneDestroyed".into()),
-            pane_id: Some(pane_id.into()),
-            ..Default::default()
-        },
-        libslop::EventFilter {
-            source: Some("hook".into()),
-            event_type: Some("StopFailure".into()),
-            pane_id: Some(pane_id.into()),
-            ..Default::default()
-        },
-    ]
-}
-
-fn reply_snapshot(records: &[libslop::Record]) -> ReplySnapshot {
-    let last_user = records.iter().rposition(|record| {
-        conversation_role(record) == Some("user")
-            && transcript_text(&record.payload).is_some_and(|text| !internal_text(&text))
-    });
-    let Some(last_user) = last_user else {
-        return ReplySnapshot {
-            reply: None,
-            explicit_complete: false,
-            failure: None,
-        };
-    };
-    reply_snapshot_from(records, last_user)
-}
-
-/// The reply to `prompt`, searched for in records that all follow the point
-/// where it was sent.
-fn request_reply_snapshot(records: &[libslop::Record], prompt: &str) -> ReplySnapshot {
-    let matching_user = records.iter().position(|record| {
-        prompt_record(record)
-            && transcript_text(&record.payload).is_some_and(|text| same_prompt(&text, prompt))
-    });
-    let Some(matching_user) = matching_user else {
-        return ReplySnapshot {
-            reply: None,
-            explicit_complete: false,
-            failure: None,
-        };
-    };
-    reply_snapshot_from(records, matching_user)
-}
-
-fn reply_snapshot_from(records: &[libslop::Record], user_index: usize) -> ReplySnapshot {
-    let mut reply = None;
-    let mut chunks = String::new();
-    let mut explicit_complete = false;
-    let mut failure = None;
-    for record in records.iter().skip(user_index + 1) {
-        if record.event_type == "turn_failed" {
-            failure = Some(record.payload.clone());
-            explicit_complete = false;
-            continue;
-        }
-        if record.event_type == "turn_completed" {
-            failure = None;
-            explicit_complete = true;
-            break;
-        }
-        if prompt_record(record) {
-            let retry_continuation = failure.is_some()
-                && transcript_text(&record.payload)
-                    .is_some_and(|text| text.trim().eq_ignore_ascii_case("continue"));
-            if retry_continuation {
-                failure = None;
-                explicit_complete = false;
-                continue;
-            }
-            if reply.is_some() || failure.is_some() {
-                break;
-            }
-        }
-        if conversation_role(record) != Some("assistant") || progress_record(record) {
-            continue;
-        }
-        let Some(text) = transcript_text(&record.payload) else {
-            continue;
-        };
-        if record.event_type == "agent_message_chunk" {
-            chunks.push_str(&text);
-            reply = Some(chunks.clone());
-        } else {
-            reply = Some(text);
-        }
-        if record.payload.get("phase").and_then(Value::as_str) == Some("final_answer") {
-            failure = None;
-            explicit_complete = true;
-            break;
-        }
-    }
-    ReplySnapshot {
-        reply,
-        explicit_complete,
-        failure,
-    }
-}
-
-fn failure_retry_scheduled(payload: &Value) -> Option<bool> {
-    payload.get("retry_scheduled").and_then(Value::as_bool)
-}
-
-fn failure_retryable(payload: &Value) -> bool {
-    payload
-        .get("retryable")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-}
-
-fn reply_failure_message(payload: &Value) -> String {
-    let code = payload
-        .get("error_code")
-        .and_then(Value::as_str)
-        .unwrap_or("turn_failed");
-    let message = payload
-        .pointer("/error/message")
-        .or_else(|| payload.get("error"))
-        .and_then(Value::as_str)
-        .filter(|message| !message.is_empty())
-        .unwrap_or("the underlying agent turn failed");
-    format!("underlying agent turn failed ({code}): {message}")
-}
-
-fn event_starts_retry(record: &libslop::Record) -> bool {
-    if record.source == "slopd" && record.event_type == "DetailedStateChange" {
-        return record
-            .payload
-            .get("detailed_state")
-            .and_then(Value::as_str)
-            .is_some_and(|state| state.starts_with("busy_"));
-    }
-    record.source == "transcript"
-        && conversation_role(record) == Some("user")
-        && transcript_text(&record.payload)
-            .is_some_and(|text| text.trim().eq_ignore_ascii_case("continue"))
-}
-
 fn simple_record(record: &libslop::Record) -> Option<Value> {
-    let role = conversation_role(record)?;
-    if progress_record(record) {
-        return None;
+    let message = message(record)?;
+    let mut item = json!({"cursor": record.cursor, "role": message.role, "text": message.text});
+    if message.progress {
+        item["progress"] = json!(true);
     }
-    let text = transcript_text(&record.payload)?;
-    if role == "user" && internal_text(&text) {
-        return None;
-    }
-    let text = if role == "user" {
-        without_paste_markers(&text)
-    } else {
-        text
-    };
-    Some(json!({ "role": role, "text": text }))
-}
-
-fn conversation_role(record: &libslop::Record) -> Option<&'static str> {
-    match record.event_type.as_str() {
-        "user" | "userMessage" | "user_message_chunk" => Some("user"),
-        "assistant" | "agentMessage" | "agent_message_chunk" => Some("assistant"),
-        "PLANNER_RESPONSE" if agy_tool_calls(&record.payload).is_some() => Some("assistant"),
-        _ => match record.payload.get("role").and_then(Value::as_str) {
-            Some("user") => Some("user"),
-            Some("assistant") => Some("assistant"),
-            _ => None,
-        },
-    }
-}
-
-/// A user-role record that is a prompt: not one of Claude's tool results or
-/// injected meta messages, which share the user role but sit inside a turn.
-fn prompt_record(record: &libslop::Record) -> bool {
-    conversation_role(record) == Some("user")
-        && record.payload.get("toolUseResult").is_none()
-        && record.payload.get("isMeta").and_then(Value::as_bool) != Some(true)
-        && !record
-            .payload
-            .pointer("/message/content")
-            .and_then(Value::as_array)
-            .is_some_and(|blocks| {
-                blocks
-                    .iter()
-                    .any(|block| block.get("type").and_then(Value::as_str) == Some("tool_result"))
-            })
-}
-
-/// Whether a recorded prompt is the one slopd-mcp sent. Claude Code records
-/// a pasted prompt wrapped in `<pasted_content id="…">…</pasted_content id="…">`
-/// and may re-flow whitespace, so compare text with both removed.
-fn same_prompt(recorded: &str, prompt: &str) -> bool {
-    fn normalized(text: &str) -> String {
-        without_paste_markers(text)
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
-    normalized(recorded) == normalized(prompt)
-}
-
-/// A prompt as the user wrote it, without the paste markers Claude Code
-/// records around pasted text, so callers never see or speak them.
-fn without_paste_markers(text: &str) -> String {
-    if !text.contains("pasted_content") {
-        // Leave other text, including streamed chunks, exactly as recorded.
-        return text.to_string();
-    }
-    let mut unwrapped = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = [rest.find("<pasted_content"), rest.find("</pasted_content")]
-        .into_iter()
-        .flatten()
-        .min()
-    {
-        let Some(end) = rest[start..].find('>') else {
-            break;
-        };
-        unwrapped.push_str(&rest[..start]);
-        unwrapped.push(' ');
-        rest = &rest[start + end + 1..];
-    }
-    unwrapped.push_str(rest);
-    unwrapped.trim().to_string()
-}
-
-pub(crate) fn latest_reply_text(records: &[libslop::Record]) -> Option<String> {
-    reply_snapshot(records).reply
+    Some(item)
 }
 
 fn unix_ms() -> u64 {
@@ -5453,118 +4750,12 @@ fn format_rfc3339_utc(unix_ms: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
-fn progress_record(record: &libslop::Record) -> bool {
-    record.payload.get("phase").and_then(Value::as_str) == Some("commentary")
-        || agy_tool_calls(&record.payload).is_some()
-}
-
-/// The tool calls of an agy model step. slopd passes agy's transcript steps
-/// through with their own fields; a `PLANNER_RESPONSE` that calls tools is
-/// work in progress, and any text on it is commentary, not the reply.
-fn agy_tool_calls(payload: &Value) -> Option<&[Value]> {
-    if payload.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
-        return None;
-    }
-    payload
-        .get("tool_calls")?
-        .as_array()
-        .map(Vec::as_slice)
-        .filter(|calls| !calls.is_empty())
-}
-
-/// What an agy model step is doing, in a few words per tool call: agy's own
-/// `toolSummary`, the current step of an `update_steps` plan, else the tool
-/// name and its file, command, query or prompt.
-fn agy_activity(payload: &Value) -> Option<String> {
-    let activities: Vec<String> = agy_tool_calls(payload)?
-        .iter()
-        .filter_map(agy_tool_activity)
-        .collect();
-    (!activities.is_empty()).then(|| activities.join("; "))
-}
-
-fn agy_tool_activity(call: &Value) -> Option<String> {
-    let name = call.get("name")?.as_str()?;
-    let args = call.get("args");
-    let arg = |key: &str| {
-        args.and_then(|args| args.get(key))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-    };
-    if let Some(summary) = arg("toolSummary") {
-        return Some(summary.to_string());
-    }
-    if name == "update_steps"
-        && let Some(steps) = args
-            .and_then(|args| args.get("steps"))
-            .and_then(Value::as_array)
-        && let Some((index, title)) = steps.iter().enumerate().find_map(|(index, step)| {
-            (step.get("status").and_then(Value::as_str) == Some("in_progress"))
-                .then(|| step.get("title").and_then(Value::as_str))
-                .flatten()
-                .map(|title| (index, title))
-        })
-    {
-        return Some(format!("Step {}/{}: {title}", index + 1, steps.len()));
-    }
-    let detail = ["CommandLine", "Path", "query", "Prompt", "Action"]
-        .into_iter()
-        .find_map(arg)
-        .and_then(|detail| detail.lines().next());
-    Some(match detail {
-        Some(detail) => format!("{name} {detail}"),
-        None => name.to_string(),
-    })
-}
-
-fn internal_text(text: &str) -> bool {
-    let text = text.trim_start();
-    text.starts_with("# AGENTS.md instructions")
-        || text.starts_with("<environment_context>")
-        || text.starts_with("<permissions instructions>")
-}
-
 fn compact_record(record: &libslop::Record) -> Value {
     json!({
         "cursor": record.cursor,
         "type": record.event_type,
         "text": transcript_text(&record.payload),
     })
-}
-
-fn transcript_text(payload: &Value) -> Option<String> {
-    [
-        "/text",
-        "/message/content",
-        "/content",
-        "/parts",
-        "/part/text",
-        "/params/update/content/text",
-        "/delta/text",
-    ]
-    .into_iter()
-    .find_map(|path| payload.pointer(path).and_then(text_value))
-    .or_else(|| agy_activity(payload))
-}
-
-fn text_value(value: &Value) -> Option<String> {
-    match value {
-        Value::String(text) if !text.is_empty() => Some(text.clone()),
-        Value::Array(items) => {
-            let text = items
-                .iter()
-                .filter_map(text_value)
-                .collect::<Vec<_>>()
-                .join("\n");
-            (!text.is_empty()).then_some(text)
-        }
-        Value::Object(object) => object
-            .get("text")
-            .and_then(text_value)
-            .or_else(|| object.get("content").and_then(text_value)),
-        _ => None,
-    }
 }
 
 fn pane_filters(arguments: Option<&Map<String, Value>>) -> Result<Vec<(String, String)>, McpError> {
@@ -6125,13 +5316,11 @@ fn actionable_error(
 #[cfg(test)]
 mod tests {
     use super::{
-        OverviewBrief, OverviewSeen, SlopdMcp, TranscriptPages, TranscriptTail,
-        account_for_backend, brief, closed_agent, closed_agent_matches, effort_args,
-        elapsed_phrase, expand_wait_transcripts, failure_retry_scheduled, latest_user_request,
-        overview_brief, overview_pane, parse_backend, preferred_mcp_pane_id, recovered_agent,
-        reply_failure_message, reply_record, reply_snapshot, request_reply_snapshot, same_prompt,
-        select_closed_agent, simple_record, substantial_request, summary_sentence, task_label,
-        transcript_text, valid_pane_id,
+        OverviewBrief, OverviewSeen, SlopdMcp, account_for_backend, brief, closed_agent,
+        closed_agent_matches, effort_args, elapsed_phrase, expand_wait_transcripts,
+        latest_user_request, overview_brief, overview_pane, parse_backend, preferred_mcp_pane_id,
+        recovered_agent, select_closed_agent, simple_record, substantial_request, summary_sentence,
+        task_label, transcript_text, valid_pane_id,
     };
     use serde_json::{Value, json};
     use std::collections::BTreeSet;
@@ -6146,63 +5335,59 @@ mod tests {
         }
     }
 
-    /// The shape Claude Code 2.1.330 writes for a long prompt slopd typed in
-    /// and the tool-using turn that answered it (pane %87, request 4903ab83).
     #[test]
-    fn request_reply_matches_a_pasted_prompt_and_waits_past_tool_results() {
-        let prompt = "Figure out how the pipeline works.\nKeep it short.";
+    fn history_keeps_repeated_prompts_steering_and_assistant_messages_in_order() {
         let records = [
+            transcript(1, "assistant", json!({"text":"Earlier message"})),
+            transcript(2, "user", json!({"text":"again"})),
             transcript(
-                1726,
+                3,
+                "attachment",
+                json!({"attachment":{"type":"queued_command","commandMode":"prompt","prompt":"also lint"}}),
+            ),
+            transcript(
+                4,
                 "user",
-                json!({"type": "user", "message": {"role": "user", "content":
-                "\n\n<pasted_content id=\"32fb\">\nFigure out how the pipeline works.\nKeep it short.\n</pasted_content id=\"32fb\">\n"}}),
+                json!({"isCompactSummary":true,"text":"internal summary"}),
             ),
             transcript(
-                1800,
-                "assistant",
-                json!({"message": {"role": "assistant", "content": [{"type": "thinking", "thinking": "..."}]}}),
-            ),
-            transcript(
-                2000,
-                "assistant",
-                json!({"message": {"role": "assistant", "content": [{"type": "text", "text": "Reading the repo first."}]}}),
-            ),
-            transcript(
-                2100,
-                "assistant",
-                json!({"message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}]}}),
-            ),
-            transcript(
-                2200,
+                5,
                 "user",
-                json!({"type": "user", "toolUseResult": {"stdout": "src"}, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "src"}]}}),
+                json!({"message":{"content":[{"type":"tool_result","content":"tool output"}]}}),
             ),
             transcript(
-                2300,
-                "user",
-                json!({"type": "user", "isMeta": true, "message": {"role": "user", "content": [{"type": "text", "text": "Base directory for this skill"}]}}),
+                6,
+                "attachment",
+                json!({"attachment":{"type":"queued_command","commandMode":"task-notification","prompt":"done"}}),
             ),
-            transcript(
-                2400,
-                "assistant",
-                json!({"message": {"role": "assistant", "content": [{"type": "text", "text": "The picture you described is right."}]}}),
-            ),
-            transcript(
-                2500,
-                "system",
-                json!({"type": "system", "subtype": "stop_hook_summary"}),
-            ),
+            transcript(7, "assistant", json!({"text":"Tests passed"})),
+            transcript(8, "assistant", json!({"text":"Lint passed"})),
+            transcript(9, "user", json!({"steer":true, "text":"again"})),
         ];
-        let snapshot = request_reply_snapshot(&records, prompt);
+        let history = records.iter().filter_map(simple_record).collect::<Vec<_>>();
         assert_eq!(
-            snapshot.reply.as_deref(),
-            Some("The picture you described is right.")
+            history
+                .iter()
+                .map(|m| m["text"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "Earlier message",
+                "again",
+                "also lint",
+                "Tests passed",
+                "Lint passed",
+                "again"
+            ]
         );
-        assert!(snapshot.failure.is_none());
-
-        let other = request_reply_snapshot(&records, "a different prompt");
-        assert!(other.reply.is_none());
+        let pane = ready_pane(None);
+        let overview = overview_pane(&pane, &records, 0, 0, None);
+        assert_eq!(overview["last_request_excerpt"], "again");
+        assert_eq!(overview["latest_reply_excerpt"], "Lint passed");
+        assert!(overview.get("reply_complete").is_none());
+        assert_eq!(
+            overview_brief(&pane, &records, true).summary.as_deref(),
+            Some("Lint passed")
+        );
     }
 
     #[test]
@@ -6220,282 +5405,6 @@ mod tests {
             simple_record(&records[0]).unwrap()["text"],
             "Check the picture."
         );
-    }
-
-    #[test]
-    fn same_prompt_ignores_paste_markers_and_whitespace_only() {
-        assert!(same_prompt(
-            "<pasted_content id=\"a1\">\nfix  the\nbug\n</pasted_content id=\"a1\">",
-            "fix the bug"
-        ));
-        assert!(same_prompt(
-            "please <pasted_content id=\"b\">fix it</pasted_content id=\"b\">",
-            "please fix it"
-        ));
-        assert!(!same_prompt("fix the bug now", "fix the bug"));
-    }
-
-    /// A pager over a fixed transcript, newest page first, like ReadTranscript.
-    /// It counts the pages read and how many records they returned.
-    struct Pages(Vec<libslop::Record>, usize, usize);
-
-    impl TranscriptPages for Pages {
-        async fn page(
-            &mut self,
-            _pane_id: &str,
-            before: Option<u64>,
-            limit: u64,
-        ) -> Result<Vec<libslop::Record>, String> {
-            self.1 += 1;
-            self.2 += self
-                .0
-                .iter()
-                .filter(|record| before.is_none_or(|before| record.cursor.unwrap() < before))
-                .count()
-                .min(limit as usize);
-            let older = self
-                .0
-                .iter()
-                .filter(|record| before.is_none_or(|before| record.cursor.unwrap() < before))
-                .cloned()
-                .collect::<Vec<_>>();
-            let skip = older.len().saturating_sub(limit as usize);
-            Ok(older.into_iter().skip(skip).collect())
-        }
-    }
-
-    /// Pane %86 finished with 614 records after its prompt, which a single
-    /// 500-record read of the newest records no longer reached.
-    #[tokio::test]
-    async fn transcript_tail_keeps_the_prompt_of_a_long_turn() {
-        let prompt = "add model selection";
-        let mut records = vec![
-            transcript(0, "mode", json!({"type": "mode"})),
-            transcript(
-                10,
-                "user",
-                json!({"message": {"role": "user", "content": prompt}}),
-            ),
-        ];
-        for index in 2..614 {
-            records.push(transcript(
-                index * 10,
-                "last-prompt",
-                json!({"type": "last-prompt"}),
-            ));
-        }
-        records.push(transcript(
-            6140,
-            "assistant",
-            json!({"message": {"role": "assistant", "content": "done"}}),
-        ));
-        let mut pages = Pages(records, 0, 0);
-        let mut tail = TranscriptTail::new(Some(0));
-        tail.refresh(&mut pages, "%86").await.unwrap();
-        assert_eq!(
-            request_reply_snapshot(&tail.records, prompt)
-                .reply
-                .as_deref(),
-            Some("done")
-        );
-        // Only the prompt and the reply are held, not the 612 records between.
-        assert_eq!(tail.records.len(), 2);
-
-        // Later refreshes read only what is new, in one small page, even when
-        // the records since the reply are not held.
-        for count in [20, 1] {
-            for _ in 0..count {
-                let cursor = pages.0.last().unwrap().cursor.unwrap() + 10;
-                pages
-                    .0
-                    .push(transcript(cursor, "system", json!({"type": "system"})));
-            }
-            (pages.1, pages.2) = (0, 0);
-            tail.refresh(&mut pages, "%86").await.unwrap();
-            assert_eq!(tail.records.len(), 2);
-        }
-        assert_eq!((pages.1, pages.2), (1, 8));
-
-        // An empty transcript at send time (no cursor) admits every record.
-        let mut tail = TranscriptTail::new(None);
-        tail.refresh(&mut pages, "%86").await.unwrap();
-        assert_eq!(
-            request_reply_snapshot(&tail.records, prompt)
-                .reply
-                .as_deref(),
-            Some("done")
-        );
-        assert_eq!(tail.records.len(), 2);
-    }
-
-    /// Pane %223 took screenshots for hours while 41 requests to it were
-    /// pending, and slopd-mcp held every screenshot once per request until
-    /// earlyoom killed it at 13.6 GB.
-    #[tokio::test]
-    async fn transcript_tail_holds_text_not_tool_output() {
-        let prompt = "play the next game";
-        let screenshot = "A".repeat(1 << 20);
-        let mut records = vec![transcript(
-            10,
-            "user",
-            json!({"type": "user", "message": {"role": "user", "content": prompt}}),
-        )];
-        for step in 0..20u64 {
-            let cursor = 100 + step * 10;
-            records.push(transcript(
-                cursor,
-                "assistant",
-                json!({"message": {"role": "assistant", "content": [{"type": "tool_use", "id": format!("t{step}"), "name": "Read", "input": {}}]}}),
-            ));
-            records.push(transcript(
-                cursor + 5,
-                "user",
-                json!({"type": "user", "toolUseResult": {"file": {"base64": screenshot}}, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": format!("t{step}"), "content": [{"type": "image", "source": {"type": "base64", "data": screenshot}}]}]}}),
-            ));
-        }
-        records.push(transcript(
-            400,
-            "assistant",
-            json!({"message": {"role": "assistant", "content": [{"type": "text", "text": "The game ran."}]}}),
-        ));
-        let mut pages = Pages(records, 0, 0);
-        let mut tail = TranscriptTail::new(Some(0));
-        tail.refresh(&mut pages, "%223").await.unwrap();
-        let held = tail
-            .records
-            .iter()
-            .map(|record| record.payload.to_string().len())
-            .sum::<usize>();
-        assert!(held < 1_000, "the tail holds {held} bytes of payload");
-        assert_eq!(
-            request_reply_snapshot(&tail.records, prompt)
-                .reply
-                .as_deref(),
-            Some("The game ran.")
-        );
-    }
-
-    /// `reply_record` drops and trims records without changing any reply.
-    #[test]
-    fn reply_records_keep_the_request_reply() {
-        let message = |event_type: &str, payload: Value| libslop::Record {
-            source: "transcript".into(),
-            event_type: event_type.into(),
-            pane_id: Some("%1".into()),
-            payload,
-            cursor: Some(1),
-        };
-        let failure = json!({
-            "error": {"message": "at capacity"},
-            "error_code": "server_overloaded",
-            "retryable": true,
-            "retry_scheduled": true,
-        });
-        let transcripts = [
-            vec![
-                transcript(
-                    1,
-                    "user",
-                    json!({"type": "user", "message": {"role": "user", "content":
-                    "\n\n<pasted_content id=\"32fb\">\nquestion\n</pasted_content id=\"32fb\">\n"}}),
-                ),
-                transcript(
-                    2,
-                    "assistant",
-                    json!({"message": {"role": "assistant", "content": [{"type": "thinking", "thinking": "..."}]}}),
-                ),
-                transcript(
-                    3,
-                    "assistant",
-                    json!({"message": {"role": "assistant", "content": [{"type": "text", "text": "Reading first."}]}}),
-                ),
-                transcript(
-                    4,
-                    "user",
-                    json!({"type": "user", "toolUseResult": {"stdout": "src"}, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "src"}]}}),
-                ),
-                transcript(
-                    5,
-                    "user",
-                    json!({"type": "user", "isMeta": true, "message": {"role": "user", "content": [{"type": "text", "text": "question"}]}}),
-                ),
-                transcript(
-                    6,
-                    "assistant",
-                    json!({"message": {"role": "assistant", "content": [{"type": "text", "text": "answer"}]}}),
-                ),
-                transcript(
-                    7,
-                    "user",
-                    json!({"type": "user", "message": {"role": "user", "content": "next question"}}),
-                ),
-                transcript(
-                    8,
-                    "assistant",
-                    json!({"message": {"role": "assistant", "content": "next answer"}}),
-                ),
-            ],
-            vec![
-                message("userMessage", json!({ "text": "question" })),
-                message(
-                    "agentMessage",
-                    json!({ "text": "working", "phase": "commentary" }),
-                ),
-                message("turn_failed", failure.clone()),
-                message("userMessage", json!({ "text": "continue" })),
-                message(
-                    "agentMessage",
-                    json!({ "text": "answer", "phase": "final_answer" }),
-                ),
-            ],
-            vec![
-                message("userMessage", json!({ "text": "question" })),
-                message("turn_failed", failure),
-            ],
-            vec![
-                message(
-                    "user_message_chunk",
-                    json!({ "params": { "update": { "content": { "text": "question" } } } }),
-                ),
-                message(
-                    "agent_message_chunk",
-                    json!({ "params": { "update": { "content": { "text": "an" } } } }),
-                ),
-                message(
-                    "agent_message_chunk",
-                    json!({ "params": { "update": { "content": { "text": "swer" } } } }),
-                ),
-                message("turn_completed", json!({})),
-            ],
-            vec![
-                message(
-                    "message",
-                    json!({ "role": "user", "parts": [{ "text": "question" }] }),
-                ),
-                message(
-                    "message",
-                    json!({ "role": "assistant", "parts": [{ "text": "answer" }] }),
-                ),
-            ],
-        ];
-        for records in transcripts {
-            let kept = records
-                .iter()
-                .cloned()
-                .filter_map(reply_record)
-                .collect::<Vec<_>>();
-            assert!(kept.len() <= records.len());
-            for prompt in ["question", "next question", "continue", "missing"] {
-                let full = request_reply_snapshot(&records, prompt);
-                let trimmed = request_reply_snapshot(&kept, prompt);
-                assert_eq!(full.reply, trimmed.reply, "{prompt}");
-                assert_eq!(
-                    full.explicit_complete, trimmed.explicit_complete,
-                    "{prompt}"
-                );
-                assert_eq!(full.failure, trimmed.failure, "{prompt}");
-            }
-        }
     }
 
     #[test]
@@ -6746,6 +5655,11 @@ mod tests {
         pane.backend = libslop::Backend::Agy;
         pane.account = "agy".into();
 
+        assert!(simple_record(&records[1]).is_none());
+        assert_eq!(
+            simple_record(&records[3]).unwrap()["text"],
+            "Found it: the app crashed."
+        );
         let overview = overview_pane(&pane, &records, 0, 5, None);
         assert_eq!(overview["last_request_excerpt"], "Fix the call");
         assert_eq!(
@@ -6775,14 +5689,7 @@ mod tests {
         ));
         let overview = overview_pane(&ready_pane(None), &records, 0, 0, None);
         assert_eq!(overview["latest_reply_excerpt"], "Fixed.");
-        assert_eq!(overview["reply_complete"], true);
         assert_eq!(overview["latest_tool_name"], "run_command");
-
-        // agy's Stop error arrives as a plain string on StopFailure.
-        assert_eq!(
-            reply_failure_message(&json!({ "error_code": "error", "error": "quota exhausted" })),
-            "underlying agent turn failed (error): quota exhausted"
-        );
     }
 
     /// The overview pane schema forbids unlisted fields, and clients that
@@ -7098,14 +6005,14 @@ mod tests {
         let handler = SlopdMcp::new("/unused.sock".into());
         let request: rmcp::model::CallToolRequestParams = serde_json::from_value(json!({
             "name": "dispatch_tool",
-            "arguments": {"name": "get_agent_result", "arguments": {"request_id": "literal $(text)"}},
+            "arguments": {"name": "get_delivery_status", "arguments": {"request_id": "literal $(text)"}},
             "_meta": {"progressToken": "progress-1", "example.com/approval": {"ticket": "approved-context"}},
             "requestState": "opaque-state",
             "inputResponses": {}
         }))
         .unwrap();
         let mut expected = serde_json::to_value(&request).unwrap();
-        expected["name"] = json!("get_agent_result");
+        expected["name"] = json!("get_delivery_status");
         expected["arguments"] = expected["arguments"]["arguments"].clone();
         assert_eq!(
             serde_json::to_value(handler.forwarded_tool_request(request).unwrap()).unwrap(),
@@ -7206,140 +6113,31 @@ mod tests {
             ))
             .is_none()
         );
-        assert!(
+        assert_eq!(
             simple_record(&record(
                 "agentMessage",
                 json!({ "text": "working", "phase": "commentary" }),
             ))
-            .is_none()
+            .unwrap()["progress"],
+            true
         );
         assert_eq!(
             simple_record(&record(
                 "agentMessage",
                 json!({ "text": "done", "phase": "final_answer" }),
             )),
-            Some(json!({ "role": "assistant", "text": "done" }))
+            Some(json!({ "cursor": 1, "role": "assistant", "text": "done" }))
         );
         assert!(simple_record(&record("toolCall", json!({ "name": "exec" }))).is_none());
-    }
-
-    #[test]
-    fn reply_snapshot_ignores_progress_and_joins_grok_chunks() {
-        let record = |event_type: &str, payload: Value| libslop::Record {
-            source: "transcript".into(),
-            event_type: event_type.into(),
-            pane_id: Some("%1".into()),
-            payload,
-            cursor: Some(1),
-        };
-        let codex = reply_snapshot(&[
-            record("userMessage", json!({ "text": "question" })),
-            record(
-                "agentMessage",
-                json!({ "text": "working", "phase": "commentary" }),
-            ),
-            record(
-                "agentMessage",
-                json!({ "text": "answer", "phase": "final_answer" }),
-            ),
-        ]);
-        assert_eq!(codex.reply.as_deref(), Some("answer"));
-        assert!(codex.explicit_complete);
-        assert!(codex.failure.is_none());
-
-        let grok = reply_snapshot(&[
-            record(
-                "user_message_chunk",
-                json!({ "params": { "update": { "content": { "text": "question" } } } }),
-            ),
-            record(
-                "agent_message_chunk",
-                json!({ "params": { "update": { "content": { "text": "an" } } } }),
-            ),
-            record(
-                "agent_message_chunk",
-                json!({ "params": { "update": { "content": { "text": "swer" } } } }),
-            ),
-            record("turn_completed", json!({})),
-        ]);
-        assert_eq!(grok.reply.as_deref(), Some("answer"));
-        assert!(grok.explicit_complete);
-        assert!(grok.failure.is_none());
-    }
-
-    #[test]
-    fn reply_snapshot_does_not_complete_failed_commentary_as_an_answer() {
-        let record = |event_type: &str, payload: Value| libslop::Record {
-            source: "transcript".into(),
-            event_type: event_type.into(),
-            pane_id: Some("%1".into()),
-            payload,
-            cursor: Some(1),
-        };
-        let failed = reply_snapshot(&[
-            record("userMessage", json!({ "text": "question" })),
-            record(
-                "agentMessage",
-                json!({ "text": "working", "phase": "commentary" }),
-            ),
-            record(
-                "turn_failed",
-                json!({
-                    "error": {"message": "at capacity"},
-                    "error_code": "server_overloaded",
-                    "retryable": true,
-                    "retry_scheduled": true,
-                }),
-            ),
-        ]);
-        assert!(failed.reply.is_none());
-        assert!(!failed.explicit_complete);
-        assert_eq!(
-            failed.failure.as_ref().and_then(failure_retry_scheduled),
-            Some(true)
+        let parts = record(
+            "assistant",
+            json!({"parts":[
+                {"type":"reasoning","text":"private"},
+                {"type":"text","text":"Visible."},
+                {"type":"tool","text":"internal"}
+            ]}),
         );
-
-        let recovered = reply_snapshot(&[
-            record("userMessage", json!({ "text": "question" })),
-            record(
-                "agentMessage",
-                json!({ "text": "working", "phase": "commentary" }),
-            ),
-            record(
-                "turn_failed",
-                json!({
-                    "error": {"message": "at capacity"},
-                    "error_code": "server_overloaded",
-                    "retryable": true,
-                    "retry_scheduled": true,
-                }),
-            ),
-            record("userMessage", json!({ "text": "continue" })),
-            record(
-                "agentMessage",
-                json!({ "text": "answer", "phase": "final_answer" }),
-            ),
-        ]);
-        assert_eq!(recovered.reply.as_deref(), Some("answer"));
-        assert!(recovered.explicit_complete);
-        assert!(recovered.failure.is_none());
-
-        let terminal = reply_snapshot(&[
-            record("userMessage", json!({ "text": "question" })),
-            record(
-                "turn_failed",
-                json!({
-                    "error": {"message": "usage limit"},
-                    "error_code": "usage_limit_exceeded",
-                    "retryable": false,
-                    "retry_scheduled": false,
-                }),
-            ),
-        ]);
-        assert_eq!(
-            terminal.failure.as_ref().map(reply_failure_message),
-            Some("underlying agent turn failed (usage_limit_exceeded): usage limit".to_string())
-        );
+        assert_eq!(simple_record(&parts).unwrap()["text"], "Visible.");
     }
 
     fn grave(
@@ -7601,7 +6399,7 @@ mod tests {
         let mailbox = Mailbox::default();
         let candidate = |scope: Option<&str>, prompt: &str| {
             let key = agent_selector_key(None, None, scope);
-            let mut entry = mailbox.entry(prompt.into(), key.clone(), format!("{key}:{prompt}"));
+            let mut entry = mailbox.entry(key.clone(), &format!("{key}:{prompt}"));
             entry.tags = scope.map(scope_tag).into_iter().collect();
             Arc::new(entry)
         };

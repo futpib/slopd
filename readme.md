@@ -1671,8 +1671,9 @@ without adding state variants:
 - `retry_scheduled` says whether slopd actually scheduled another attempt, with
   `retry_attempt` and `retry_in_ms` when it did.
 
-ACP and MCP consumers wait across a scheduled retry, and return a terminal
-error instead of treating commentary followed by `ready` as a completed reply.
+ACP keeps the turn open across a scheduled retry and reports a terminal
+failure to the client. MCP agent watches report terminal failures separately
+from prompt delivery. The delivery receipt stays unchanged during retries.
 
 Retry is **edge-triggered** by the backend's failure event, not a periodic
 timer, so a long-running retry does not provoke another submission while it is
@@ -1879,23 +1880,27 @@ Useful adapter-wide launch options include:
 - repeatable `--inherit-env NAME` to copy selected variables from the adapter's
   environment into panes (off by default).
 
-The adapter maps ACP onto slopd as follows:
+The adapter maps ACP operations to slopd.
 
-| ACP | slopd operation |
-|-----|-----------------|
-| `session/new` | `run` with ACP's cwd, selected account/backend, env, and agent args |
-| `session/resume` | reuse the resident pane, revive its graveyard entry, or resume its backend-native session |
-| `session/list` | list the durable sessions reconstructed from live panes and graveyard entries |
-| `session/close` | interrupt an active turn and move the pane to the graveyard while retaining the logical session |
-| `session/delete` | persist a deletion tombstone and remove the logical session |
-| `session/prompt` | subscribe to pane state and transcript, then `send` |
-| `session/update` message/tool chunks | normalized transcript records |
-| prompt completion | the pane's busy-to-ready state transition |
-| `session/cancel` | `interrupt` |
+| # | ACP | slopd operation |
+|---|-----|-----------------|
+| 1 | `session/new` | `run` with ACP's cwd, selected account/backend, env, and agent args |
+| 2 | `session/resume` | Reuse the resident pane, revive its graveyard entry, or resume its backend-native session |
+| 3 | `session/list` | List the durable sessions reconstructed from live panes and graveyard entries |
+| 4 | `session/close` | Interrupt an active turn and move the pane to the graveyard while retaining the logical session |
+| 5 | `session/delete` | Persist a deletion tombstone and remove the logical session |
+| 6 | `session/prompt` | Subscribe to pane state and transcript, then `send` |
+| 7 | `session/update` | Stream normalized message and tool records in order |
+| 8 | Prompt completion | Report the lifecycle outcome, including the stop reason |
+| 9 | `session/cancel` | `interrupt` |
 
-The adapter advertises and implements the vendor-neutral `_session/steering`
-extension. It routes steering text into the existing pane while the original
-ACP turn remains in flight, instead of opening a second session.
+If Codex first reveals a resumed transcript during `SessionStart`, the daemon
+starts the live stream at the existing end of the file. Earlier records remain
+available through transcript reads. Repeated prompts need no special handling.
+
+The vendor-neutral `_session/steering` extension sends text into the existing
+pane while the original ACP turn remains in flight. The adapter reports
+`injected` when slopd confirms submission.
 
 Pass repeatable `slopd-acp --tag TAG` flags to tag every pane the adapter creates
 or recovers. ACP clients can also supply per-session tags on `session/new` and
@@ -2126,16 +2131,19 @@ Tool definitions are compiled in, so the tool list is fixed for the life of
 the process and `tools.listChanged` is not advertised. A rebuilt binary takes
 effect on restart; clients see the new list when they start a new session.
 
-Agents can use `configure_notifications` on either endpoint to choose what to
-watch. Select exactly one scope: a mailbox `request_id`, a nonempty `pane_ids`
-array, or `all_agents: true`. Pane watches also include turns started from the
-CLI or another client. `events` accepts `completed`, `failed`, and `closed`
-(pane exit); request watches support `completed` and `failed`. The default is
-completion and failure for one hour. `duration_seconds` can be 1–86400. Disable
-a watch with `{"watch_id":"...","enabled":false}`; to change filters, disable
-it and create another watch.
+Use `configure_notifications` on either endpoint to watch one of the following.
 
-For example, watch the ends of turns in two existing panes:
+- Supply a `request_id` for delivery events. The default includes `delivered`,
+  `failed`, and `cancelled`.
+- Supply a nonempty `pane_ids` array or `all_agents: true` for agent activity,
+  including turns started by other clients. The default includes `completed`
+  and `failed`. You can also request `awaiting_input` and `closed`.
+
+Watches last one hour by default. Set `duration_seconds` to 1–86400 to change
+that. Disable a watch with `{"watch_id":"...","enabled":false}`. To change
+filters, disable the watch and create a new one.
+
+This example watches the ends of turns in two existing panes.
 
 ```json
 {"pane_ids":["%30","%31"],"events":["completed","failed"],"duration_seconds":3600}
@@ -2159,27 +2167,24 @@ Closed or expired watches publish `active: false` and `closed_reason`, including
 `event_stream_closed` if the daemon connection fails. Reconfigure after that
 failure; the feed does not silently claim complete coverage across reconnects.
 
-Each mailbox request is also the resource `slopd://requests/<request_id>`,
-which can be subscribed to directly for a single terminal result. Scheduled retries
-do not generate terminal failure notifications. A `ready` state alone is not
-treated as success. Request watches close when the request finishes; pane
-watches continue across turns until disabled or expired.
+Subscribe directly to `slopd://requests/<request_id>` for one delivery
+outcome. Request watches close when delivery tracking finishes. Agent watches
+continue until disabled or expired. Scheduled retries do not generate terminal
+failure notifications. An agent event can include a message supplied by the
+backend hook. The server never fills it in from nearby transcript records.
 
-Watches are in memory and disappear when the MCP adapter restarts. Mailbox
-results are saved to `$XDG_STATE_HOME/slopd/mcp-requests.json` (override with
-`--request-state` or `SLOPD_MCP_REQUEST_STATE`). After a restart, a request
-whose prompt was delivered resumes and resolves from the agent's transcript,
-even if the agent finished while the adapter was down. A request whose
-delivery was not yet confirmed is reported as failed rather than left pending.
-At most 100 watches and 100 mailbox results are retained; inactive watches may
-be evicted to admit new watches. Resource access uses the same authorization as
-the tools. Notifications tell the host that data changed: the host decides
-whether to refresh context, start a model turn, or show an alert. Creating a
-watch alone does not guarantee a Grok or ChatGPT alert.
+Watches live in memory and disappear when the MCP adapter restarts. Delivery
+receipts survive in `$XDG_STATE_HOME/slopd/mcp-requests.json` (override with
+`--request-state` or `SLOPD_MCP_REQUEST_STATE`). On restart the adapter keeps
+confirmed deliveries, marks unconfirmed submissions failed and never resends
+a prompt. Upgrading the mailbox discards previously saved replies and replaces
+prompt text with a digest for duplicate detection. The adapter
+retains up to 100 watches and 100 receipts. It may evict inactive watches.
+The host decides how to handle notifications, including whether to show an alert.
 
 The default `/mcp` endpoint exposes `get_work_overview`, `start_new_agent`,
 `fork_agent`, `message_existing_agent`, `interrupt_agent`, `close_agent`,
-`list_closed_agents`, `recover_agent`, `get_agent_result`, `read_agent_reply`,
+`list_closed_agents`, `recover_agent`, `get_delivery_status`, `read_transcript`,
 `configure_notifications`, `switch_tmux_focus`, `save_memory`, `get_memory`,
 `search_memories`, and `delete_memory`.
 
@@ -2219,20 +2224,39 @@ definitions, and `dispatch_tool` calls one of them by exact `name` with a JSON
 `arguments` object, through the same checks and handler as a direct call.
 Neither can be called through `dispatch_tool`.
 
-`get_work_overview` shortens replies to excerpts and sets
-`latest_reply_truncated` when it did. `read_agent_reply` returns the complete
-final reply, either for a mailbox `request_id` or for a `pane_id`'s latest
-turn, in pages of `max_chars` (default 6,000). Call it again with `next_offset`
-until that is `null`; the pages concatenate to the exact text.
+### Delivery and conversation history
 
-`start_new_agent`, `fork_agent`, `message_existing_agent`, and
-`get_agent_result` return only the request's facts: `request_id`, `pane_id`,
-`status` (`pending`, `completed`, or `failed`), `finished`, and `reply` when it
-completed or `error` when it failed. `request_reused: true` marks a repeated
-identical call that returned the earlier request. `get_agent_result` answers
-`{"status":"not_found"}` when there is no request to report. Results carry no
-per-call guidance; the rules live once in the tool descriptions and the server
-instructions.
+`start_new_agent`, `fork_agent`, `message_existing_agent` and the full
+endpoint's `ask_or_tell_agent` return a delivery receipt or an MCP task.
+Check `get_delivery_status` with the `request_id` to track submission. Omit
+it to check the latest delivery for a `pane_id` or the latest overall.
+
+Receipts include `request_id`, `resource_uri`, `pane_id` once known, and
+`status` (`pending`, `delivered`, `failed` or `cancelled`). A delivery error
+includes `error`. Both `finished: true` and MCP task completion refer only to
+delivery tracking. The agent may still be working. An identical call within a
+minute can return the earlier receipt with `request_reused: true`. A latest
+delivery lookup with no matching receipt returns `{"status":"not_found"}`.
+
+Use `get_work_overview` for pane state, progress and recent excerpts.
+A newer user message can appear alongside an earlier assistant excerpt.
+Use `read_transcript` on either endpoint for chronological conversation history
+from a pane, including messages sent by other clients. For example, this call
+returns the most recent three assistant messages, oldest first.
+
+```json
+{"pane_id":"%42","role":"assistant","limit":3}
+```
+
+Omit `role` for both sides or use `"user"` for user messages. The limit
+applies after filtering and ranges from 1 to 500 (default 20). Each record
+contains `cursor`, `role`, and `text`. Progress messages carry `progress: true`.
+The result includes `count`, `records` and `next_before`. For older history,
+pass `next_before` as the exclusive `before` cursor until it is null. A bounded
+scan can return an empty filtered page with a continuation cursor.
+
+For diagnostic records including tool activity, use `advanced: true` without a
+role filter (default limit 50). Add `raw: false` for compact diagnostic records.
 
 `switch_tmux_focus` accepts optional `window_id` (`@` followed
 by digits) and `pane_id` (`%` followed by digits); at least one is required and
@@ -2252,40 +2276,32 @@ not attach or switch clients, send input, create sessions, or start agents.
 It is available on both endpoints with mutating, non-destructive, idempotent
 annotations.
 
-The full `/mcp/slopctl` endpoint also exposes the following controls:
+The full `/mcp/slopctl` endpoint adds these controls.
 
-| Tool | Purpose |
-|------|---------|
-| `get_status`, `list_panes` | Inspect daemon state and filtered live panes |
-| `create_pane` | Create an idle pane |
-| `fork_pane`, `kill_pane` | Fork or terminate a managed pane |
-| `send_prompt`, `wait_for_reply`, `interrupt_pane` | Prompt a pane, wait for its completed reply, or interrupt it |
-| `read_transcript` | Read user prompts and completed agent text |
-| `add_tag`, `remove_tag`, `list_tags` | Manage pane tags |
-| `create_backup`, `restore_backup` | Checkpoint or restore lifecycle state |
-| `list_dead_panes`, `revive_pane` | Inspect or resume durable pane deaths |
+| # | Tool | Purpose |
+|---|------|---------|
+| 1 | `get_status`, `list_panes` | Inspect daemon state and filtered live panes |
+| 2 | `create_pane` | Create an idle pane |
+| 3 | `fork_pane`, `kill_pane` | Fork or terminate a managed pane |
+| 4 | `send_prompt`, `interrupt_pane` | Submit a prompt or interrupt a pane |
+| 5 | `add_tag`, `remove_tag`, `list_tags` | Manage pane tags |
+| 6 | `create_backup`, `restore_backup` | Checkpoint or restore lifecycle state |
+| 7 | `list_dead_panes`, `revive_pane` | Inspect or resume durable pane deaths |
 
 Every tool declares an output schema and returns `structuredContent`, plus the
 same JSON serialized in a text content block as the MCP specification
 recommends.
-By default, `read_transcript` returns only `{role, text}` records and omits
-internal context, progress, reasoning, tool activity, backend event names,
-payloads, and cursors. Pass `advanced: true` on a diagnostic call to unlock
-those details for that call only. `collect_events` and `wait_for_event` are not
+`collect_events` and `wait_for_event` are not
 advertised to ordinary models but remain callable with `advanced: true` for
 clients that need full event filters and predicates. `list_panes` and
 `list_dead_panes` remain compact by default. Tool annotations identify
 read-only, destructive, idempotent, and closed-world operations.
 
-`send_prompt` does not wait for the underlying agent to finish. Keep the exact
-`pane_id` returned by `create_pane` or `list_panes`, including its leading `%`;
-invalid forms return the current valid pane IDs and an exact retry. Call
-`wait_for_reply` once with that pane ID; it ignores progress and tool activity
-and returns the completed reply. Do not resend while the pane is working.
-Advanced calls retain bounded event collection and predicate waits for clients
-that need slopctl-level diagnostics. They do not require a different server
-process or restart. Local terminal attachment is not exposed over the remote
-MCP transport.
+`send_prompt` returns the pane IDs that accepted the prompt. Keep the exact
+`pane_id`, including its leading `%` for tmux panes. Follow agent activity
+through lifecycle events and read messages with `read_transcript`.
+Advanced event collection and predicate waits run in the same server process.
+Terminal attachment is available locally through the CLI.
 
 A token is required whenever `--bind` is not loopback (`--token`,
 `--token-file`, or `SLOPD_MCP_TOKEN`). `--allowed-host` adds `Host` header

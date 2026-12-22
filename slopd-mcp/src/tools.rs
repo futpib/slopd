@@ -16,8 +16,8 @@ const SIMPLE_NAMES: &[&str] = &[
     "close_agent",
     "list_closed_agents",
     "recover_agent",
-    "get_agent_result",
-    "read_agent_reply",
+    "get_delivery_status",
+    "read_transcript",
     "configure_notifications",
     "switch_tmux_focus",
     "list_scopes",
@@ -65,14 +65,14 @@ pub fn all() -> Vec<Tool> {
         ),
         tool(
             "configure_notifications",
-            "Get pushed alerts when agents finish, fail, ask for input, or exit. Subscribe or watch for finished turns (completed), terminal failures (failed), permission or question prompts (awaiting_input), or exits (closed), scoped to a request_id, pane_ids, or all_agents. Stop a watch with watch_id and enabled=false.",
+            "Watch prompt delivery by request_id (delivered, failed, cancelled) or agent lifecycle by pane_ids or all_agents (completed, failed, awaiting_input, closed). Agent watches default to completed and failed. Stop a watch with watch_id and enabled=false.",
             json!({
                 "type": "object",
                 "properties": {
                     "request_id": { "type": "string" },
                     "pane_ids": { "type": "array", "items": pane_id_schema(), "minItems": 1, "maxItems": 100, "uniqueItems": true },
                     "all_agents": { "type": "boolean", "default": false },
-                    "events": { "type": "array", "items": { "type": "string", "enum": ["completed", "failed", "awaiting_input", "closed"] }, "minItems": 1, "uniqueItems": true, "default": ["completed", "failed"] },
+                    "events": { "type": "array", "items": { "type": "string", "enum": ["delivered", "cancelled", "completed", "failed", "awaiting_input", "closed"] }, "minItems": 1, "uniqueItems": true },
                     "duration_seconds": { "type": "integer", "minimum": 1, "maximum": 86400, "default": 3600 },
                     "enabled": { "type": "boolean", "default": true },
                     "watch_id": { "type": "string", "description": "The watch to stop, with enabled=false." }
@@ -105,7 +105,7 @@ pub fn all() -> Vec<Tool> {
         ),
         tool(
             "start_new_agent",
-            "Start a new coding agent on a task: launch, spawn, or create a brand-new independent agent or worker VM (account \"vm\") with prompt as its first task. Returns immediately with a pending request_id and subscribable resource (slopd://requests/<id>). Pass parallel=true alongside another pending request; omit backend, account, model, and effort for defaults.",
+            "Start a new coding agent on a task: launch, spawn, or create a brand-new independent agent or worker VM (account \"vm\") with prompt as its first task. Returns immediately with a pending delivery request_id and subscribable resource (slopd://requests/<id>). Pass parallel=true alongside another pending request; omit backend, account, model, and effort for defaults.",
             json!({
                 "type": "object",
                 "properties": {
@@ -114,7 +114,7 @@ pub fn all() -> Vec<Tool> {
                     "model": model_schema(),
                     "effort": effort_schema(),
                     "prompt": { "type": "string", "description": "The new agent's first task." },
-                    "parallel":{ "type": "boolean", "default": false, "description": "Start alongside a pending request instead of being rejected." }
+                    "parallel":{ "type": "boolean", "default": false, "description": "Start another agent while a previous delivery is pending." }
                 },
                 "required": ["prompt"],
                 "additionalProperties": false
@@ -122,7 +122,7 @@ pub fn all() -> Vec<Tool> {
         ),
         tool(
             "fork_agent",
-            "Fork an agent's conversation into a new agent: clone, branch, or duplicate the conversation in pane_id into an independent copy and send it prompt. The source receives nothing; the copy keeps its backend, account, and working directory and returns immediately with a pending request.",
+            "Fork an agent's conversation into a new agent: clone, branch, or duplicate the conversation in pane_id into an independent copy and send it prompt. The source receives nothing; the copy keeps its backend, account, and working directory and returns immediately with a pending delivery request.",
             json!({
                 "type": "object",
                 "properties": {
@@ -239,8 +239,8 @@ pub fn all() -> Vec<Tool> {
             }),
         ),
         tool(
-            "get_agent_result",
-            "Get the current state of work given to an agent immediately without blocking: the request named by request_id, the latest request for pane_id, or the latest request overall. A pending request may have finished since it was returned, so check here when the user asks about progress or results.",
+            "get_delivery_status",
+            "Check prompt delivery by request_id, or the latest delivery for pane_id or overall. Use get_work_overview for agent progress and read_transcript for messages.",
             json!({
                 "type": "object",
                 "properties": {
@@ -251,23 +251,8 @@ pub fn all() -> Vec<Tool> {
             }),
         ),
         tool(
-            "read_agent_reply",
-            "Read an agent's complete final reply, which get_work_overview only excerpts: the reply to request_id, or to pane_id's latest turn. Long replies come in pages: call again with next_offset until it is null. status is completed, in_progress (text is the latest message so far), pending, failed, or no_reply.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "request_id": { "type": "string" },
-                    "pane_id": pane_id_schema(),
-                    "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Character offset: next_offset from the previous page." },
-                    "max_chars": { "type": "integer", "minimum": 1, "maximum": 50000, "default": 6000 }
-                },
-                "anyOf": [{ "required": ["request_id"] }, { "required": ["pane_id"] }],
-                "additionalProperties": false
-            }),
-        ),
-        tool(
             "send_prompt",
-            "Send prompt to panes without waiting for a reply, and return the panes that accepted it. wait_for_reply waits for the reply; ask_or_tell_agent does both in one call.",
+            "Send a prompt to panes and return the panes that accepted it. Use ask_or_tell_agent for asynchronous delivery.",
             json!({
                 "type": "object",
                 "properties": {
@@ -285,26 +270,13 @@ pub fn all() -> Vec<Tool> {
             }),
         ),
         tool(
-            "wait_for_reply",
-            "Wait for the final reply of pane_id's current turn, ignoring progress messages and tool calls.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "pane_id": pane_id_schema(),
-                    "timeout": { "type": "integer", "minimum": 1, "maximum": 300, "default": 120 }
-                },
-                "required": ["pane_id"],
-                "additionalProperties": false
-            }),
-        ),
-        tool(
             "interrupt_pane",
             "Send Ctrl+C, Ctrl+D, and Escape to interrupt a pane.",
             pane_schema(),
         ),
         tool(
             "read_transcript",
-            "Read a pane's conversation text. advanced=true returns the raw diagnostic records instead.",
+            "Read recent conversation messages in chronological order. Filter by role to get just assistant or user messages. Pass next_before as before for older history. Use advanced=true for diagnostic records.",
             transcript_schema(),
         ),
         tool("add_tag", "Add a tag to a pane.", tag_schema()),
@@ -501,7 +473,8 @@ fn tool(name: &'static str, description: &'static str, mut input_schema: Value) 
             | "interrupt_agent"
             | "close_agent"
             | "configure_notifications"
-            | "get_agent_result"
+            | "get_delivery_status"
+            | "read_transcript"
             | "recover_agent"
             | "list_panes"
             | "ask_or_tell_agent"
@@ -551,11 +524,9 @@ fn metadata(name: &str) -> (&'static str, bool, bool, bool) {
         "fork_pane" => ("Fork pane", false, false, false),
         "kill_pane" => ("Kill pane", false, true, true),
         "ask_or_tell_agent" => ("Ask or tell agent", false, false, false),
-        "get_agent_result" => ("Get agent result", true, false, true),
-        "read_agent_reply" => ("Read agent reply", true, false, true),
+        "get_delivery_status" => ("Get delivery status", true, false, true),
         "configure_notifications" => ("Configure agent notifications", false, false, false),
         "send_prompt" => ("Send prompt", false, false, false),
-        "wait_for_reply" => ("Wait for reply", true, false, true),
         "interrupt_pane" => ("Interrupt pane", false, true, false),
         "collect_events" => ("Collect events", true, false, true),
         "wait_for_event" => ("Wait for event", true, false, true),
@@ -695,28 +666,14 @@ fn output_schema(name: &str) -> Value {
             properties["request_reused"] = json!({ "type": "boolean", "description": "Present and true when an identical call within the last minute returned that earlier request instead of sending the prompt again." });
             properties
         }
-        "get_agent_result" => {
+        "get_delivery_status" => {
             let mut properties = mailbox_result_properties();
             properties["status"]["enum"] =
-                json!(["pending", "completed", "failed", "cancelled", "not_found"]);
+                json!(["pending", "delivered", "failed", "cancelled", "not_found"]);
             properties
         }
-        "read_agent_reply" => json!({
-            "request_id": { "type": ["string", "null"] },
-            "pane_id": { "anyOf": [pane_id_schema(), { "type": "null" }] },
-            "status": { "type": "string", "enum": ["completed", "in_progress", "pending", "failed", "cancelled", "no_reply"] },
-            "text": { "type": ["string", "null"], "description": "This page of the reply, verbatim." },
-            "offset": { "type": "integer" },
-            "next_offset": { "type": ["integer", "null"], "description": "Offset of the next page; null on the last page." },
-            "total_chars": { "type": "integer" },
-            "error": { "type": ["string", "null"] }
-        }),
         "send_prompt" => json!({
             "pane_ids": { "type": "array", "items": pane_id_schema() }
-        }),
-        "wait_for_reply" => json!({
-            "pane_id": pane_id_schema(),
-            "reply": { "type": "string", "description": "The final reply, verbatim." }
         }),
         "collect_events" => json!({
             "records": { "type": "array", "items": { "type": "object" } },
@@ -728,7 +685,8 @@ fn output_schema(name: &str) -> Value {
         }),
         "read_transcript" => json!({
             "count": { "type": "integer" },
-            "records": { "type": "array", "items": { "type": "object" } }
+            "records": { "type": "array", "items": { "type": "object" } },
+            "next_before": { "type": ["integer", "null"], "description": "Exclusive cursor for the next older page, or null at the beginning." }
         }),
         "add_tag" | "remove_tag" => json!({
             "pane_id": pane_id_schema(),
@@ -835,16 +793,14 @@ fn memory_entry_schema() -> Value {
     })
 }
 
-/// A mailbox request's result. reply is present only when completed, error
-/// only when failed, and pane_id once a pane was chosen.
+/// Delivery receipt, including the pane once allocated and any delivery error.
 fn mailbox_result_properties() -> Value {
     json!({
         "request_id": { "type": "string" },
         "resource_uri": { "type": "string", "description": "Subscribable MCP resource URI for this request (slopd://requests/<request_id>)." },
         "pane_id": pane_id_schema(),
-        "status": { "type": "string", "enum": ["pending", "completed", "failed", "cancelled"] },
-        "finished": { "type": "boolean" },
-        "reply": { "type": "string", "description": "The agent's final reply, verbatim." },
+        "status": { "type": "string", "enum": ["pending", "delivered", "failed", "cancelled"] },
+        "finished": { "type": "boolean", "description": "True when delivery tracking has ended. Agent execution is independent." },
         "error": { "type": "string" }
     })
 }
@@ -915,12 +871,11 @@ pub(crate) fn overview_pane_schema() -> Value {
             "working_dir": { "type": ["string", "null"] },
             "last_request_excerpt": { "type": ["string", "null"], "description": "The latest user prompt." },
             "task_context_excerpt": { "type": ["string", "null"], "description": "The agent message just before the latest prompt, which short references in it may point to." },
-            "current_activity_excerpt": { "type": ["string", "null"], "description": "The latest progress message since the latest prompt." },
-            "latest_tool_name": { "type": ["string", "null"], "description": "The latest tool used since the latest prompt." },
-            "latest_reply_excerpt": { "type": ["string", "null"] },
-            "latest_reply_truncated": { "type": "boolean", "description": "The excerpt is shortened; read_agent_reply returns the whole reply." },
-            "reply_complete": { "type": "boolean" },
-            "turn_failure": { "type": ["object", "null"], "description": "The backend failure that ended the latest turn (error_code, error.message, retryable, retry_scheduled), or null when it did not fail." },
+            "current_activity_excerpt": { "type": ["string", "null"], "description": "The most recent assistant activity when it is a progress update." },
+            "latest_tool_name": { "type": ["string", "null"], "description": "The latest tool in the recorded history." },
+            "latest_reply_excerpt": { "type": ["string", "null"], "description": "The latest assistant message excluding progress updates. It may predate the latest user message." },
+            "latest_reply_truncated": { "type": "boolean", "description": "Use read_transcript for the full message." },
+            "turn_failure": { "type": ["object", "null"], "description": "Latest recorded failure, including retry information, until another assistant message or turn completion appears." },
             "context_before": { "type": "array", "items": overview_context_schema(), "description": "Messages just before the latest prompt, oldest first." },
             "context_after": { "type": "array", "items": overview_context_schema(), "description": "The newest agent messages after the latest prompt, oldest first." },
             "more_before": { "type": "boolean", "description": "Earlier messages exist beyond context_before." },
@@ -950,8 +905,11 @@ fn transcript_schema() -> Value {
         "type": "object",
         "properties": {
             "pane_id": pane_id_schema(),
-            "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 },
-            "advanced": { "type": "boolean", "default": false, "description": "Return raw diagnostic records." }
+            "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Number of matching messages. Defaults to 20, or 50 in advanced mode." },
+            "role": { "type": "string", "enum": ["assistant", "user"], "description": "Filter conversation messages before applying the limit." },
+            "before": { "type": "integer", "minimum": 0, "description": "Only include records strictly before this cursor." },
+            "advanced": { "type": "boolean", "default": false, "description": "Return diagnostic records. Incompatible with role." },
+            "raw": { "type": "boolean", "description": "With advanced=true, use false for compact records. Defaults to true." }
         },
         "required": ["pane_id"],
         "additionalProperties": false
@@ -1096,7 +1054,7 @@ fn overview_schema() -> Value {
             "account": { "type": "string" },
             "context_before": { "type": "integer", "minimum": 0, "maximum": 100, "default": 0, "description": "Messages to include from just before the latest prompt." },
             "context_after": { "type": "integer", "minimum": 0, "maximum": 100, "default": 0, "description": "Newest agent messages to include from after the latest prompt." },
-            "detail": { "type": "boolean", "description": "Include request and reply excerpts. Defaults to true with pane_id, context_before, or context_after, otherwise false." }
+            "detail": { "type": "boolean", "description": "Include the latest user and assistant excerpts independently. Defaults to true with pane_id, context_before, or context_after, otherwise false." }
         },
         "additionalProperties": false
     })

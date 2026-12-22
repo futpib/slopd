@@ -321,9 +321,8 @@ async fn creation_tools_apply_tags_and_validate_before_launching() {
             "tags must distinguish creation requests"
         );
         let result =
-            wait_for_request_result(&client, addr, None, session.as_deref(), "/mcp/slopctl", id)
-                .await;
-        assert_eq!(result["status"], "completed", "{result}");
+            wait_for_delivery(&client, addr, None, session.as_deref(), "/mcp/slopctl", id).await;
+        assert_eq!(result["status"], "delivered", "{result}");
         previous_request = id.to_string();
         let listed =
             tool_payload(&call(330 + index as u64, "list_panes", json!({"tag":tag})).await);

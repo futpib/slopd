@@ -207,7 +207,7 @@ async fn configured_pane_notifications_cross_retries_and_reach_both_protocols() 
         .as_str()
         .unwrap()
         .to_owned();
-    let other_done = wait_for_request_result(
+    let other_done = wait_for_delivery(
         &client,
         addr,
         None,
@@ -216,7 +216,7 @@ async fn configured_pane_notifications_cross_retries_and_reach_both_protocols() 
         &other_id,
     )
     .await;
-    assert_eq!(other_done["status"], "completed");
+    assert_eq!(other_done["status"], "delivered");
     modern_events.quiet().await;
     legacy_events.quiet().await;
 
@@ -300,7 +300,7 @@ async fn request_resources_and_filtered_watches_handle_completion_before_subscri
     let pending = tool_payload(&result);
     assert_eq!(pending["status"], "pending");
     let request_id = pending["request_id"].as_str().unwrap().to_owned();
-    let result = wait_for_request_result(
+    let result = wait_for_delivery(
         &client,
         addr,
         None,
@@ -309,19 +309,16 @@ async fn request_resources_and_filtered_watches_handle_completion_before_subscri
         &request_id,
     )
     .await;
-    assert_eq!(result["status"], "completed");
+    assert_eq!(result["status"], "delivered");
     let uri = &format!(
         "slopd://requests/{}",
         result["request_id"].as_str().unwrap()
     );
     let mut events = subscribe_modern(&client, addr, uri).await;
     events.updated(uri).await;
-    assert_eq!(
-        read(&client, addr, uri).await["reply"],
-        "mock response: NOTIFICATION_RESULT"
-    );
+    assert_eq!(read(&client, addr, uri).await, result);
     events.quiet().await;
-    for (kinds, count) in [(json!(["failed"]), 0), (json!(["completed"]), 1)] {
+    for (kinds, count) in [(json!(["failed"]), 0), (json!(["delivered"]), 1)] {
         let configured = call_tool(
             &client,
             addr,
@@ -365,7 +362,7 @@ async fn request_resources_and_filtered_watches_handle_completion_before_subscri
 }
 
 #[tokio::test]
-async fn pending_request_notifies_only_after_its_final_reply() {
+async fn request_notifies_on_delivery_while_agent_is_still_busy() {
     let (env, _daemon, _codex_home) =
         spawn_codex_env().expect("tmux is required for notification E2E");
     let addr = start_mcp(env.socket_path(), None).await;
@@ -387,7 +384,10 @@ async fn pending_request_notifies_only_after_its_final_reply() {
     let uri = format!("slopd://requests/{request_id}");
     assert_eq!(result["resource_uri"], uri);
     let mut events = subscribe_modern(&client, addr, &uri).await;
-    events.quiet().await;
+    events.updated(&uri).await;
+    let receipt = read(&client, addr, &uri).await;
+    assert_eq!(receipt["status"], "delivered");
+    assert!(receipt.get("reply").is_none());
     // Wait until the new pane is allocated and busy running `::mock active`.
     let pane_id = wait_for_request_pane(
         &client,
@@ -436,10 +436,16 @@ async fn pending_request_notifies_only_after_its_final_reply() {
         json!({"pane_id":pane_id,"prompt":"NOTIFICATION_ASYNC_FINISH"}),
     )
     .await;
-    events.updated(&uri).await;
-    let value = read(&client, addr, &uri).await;
-    assert_eq!(value["status"], "completed");
-    assert_eq!(value["reply"], "steered: NOTIFICATION_ASYNC_FINISH");
+    wait_for_assistant_text(
+        &client,
+        addr,
+        session.as_deref(),
+        "/mcp/slopctl",
+        &pane_id,
+        "steered: NOTIFICATION_ASYNC_FINISH",
+    )
+    .await;
+    assert_eq!(read(&client, addr, &uri).await, receipt);
     events.quiet().await;
 }
 
@@ -620,11 +626,9 @@ async fn mcp_tasks_extension_and_resource_templates_work_end_to_end() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
-    assert_eq!(
-        completed["result"]["result"]["structuredContent"]["reply"],
-        "mock response: TASK_EXT_CANARY",
-        "{completed}"
-    );
+    let receipt = &completed["result"]["result"]["structuredContent"];
+    assert_eq!(receipt["status"], "delivered", "{completed}");
+    assert!(receipt.get("reply").is_none());
 
     // Start a long-running task and cancel it via tasks/cancel.
     let slow = read_rpc_message(
@@ -701,7 +705,7 @@ async fn permanent_agent_events_resource_streams_enriched_updates() {
         .as_str()
         .unwrap()
         .to_owned();
-    let done = wait_for_request_result(
+    let done = wait_for_delivery(
         &client,
         addr,
         None,
@@ -728,10 +732,6 @@ async fn permanent_agent_events_resource_streams_enriched_updates() {
             .any(|t| t == "slopd-mcp"),
         "{matched}"
     );
-    assert!(
-        matched["reply"]
-            .as_str()
-            .is_some_and(|r| r.contains("LIVE_FEED_CANARY")),
-        "{matched}"
-    );
+    // The mock Stop hook has no message. Do not attach a transcript guess.
+    assert!(matched.get("reply").is_none(), "{matched}");
 }

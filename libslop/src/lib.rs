@@ -1,6 +1,7 @@
 pub mod jsonl;
 mod pools;
 pub mod provider;
+pub mod transcript;
 pub use pools::AccountPoolConfig;
 pub use provider::{
     PROVIDER_PROTOCOL_VERSION, ProviderCapabilities, ProviderConfig, format_provider_pane_id,

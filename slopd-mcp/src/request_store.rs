@@ -1,9 +1,6 @@
 //! Durable copy of the agent-request mailbox.
 //!
-//! The mailbox is what lets `get_agent_result` answer for work started on an
-//! earlier turn or by an earlier MCP session. Keeping it only in memory meant a
-//! slopd-mcp restart (an upgrade, a crash) forgot every request, so clients
-//! were told the request_id was unknown even when the agent finished normally.
+//! Delivery receipts survive a restart without consulting agent transcripts.
 //! The mailbox is small (bounded by `MAILBOX_LIMIT`), so each change rewrites
 //! one JSON snapshot atomically instead of keeping a journal.
 
@@ -13,15 +10,20 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+
+/// Retain the deduplication key across restarts without saving prompt text.
+pub(crate) fn delivery_key(key: &str) -> String {
+    format!("{:x}", Sha256::digest(key.as_bytes()))
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct StoredRequest {
     pub request_id: String,
     #[serde(default)]
     pub pane_id: Option<String>,
-    pub prompt: String,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
@@ -29,19 +31,9 @@ pub(crate) struct StoredRequest {
     #[serde(default)]
     pub dedupe_key: String,
     pub created_at_unix_ms: u64,
-    /// Set once slopd confirmed the prompt was submitted to `pane_id`. Only a
-    /// delivered request can be resumed after a restart; anything else may or
-    /// may not have reached the agent.
-    #[serde(default)]
-    pub delivered: bool,
-    /// Newest transcript cursor that existed before the prompt was sent; the
-    /// reply is searched for strictly after it. None means the transcript was
-    /// empty, so every record is a candidate.
-    #[serde(default)]
-    pub after_cursor: Option<u64>,
+    #[serde(default, rename = "delivered", skip_serializing)]
+    pub legacy_delivered: bool,
     pub status: StoredStatus,
-    #[serde(default)]
-    pub reply: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
 }
@@ -50,7 +42,8 @@ pub(crate) struct StoredRequest {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum StoredStatus {
     Pending,
-    Completed,
+    #[serde(alias = "completed")]
+    Delivered,
     Failed,
     Cancelled,
 }
@@ -87,13 +80,23 @@ impl RequestStore {
             .map_err(|_| std::io::Error::other("request mailbox is already in use"))?;
         let requests = match std::fs::read(&path) {
             Ok(bytes) => {
-                let snapshot: Snapshot = serde_json::from_slice(&bytes).map_err(|error| {
+                let mut snapshot: Snapshot = serde_json::from_slice(&bytes).map_err(|error| {
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         format!("invalid request mailbox {}: {error}", path.display()),
                     )
                 })?;
-                if snapshot.version != VERSION {
+                if snapshot.version == 1 {
+                    // In v1, delivery could be followed by a pending or failed turn.
+                    for request in &mut snapshot.requests {
+                        request.dedupe_key = delivery_key(&request.dedupe_key);
+                        if request.legacy_delivered {
+                            request.status = StoredStatus::Delivered;
+                            request.error = None;
+                            request.legacy_delivered = false;
+                        }
+                    }
+                } else if snapshot.version != VERSION {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         format!(
@@ -150,15 +153,12 @@ mod tests {
         StoredRequest {
             request_id: id.into(),
             pane_id: Some("%7".into()),
-            prompt: "hello".into(),
             tags: vec!["scope-work".into()],
             selector_key: "selector".into(),
             dedupe_key: "dedupe".into(),
             created_at_unix_ms: 1,
-            delivered: true,
-            after_cursor: Some(42),
+            legacy_delivered: false,
             status,
-            reply: (status == StoredStatus::Completed).then(|| "hi".into()),
             error: None,
         }
     }
@@ -171,7 +171,7 @@ mod tests {
         assert!(loaded.is_empty());
         assert!(RequestStore::open(path.clone()).is_err());
         let saved = vec![
-            request("a", StoredStatus::Completed),
+            request("a", StoredStatus::Delivered),
             request("b", StoredStatus::Pending),
         ];
         store.save(saved.clone()).unwrap();
@@ -182,6 +182,40 @@ mod tests {
         drop(store);
         let (_store, loaded) = RequestStore::open(path).unwrap();
         assert_eq!(loaded, saved);
+    }
+
+    #[test]
+    fn legacy_execution_outcomes_do_not_change_confirmed_delivery() {
+        let dir = libsloptest::tempfile::tempdir().unwrap();
+        let path = dir.path().join("requests.json");
+        let requests = ["pending", "completed", "failed"].map(|status| {
+            serde_json::json!({
+                "request_id": status, "status": status, "created_at_unix_ms": 1,
+                "prompt": "old input", "dedupe_key": "prompt=old input", "delivered": true,
+                "reply": "old output", "error": "old error", "after_cursor": 12
+            })
+        });
+        std::fs::write(
+            &path,
+            serde_json::json!({"version":1, "requests":requests}).to_string(),
+        )
+        .unwrap();
+        let (store, loaded) = RequestStore::open(path.clone()).unwrap();
+        assert_eq!(loaded.len(), 3);
+        for entry in &loaded {
+            assert_eq!(entry.status, StoredStatus::Delivered);
+            assert_eq!(entry.error, None);
+            assert_eq!(entry.dedupe_key, delivery_key("prompt=old input"));
+        }
+        store.save(loaded.clone()).unwrap();
+        drop(store);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !saved.contains("old input")
+                && !saved.contains("old output")
+                && !saved.contains("old error")
+        );
+        assert_eq!(RequestStore::open(path).unwrap().1, loaded);
     }
 
     #[test]

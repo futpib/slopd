@@ -59,7 +59,7 @@ struct Cli {
     #[arg(long, env = "SLOPD_MCP_MEMORY_STATE", value_name = "PATH")]
     memory_state: Option<PathBuf>,
 
-    /// Durable agent-request mailbox, so get_agent_result survives restarts.
+    /// Durable agent-request mailbox, so get_delivery_status survives restarts.
     /// Defaults below $XDG_STATE_HOME/slopd.
     #[arg(long, env = "SLOPD_MCP_REQUEST_STATE", value_name = "PATH")]
     request_state: Option<PathBuf>,

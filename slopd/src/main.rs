@@ -6805,6 +6805,19 @@ async fn handle_request(
                 let already_tailing =
                     state.transcript_path.lock().unwrap().as_deref() == Some(transcript_path);
                 if !already_tailing {
+                    // Codex may first reveal a resumed rollout in SessionStart,
+                    // after clients subscribed. Snapshot its end before returning
+                    // from the hook. History remains available via ReadTranscript.
+                    let offset = if hook_backend == libslop::Backend::Codex
+                        && event == "SessionStart"
+                        && bound_session_id.is_some()
+                    {
+                        tokio::fs::metadata(transcript_path)
+                            .await
+                            .map_or(0, |file| file.len())
+                    } else {
+                        0
+                    };
                     debug!(
                         "hook {}: starting transcript tail for pane {} path={}",
                         event, pane, transcript_path
@@ -6829,7 +6842,7 @@ async fn handle_request(
                         pane,
                         &state,
                         transcript_path,
-                        0,
+                        offset,
                     );
                 }
             }
