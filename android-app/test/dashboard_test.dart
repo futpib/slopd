@@ -38,6 +38,30 @@ void main() {
         ),
   );
 
+  testWidgets('a pending launch leaves Start agent available', (tester) async {
+    final fake = await dashboard(tester, [[]]);
+    final first = Completer<CommandResult>();
+    fake.pendingStart = first;
+
+    Future<void> start() async {
+      await tester.tap(
+        find.widgetWithText(FloatingActionButton, 'Start agent'),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Start'));
+      await tester.pumpAndSettle();
+    }
+
+    await start();
+    fake.pendingStart = null;
+    await start();
+    expect(fake.commands.where((args) => args.first == 'run'), hasLength(2));
+    expect(find.text('Ready %2'), findsOneWidget);
+    first.complete(CommandResult('%1', '', 0));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('literal all tag can be selected and cleared', (tester) async {
     await dashboard(tester, [
       ['all'],
@@ -275,7 +299,7 @@ class _DashboardApi implements ControlApi {
 
   final List<List<String>> tags;
   final commands = <List<String>>[];
-  Completer<CommandResult>? diagnostics;
+  Completer<CommandResult>? diagnostics, pendingStart;
 
   @override
   Future<CommandResult> command(
@@ -283,6 +307,11 @@ class _DashboardApi implements ControlApi {
     Duration timeout = const Duration(seconds: 45),
   }) async {
     commands.add(arguments);
+    if (arguments.first == 'run') {
+      return pendingStart != null
+          ? pendingStart!.future
+          : CommandResult('%2', '', 0);
+    }
     if (diagnostics != null && ['status', 'info'].contains(arguments.first)) {
       return diagnostics!.future;
     }

@@ -37,6 +37,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
   ClientInfo? info;
   String error = '', stateFilter = 'all', sort = 'activity';
   String? tagFilter;
+  int pendingLaunches = 0;
   bool loading = false, refreshing = false, active = true, childOpen = false;
   bool refreshingStatus = false, refreshingInfo = false;
   String statusError = '', infoError = '';
@@ -216,33 +217,37 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> runPane() async {
-    final options = await showLaunchDialog(context);
+  Future<void> launchPane({PaneInfo? source}) async {
+    final options = await showLaunchDialog(context, fork: source != null);
     if (options == null || !mounted) return;
     setState(() {
-      loading = true;
+      pendingLaunches++;
       error = '';
     });
     try {
       final result = await widget.api.command(
-        options.runArguments(),
+        source == null
+            ? options.runArguments()
+            : options.forkArguments(source.id),
         timeout: Duration(
           seconds: options.noWait ? 45 : options.readyTimeout + 20,
         ),
       );
       await refresh(quiet: true);
       if (mounted) {
-        final paneId = result.stdout.trim();
+        final action = source != null
+            ? 'Forked'
+            : options.noWait
+            ? 'Created'
+            : 'Ready';
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(options.noWait ? 'Created $paneId' : 'Ready $paneId'),
-          ),
+          SnackBar(content: Text('$action ${result.stdout.trim()}')),
         );
       }
     } catch (exception) {
       if (mounted) setState(() => error = '$exception');
     } finally {
-      if (mounted) setState(() => loading = false);
+      if (mounted) setState(() => pendingLaunches--);
     }
   }
 
@@ -263,30 +268,6 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text('Sent to ${ids.join(', ')}')));
-      }
-    } catch (exception) {
-      if (mounted) setState(() => error = '$exception');
-    } finally {
-      if (mounted) setState(() => loading = false);
-    }
-  }
-
-  Future<void> forkPane(PaneInfo pane) async {
-    final options = await showLaunchDialog(context, fork: true);
-    if (options == null || !mounted) return;
-    setState(() => loading = true);
-    try {
-      final result = await widget.api.command(
-        options.forkArguments(pane.id),
-        timeout: Duration(
-          seconds: options.noWait ? 45 : options.readyTimeout + 20,
-        ),
-      );
-      await refresh(quiet: true);
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Forked ${result.stdout.trim()}')),
-        );
       }
     } catch (exception) {
       if (mounted) setState(() => error = '$exception');
@@ -604,7 +585,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
       },
       trailing: PopupMenuButton<String>(
         onSelected: (value) => switch (value) {
-          'fork' => forkPane(pane),
+          'fork' => launchPane(source: pane),
           'tags' => manageTags(pane),
           'interrupt' => interrupt(pane),
           'kill' => kill(pane),
@@ -697,7 +678,9 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
       floatingActionButton: keyboardOpen
           ? null
           : FloatingActionButton.extended(
-              onPressed: loading || widget.api.disconnected ? null : runPane,
+              onPressed: widget.api.disconnected || widget.api.reconnecting
+                  ? null
+                  : launchPane,
               icon: const Icon(Icons.add),
               label: const Text('Start agent'),
             ),
@@ -879,7 +862,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
                             ),
                           ],
                         ),
-                      if (loading && panes.isEmpty)
+                      if ((loading || pendingLaunches > 0) && panes.isEmpty)
                         const Center(
                           child: Padding(
                             padding: EdgeInsets.all(48),
