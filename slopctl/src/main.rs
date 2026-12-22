@@ -160,7 +160,10 @@ async fn main() {
         // outside slopd, so a hook that cannot reach slopd still answers with a
         // non-blocking JSON object and exits 0 rather than breaking their turns.
         if backend.as_deref() == Some("agy") {
-            println!("{}", agy_hook_response(&event));
+            // A status command's stdout is drawn by agy. Keep it empty.
+            if event != "AgyStatus" {
+                println!("{}", agy_hook_response(&event));
+            }
             let root = std::env::var("ANTIGRAVITY_ROOT_CONVERSATION_ID").ok();
             if let Err(e) = forward_hook(&socket_path, event, root.as_deref()).await {
                 eprintln!("slopctl hook: {}", e);
@@ -272,12 +275,23 @@ async fn forward_hook(
     let mut stdin = String::new();
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut stdin)
         .map_err(|e| format!("failed to read stdin: {}", e))?;
-    let payload: serde_json::Value =
+    let mut payload: serde_json::Value =
         serde_json::from_str(&stdin).map_err(|e| format!("failed to parse payload: {}", e))?;
+    if event == "AgyStatus" {
+        // Status also includes account, usage and workspace metadata. None
+        // of that belongs on the hook socket or in the daemon's debug log.
+        payload = serde_json::json!({
+            "conversation_id": payload["conversation_id"].as_str(),
+            "agent_state": payload["agent_state"].as_str(),
+        });
+    }
     // A second agy launched by run_command reports itself as the JSON root,
     // but its hook still inherits the launching conversation's root in env.
     if let Some(root) = agy_root.map(str::trim).filter(|id| !id.is_empty())
-        && let Some(id) = payload.get("conversationId").and_then(|id| id.as_str())
+        && let Some(id) = payload
+            .get("conversationId")
+            .or_else(|| payload.get("conversation_id"))
+            .and_then(|id| id.as_str())
         && id != root
     {
         return Ok(());

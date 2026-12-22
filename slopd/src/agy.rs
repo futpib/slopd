@@ -6,6 +6,92 @@
 //! names the conversation's `transcript_full.jsonl`, which slopd tails.
 
 use serde_json::{Value, json};
+use std::sync::{Arc, Weak};
+use tokio::sync::oneshot;
+
+/// A model invocation can belong to a conversation that remote control
+/// replaced during startup. Only the interactive client's status callback
+/// knows which conversation is still selected.
+#[derive(Default)]
+pub struct Session {
+    settings_file: Option<tempfile::TempPath>,
+    pending: Option<Pending>,
+    confirmed: Option<String>,
+}
+
+struct Pending {
+    prompt: Weak<String>,
+    invoked: Option<String>,
+    accepted: oneshot::Sender<bool>,
+}
+
+impl Session {
+    pub fn cancel(&mut self) {
+        self.pending = None;
+    }
+
+    pub fn pending_prompt(&self) -> Option<Arc<String>> {
+        self.pending.as_ref()?.prompt.upgrade()
+    }
+
+    /// The sender owns the prompt, so a timeout or cancellation also
+    /// disarms the session rebind check.
+    pub fn begin(&mut self, prompt: &Arc<String>) -> oneshot::Receiver<bool> {
+        let (accepted, receiver) = oneshot::channel();
+        self.pending = Some(Pending {
+            prompt: Arc::downgrade(prompt),
+            invoked: None,
+            accepted,
+        });
+        receiver
+    }
+
+    pub fn pre_invocation(&mut self, payload: &Value) {
+        let Some(id) = hook_field(payload, "session_id", "conversationId") else {
+            return;
+        };
+        if let Some(pending) = &mut self.pending
+            && pending.invoked.is_none()
+            && let Some(prompt) = pending.prompt.upgrade()
+            && payload["lastUserInput"]
+                .as_str()
+                .is_some_and(|text| text.trim() == prompt.trim())
+        {
+            if self.confirmed.as_deref() == Some(id) {
+                let _ = self.pending.take().unwrap().accepted.send(true);
+            } else {
+                pending.invoked = Some(id.to_owned());
+            }
+        }
+    }
+
+    /// Return whether this status can finish startup. For the first prompt
+    /// of a conversation, only a status *after* PreInvocation counts.
+    pub fn status(&mut self, payload: &Value, expected: Option<&str>) -> bool {
+        let (Some(state), Some(id)) = (
+            payload["agent_state"].as_str(),
+            payload["conversation_id"].as_str(),
+        ) else {
+            return false;
+        };
+        // The interactive client has read its session settings.
+        self.settings_file = None;
+        if self.confirmed.as_deref() != Some(id) {
+            self.confirmed = None;
+        }
+        if !matches!(state, "idle" | "working" | "tool_use" | "reviewing") {
+            self.confirmed = None;
+            return false;
+        }
+        if let Some(pending) = self.pending.take_if(|p| p.invoked.is_some()) {
+            let matches = pending.invoked.as_deref() == Some(id);
+            if pending.accepted.send(matches).is_ok() && matches {
+                self.confirmed = pending.invoked;
+            }
+        }
+        state == "idle" && expected.is_none_or(|expected| expected == id)
+    }
+}
 
 /// Map an agy hook into slopd's hook vocabulary. The payload keeps agy's own
 /// fields and gains `session_id` (agy's `conversationId`),
@@ -256,31 +342,46 @@ fn user_request(content: &str) -> String {
 /// saved). Without them agy stops at its folder-trust question or at a
 /// permission prompt, and no hook reports either. A `--settings` JSON object
 /// in `args` keeps its other keys and gets the folder added.
-pub fn launch_args(args: Vec<String>, cwd: &std::path::Path) -> Vec<String> {
-    let mut settings = Value::Object(Default::default());
+pub fn launch_args(
+    args: Vec<String>,
+    cwd: &std::path::Path,
+) -> Result<(Vec<String>, Session), String> {
+    let mut source = None;
     let mut rest = Vec::new();
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let value = match arg.as_str() {
-            "--settings" => args.next(),
+            "--settings" => Some(args.next().ok_or("missing agy --settings value")?),
             other => other.strip_prefix("--settings=").map(str::to_string),
         };
         match value {
-            Some(value) => match serde_json::from_str::<Value>(&value) {
-                Ok(own) if own.is_object() => settings = own,
-                // A settings file stays the caller's, after ours.
-                _ => rest.extend(["--settings".to_string(), value]),
-            },
+            Some(value) => source = Some(value),
             None => rest.push(arg),
         }
     }
+    // agy uses only the last --settings argument. Merge a file just like
+    // inline settings, without moving its contents into argv.
+    let mut from_file = false;
+    let mut settings: Value = match source {
+        None => json!({}),
+        Some(value) if value.trim_start().starts_with('{') => {
+            serde_json::from_str(&value).map_err(|e| format!("invalid agy --settings JSON: {e}"))?
+        }
+        Some(value) => {
+            from_file = true;
+            let file = std::fs::File::open(cwd.join(&value))
+                .map_err(|e| format!("cannot read agy settings {value}: {e}"))?;
+            serde_json::from_reader(std::io::BufReader::new(file))
+                .map_err(|e| format!("invalid agy settings {value}: {e}"))?
+        }
+    };
     let mut folders = vec![cwd.to_string_lossy().into_owned()];
     if let Ok(real) = std::fs::canonicalize(cwd) {
         folders.push(real.to_string_lossy().into_owned());
     }
     let trusted = settings
         .as_object_mut()
-        .expect("settings is an object")
+        .ok_or("agy --settings must contain a JSON object")?
         .entry("trustedWorkspaces")
         .or_insert_with(|| Value::Array(Vec::new()));
     if !trusted.is_array() {
@@ -297,13 +398,43 @@ pub fn launch_args(args: Vec<String>, cwd: &std::path::Path) -> Vec<String> {
             trusted.push(Value::String(folder));
         }
     }
+    // Both commands receive the interactive client's JSON state on stdin.
+    // Preserve an existing status line by using the title callback instead.
+    let saved = std::env::home_dir()
+        .and_then(|home| {
+            std::fs::read_to_string(home.join(".gemini/antigravity-cli/settings.json")).ok()
+        })
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    let command = r#""$SLOPCTL" --socket "$SLOPD_AGY_SOCKET" hook --backend agy AgyStatus"#;
+    if settings.get("statusLine").is_some()
+        || saved
+            .as_ref()
+            .is_some_and(|s| s.get("statusLine").is_some())
+    {
+        settings["title"] = json!({"type":"command","command":command,"enabled":true});
+    } else {
+        settings["statusLine"] =
+            json!({"type":"command","command":command,"enabled":true,"stack_with_default":true});
+    }
+    let mut session = Session::default();
+    let argument = if from_file {
+        let file = tempfile::NamedTempFile::new_in(libslop::runtime_dir())
+            .map_err(|e| format!("cannot create temporary agy settings: {e}"))?;
+        serde_json::to_writer(&file, &settings)
+            .map_err(|e| format!("cannot write temporary agy settings: {e}"))?;
+        let path = file.path().to_string_lossy().into_owned();
+        session.settings_file = Some(file.into_temp_path());
+        path
+    } else {
+        settings.to_string()
+    };
     let mut launch = vec![
         "--dangerously-skip-permissions".to_string(),
         "--settings".to_string(),
-        settings.to_string(),
+        argument,
     ];
     launch.extend(rest);
-    launch
+    Ok((launch, session))
 }
 
 /// The conversation an agy launch resumes: `-r <id>`, `--resume <id>` or
@@ -542,6 +673,63 @@ mod tests {
     }
 
     #[test]
+    fn startup_requires_idle_in_the_requested_conversation() {
+        let mut session = Session::default();
+        for state in ["initializing", "authenticating", "error", "working"] {
+            assert!(!session.status(&json!({"agent_state":state,"conversation_id":"a"}), None));
+        }
+        assert!(!session.status(&json!({"agent_state":"idle"}), None));
+        let fresh = json!({"agent_state":"idle","conversation_id":""});
+        assert!(session.status(&fresh, None));
+        assert!(!session.status(&fresh, Some("a")));
+        let resumed = json!({"agent_state":"idle","conversation_id":"a"});
+        assert!(!session.status(&resumed, Some("b")));
+        assert!(session.status(&resumed, Some("a")));
+    }
+
+    #[test]
+    fn only_a_matching_invocation_and_fresh_status_confirm_the_first_prompt() {
+        let mut session = Session::default();
+        let prompt = Arc::new("hello".to_string());
+        let invocation = json!({"conversationId":"a","lastUserInput":"hello"});
+        let working = json!({"agent_state":"working","conversation_id":"a"});
+        let mut ack = session.begin(&prompt);
+        session.pre_invocation(&json!({"conversationId":"a","lastUserInput":"other"}));
+        session.status(&working, None);
+        session.pre_invocation(&invocation);
+        assert_eq!(ack.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        session.status(&working, None);
+        assert_eq!(ack.try_recv(), Ok(true));
+
+        // Further sends in the same conversation need only PreInvocation.
+        let mut next = session.begin(&prompt);
+        session.pre_invocation(&invocation);
+        assert_eq!(next.try_recv(), Ok(true));
+        let empty = json!({"agent_state":"idle","conversation_id":""});
+        session.status(&empty, None);
+        let mut switched = session.begin(&prompt);
+        session.pre_invocation(&invocation);
+        session.status(&empty, None);
+        assert_eq!(switched.try_recv(), Ok(false));
+
+        let mut interrupted = session.begin(&prompt);
+        session.cancel();
+        assert_eq!(
+            interrupted.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+        let mut cancelled = session.begin(&prompt);
+        drop(prompt);
+        assert!(session.pending_prompt().is_none());
+        session.pre_invocation(&invocation);
+        session.status(&working, None);
+        assert_eq!(
+            cancelled.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
+    }
+
+    #[test]
     fn conversation_id_becomes_the_session_id() {
         let (event, payload) = normalize_hook(
             "SessionStart".into(),
@@ -717,28 +905,55 @@ mod tests {
         let dir = tempfile_dir();
         let cwd = dir.to_string_lossy().into_owned();
         let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let launch = launch_args(args(&["--effort", "low", "-r", "c1"]), &dir);
+        let (launch, _) = launch_args(args(&["--effort", "low", "-r", "c1"]), &dir).unwrap();
         assert_eq!(launch[0], "--dangerously-skip-permissions");
         assert_eq!(launch[1], "--settings");
         let settings: Value = serde_json::from_str(&launch[2]).unwrap();
-        assert_eq!(settings, json!({"trustedWorkspaces": [cwd]}));
+        assert_eq!(settings["trustedWorkspaces"], json!([cwd]));
         assert_eq!(launch[3..], ["--effort", "low", "-r", "c1"]);
 
         // The caller's inline settings keep their keys and gain the folder.
-        let launch = launch_args(
+        let (launch, _) = launch_args(
             args(&["--settings", r#"{"model":"m","trustedWorkspaces":["/a"]}"#]),
             &dir,
-        );
+        )
+        .unwrap();
         let settings: Value = serde_json::from_str(&launch[2]).unwrap();
-        assert_eq!(
-            settings,
-            json!({"model": "m", "trustedWorkspaces": ["/a", cwd]})
-        );
+        assert_eq!(settings["model"], "m");
+        assert_eq!(settings["trustedWorkspaces"], json!(["/a", cwd]));
         assert_eq!(launch.len(), 3);
 
-        // A settings file is passed through after slopd's settings.
-        let launch = launch_args(args(&["--settings=/s.json"]), &dir);
-        assert_eq!(launch[3..], ["--settings", "/s.json"]);
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn file_settings_stay_private_and_preserve_the_custom_status_line() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile_dir();
+        let original = r#"{"statusLine":{"command":"my-status"}}"#;
+        std::fs::write(dir.join("s.json"), original).unwrap();
+        let (args, mut session) = launch_args(vec!["--settings=s.json".into()], &dir).unwrap();
+        assert_eq!(args.len(), 3);
+        let path = std::path::Path::new(&args[2]);
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+        let settings: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(settings["statusLine"]["command"], "my-status");
+        assert!(
+            settings["title"]["command"]
+                .as_str()
+                .unwrap()
+                .contains("AgyStatus")
+        );
+        session.status(
+            &json!({"agent_state":"initializing","conversation_id":""}),
+            None,
+        );
+        assert!(!path.exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("s.json")).unwrap(),
+            original
+        );
+        std::fs::remove_file(dir.join("s.json")).unwrap();
         std::fs::remove_dir(&dir).unwrap();
     }
 

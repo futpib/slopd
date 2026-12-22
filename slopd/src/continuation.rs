@@ -297,7 +297,7 @@ impl PaneMap {
                     debug!("backup: skipping continuation of {id} after startup");
                     return;
                 }
-                let _typing = state.type_mutex.lock().await;
+                let typing = state.type_mutex.lock().await;
                 let binding = state.session_binding_mutex.lock().await;
                 if !panes
                     .get(&id)
@@ -311,7 +311,7 @@ impl PaneMap {
                     return;
                 }
                 drop(binding);
-                if submit_auto_continue(&config, &state, &id, "continue").await {
+                if submit_auto_continue(&config, &state, &id, "continue", typing).await {
                     info!("backup: continued interrupted turn on pane {id}");
                 } else {
                     warn!("backup: continuation was not acknowledged by pane {id}");
@@ -372,7 +372,12 @@ async fn ready_for_continue(
             if Some(*session) != saved.session_id.as_deref() {
                 return false;
             }
-            if raw_terminal(tty) {
+            let ready = if saved.backend == libslop::Backend::Agy {
+                *state.detailed_state.lock().unwrap() == libslop::PaneDetailedState::Ready
+            } else {
+                raw_terminal(tty)
+            };
+            if ready {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;

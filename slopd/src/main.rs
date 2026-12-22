@@ -339,6 +339,7 @@ async fn submit_auto_continue(
     state: &PaneState,
     pane_id: &str,
     prompt: &str,
+    typing: tokio::sync::MutexGuard<'_, ()>,
 ) -> bool {
     let notified = state.prompt_submitted.notified();
     if let Some(oc) = state.opencode() {
@@ -355,9 +356,15 @@ async fn submit_auto_continue(
             .is_ok();
     }
 
+    if let PaneRuntime::Agy(agy) = state.runtime() {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        return submit_agy_input(config, &agy, pane_id, prompt.into(), deadline, typing)
+            .await
+            .is_ok();
+    }
     let settle_before_enter = matches!(
         state.runtime().backend(),
-        libslop::Backend::Codex | libslop::Backend::Grok | libslop::Backend::Agy
+        libslop::Backend::Codex | libslop::Backend::Grok
     );
     let typed = if settle_before_enter {
         matches!(tmux_send_keys(config, pane_id, "C-u").await, Ok(status) if status.success())
@@ -389,6 +396,47 @@ async fn submit_auto_continue(
     tokio::time::timeout(std::time::Duration::from_secs(10), notified)
         .await
         .is_ok()
+}
+
+/// Serialize the keystrokes but leave interrupts and session changes free
+/// to proceed while waiting for the interactive client to confirm delivery.
+async fn submit_agy_input(
+    config: &libslop::SlopdConfig,
+    agy: &AgyState,
+    pane_id: &str,
+    prompt: String,
+    deadline: tokio::time::Instant,
+    typing: tokio::sync::MutexGuard<'_, ()>,
+) -> Result<(), String> {
+    if tokio::time::Instant::now() >= deadline {
+        return Err(format!("timed out waiting to type on pane {pane_id}"));
+    }
+    if agy.session.lock().unwrap().pending_prompt().is_some() {
+        return Err(format!(
+            "another prompt is waiting for confirmation on pane {pane_id}"
+        ));
+    }
+    let check = |result: std::io::Result<std::process::ExitStatus>| match result {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("tmux input for pane {pane_id} exited {status}")),
+        Err(e) => Err(e.to_string()),
+    };
+    check(tmux_send_keys(config, pane_id, "C-u").await)?;
+    check(tmux_paste_text(config, pane_id, &prompt).await)?;
+    let prompt = Arc::new(prompt);
+    let accepted = agy.session.lock().unwrap().begin(&prompt);
+    check(tmux_send_keys(config, pane_id, "Enter").await)?;
+    drop(typing);
+    match tokio::time::timeout_at(deadline, accepted).await {
+        Ok(Ok(true)) => Ok(()),
+        Ok(Ok(false)) => {
+            Err("the active Antigravity conversation changed during submission".into())
+        }
+        Ok(Err(_)) => Err(format!("prompt submission cancelled on pane {pane_id}")),
+        Err(_) => Err(format!(
+            "timed out confirming prompt delivery to the active Antigravity conversation on pane {pane_id}"
+        )),
+    }
 }
 
 /// Events that can cause a pane state transition.
@@ -861,7 +909,7 @@ fn schedule_auto_continue(
         // Revalidate after waiting for typing and transcript/hook updates.
         // A manual send, interrupt, session switch, or newer failure can have
         // superseded this attempt while it slept or waited for either lock.
-        let _typing = pane_state.type_mutex.lock().await;
+        let typing = pane_state.type_mutex.lock().await;
         let binding = pane_state.session_binding_mutex.lock().await;
         let should_send = panes.get(&pane_id).is_some_and(|current| {
             Arc::ptr_eq(&current, &pane_state)
@@ -889,7 +937,7 @@ fn schedule_auto_continue(
             .expecting_auto_continue
             .store(true, std::sync::atomic::Ordering::SeqCst);
         drop(binding);
-        if submit_auto_continue(&config, &pane_state, &pane_id, &prompt).await {
+        if submit_auto_continue(&config, &pane_state, &pane_id, &prompt, typing).await {
             debug!("{}: auto-continue submitted to pane {}", reason, pane_id);
         } else {
             pane_state.cancel_retry_if_current(attempt, next_send_instant);
@@ -1099,8 +1147,6 @@ struct PaneState {
     state_update_mutex: Mutex<()>,
     /// Serialises hook binding, transcript records, and caller-supplied Codex identity.
     session_binding_mutex: Mutex<()>,
-    /// Only a live send can confirm a resumed agy's change of conversation.
-    agy_pending_prompt: std::sync::Mutex<std::sync::Weak<String>>,
     /// Notified whenever UserPromptSubmit fires for this pane.
     prompt_submitted: Notify,
     /// Notified whenever SessionStart binds or re-binds a session id.
@@ -1162,7 +1208,6 @@ impl PaneState {
             type_mutex: Mutex::new(()),
             state_update_mutex: Mutex::new(()),
             session_binding_mutex: Mutex::new(()),
-            agy_pending_prompt: Default::default(),
             prompt_submitted: Notify::new(),
             session_bound: Notify::new(),
             session_started: std::sync::atomic::AtomicBool::new(false),
@@ -5266,6 +5311,10 @@ fn pane_environment(
     if backend == libslop::Backend::Agy {
         // A managed TUI starts its own root, even if tmux was launched by agy.
         env.push("ANTIGRAVITY_ROOT_CONVERSATION_ID=".to_string());
+        env.push(format!(
+            "SLOPD_AGY_SOCKET={}",
+            config.control_socket_path().display()
+        ));
     }
     // Forward the profile path to instrumented child binaries in tmux.
     if let Ok(profile_file) = std::env::var("LLVM_PROFILE_FILE") {
@@ -5614,7 +5663,10 @@ fn accepts_session_hook(
     }
     if backend == libslop::Backend::Agy {
         let busy = state.detailed_state.lock().unwrap().to_simple() == libslop::PaneState::Busy;
-        let pending = state.agy_pending_prompt.lock().unwrap().upgrade();
+        let pending = match state.runtime() {
+            PaneRuntime::Agy(agy) => agy.session.lock().unwrap().pending_prompt(),
+            _ => None,
+        };
         return agy::accepts_hook(
             bound_session_id,
             event,
@@ -6113,28 +6165,8 @@ async fn restore_panes(
             let _ = tmux_set_pane_option(config, &new_id, &opt, "1").await;
         }
 
-        // agy defers SessionStart until the next prompt. Codex also defers
-        // this hook, but can spend seconds loading account data before its
-        // composer is usable. Its resume watcher sets Ready after that.
-        if resolved.backend == libslop::Backend::Agy {
-            let current = panes
-                .get_or_insert(&new_id)
-                .detailed_state
-                .lock()
-                .unwrap()
-                .clone();
-            if current == libslop::PaneDetailedState::BootingUp {
-                set_pane_detailed_state(
-                    config,
-                    &new_id,
-                    &libslop::PaneDetailedState::Ready,
-                    Some(&current),
-                    event_tx,
-                    panes,
-                )
-                .await;
-            }
-        } else if !resolved.backend.driver_owns_initial_state() {
+        // agy's status callback and Codex's resume watcher signal readiness.
+        if !resolved.backend.driver_owns_initial_state() {
             let current = panes
                 .get_or_insert(&new_id)
                 .detailed_state
@@ -6655,6 +6687,34 @@ async fn handle_request(
             }
 
             let pane_state = panes.get_or_insert(pane);
+            if event == "AgyStatus" {
+                if let PaneRuntime::Agy(agy) = pane_state.runtime() {
+                    // A PreInvocation may still be binding its session in tmux.
+                    // Process the status in the same order as the other hooks.
+                    let _binding = pane_state.session_binding_mutex.lock().await;
+                    let expected = pane_state.identity.lock().unwrap().session_id.clone();
+                    let idle = agy
+                        .session
+                        .lock()
+                        .unwrap()
+                        .status(&payload, expected.as_deref());
+                    if idle
+                        && *pane_state.detailed_state.lock().unwrap()
+                            == libslop::PaneDetailedState::BootingUp
+                    {
+                        set_pane_detailed_state(
+                            config,
+                            pane,
+                            &libslop::PaneDetailedState::Ready,
+                            Some(&libslop::PaneDetailedState::BootingUp),
+                            event_tx,
+                            panes,
+                        )
+                        .await;
+                    }
+                }
+                return libslop::ResponseBody::Hooked;
+            }
             let hook_backend_hint = pane_state.runtime().backend();
             let (event, payload) = if hook_backend_hint == libslop::Backend::Agy {
                 agy::normalize_hook(event, payload)
@@ -6780,7 +6840,8 @@ async fn handle_request(
                     libslop::Backend::Codex => {
                         pane_state.set_runtime(PaneRuntime::Codex(CodexState))
                     }
-                    libslop::Backend::Agy => pane_state.set_runtime(PaneRuntime::Agy(AgyState)),
+                    // Keep the pending submission across the first SessionStart.
+                    libslop::Backend::Agy => {}
                     libslop::Backend::Grok => {
                         // The runtime may already own a reconnecting ACP driver;
                         // SessionStart only marks the visible TUI as the leader's
@@ -6897,11 +6958,11 @@ async fn handle_request(
                     pane_state.cancel_retry();
                 }
             }
-            if hook_backend == libslop::Backend::Agy && event == "PreInvocation" {
-                // agy has no prompt-submit hook; its first model call after a
-                // paste confirms that the composer took the prompt.
+            if event == "PreInvocation"
+                && let PaneRuntime::Agy(agy) = pane_state.runtime()
+            {
+                agy.session.lock().unwrap().pre_invocation(&payload);
                 pane_state.activity.submitted();
-                pane_state.prompt_submitted.notify_waiters();
             }
             if hook_backend == libslop::Backend::Grok && event == "PreCompact" {
                 // Grok client-local slash commands do not emit UserPromptSubmit.
@@ -6967,9 +7028,13 @@ async fn handle_request(
                     .is_some_and(|id| payload["session_id"] == id)
                 && pane_state.activity.in_turn();
 
+            // SessionStart binds agy's identity. Only the interactive
+            // client's idle status can mark the composer ready at startup.
+            let agy_start = event == "SessionStart" && hook_backend == libslop::Backend::Agy;
+
             // Unified state transition via reducer.
             {
-                if !stale_grok_terminal && !compacting_turn {
+                if !stale_grok_terminal && !compacting_turn && !agy_start {
                     let pane_state = panes.get_or_insert(pane);
                     let current = pane_state.detailed_state.lock().unwrap().clone();
                     // Grok's /compact is a turn of its own that ends in Stop,
@@ -7424,9 +7489,13 @@ async fn handle_request(
                 Err(message) => return libslop::ResponseBody::Error { message },
             };
 
+            let spawn_cwd = effective_start_dir
+                .clone()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
             // Prepare backend-specific standalone launch arguments/resources.
             let prepared = match backend_lifecycle(resolved.backend)
                 .prepare_run(PrepareRunContext {
+                    cwd: &spawn_cwd,
                     extra_args: &extra_args,
                 })
                 .await
@@ -7440,9 +7509,6 @@ async fn handle_request(
             // AND slopd must bind its tracking to this id below, skipping the
             // "POST a fresh session" step — otherwise the resumed conversation
             // is stranded on a new empty session. Claude keeps `--resume` as-is.
-            let spawn_cwd = effective_start_dir
-                .clone()
-                .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
             let mut trailing = prepared.trailing_args(extra_args, &spawn_cwd);
             let grok_session_id = match &prepared {
                 PreparedBackendRun::Grok(runtime) if !runtime.session_id.is_empty() => {
@@ -7543,9 +7609,14 @@ async fn handle_request(
                     // wins this ordering, a Codex pane can bind as Claude permanently
                     // because the later backend attachment deliberately does not
                     // replace an already-bound runtime.
-                    panes
-                        .get_or_insert(&pane_id)
-                        .mark_unbound_backend(resolved.backend);
+                    let state = panes.get_or_insert(&pane_id);
+                    if let PreparedBackendRun::Agy(run) = &prepared {
+                        // The first status callback can already be waiting for registration.
+                        state.set_runtime(PaneRuntime::Agy(run.state.clone()));
+                        state.identity.lock().unwrap().session_id = known_session_id.cloned();
+                    } else {
+                        state.mark_unbound_backend(resolved.backend);
+                    }
                     let _ = tmux_set_pane_option(
                         config,
                         &pane_id,
@@ -7875,25 +7946,6 @@ async fn handle_request(
                                 "agy",
                             )
                             .await;
-                            let pane_state = panes.get_or_insert(&pane_id);
-                            if matches!(pane_state.runtime(), PaneRuntime::Unbound(_)) {
-                                pane_state.set_runtime(PaneRuntime::Agy(AgyState));
-                            }
-                            // agy fires SessionStart only when the first prompt
-                            // starts a conversation, so waiting for it would keep
-                            // the pane booting and block every send.
-                            let current = pane_state.detailed_state.lock().unwrap().clone();
-                            if current == libslop::PaneDetailedState::BootingUp {
-                                set_pane_detailed_state(
-                                    config,
-                                    &pane_id,
-                                    &libslop::PaneDetailedState::Ready,
-                                    Some(&current),
-                                    event_tx,
-                                    panes,
-                                )
-                                .await;
-                            }
                         }
                     }
 
@@ -8258,6 +8310,9 @@ async fn handle_request(
             if interrupt {
                 {
                     let _guard = state.type_mutex.lock().await;
+                    if let SendTransport::Agy(agy) = &send_transport {
+                        agy.cancel();
+                    }
                     if let Err(e) = tmux_send_keys(config, &pane_id, "Escape").await {
                         return libslop::ResponseBody::Error {
                             message: e.to_string(),
@@ -8342,6 +8397,13 @@ async fn handle_request(
 
             // Acquire the type-mutex so concurrent sends don't interleave keystrokes.
             let _guard = state.type_mutex.lock().await;
+            if let SendTransport::Agy(agy) = &send_transport {
+                return match submit_agy_input(config, agy, &pane_id, prompt, deadline, _guard).await
+                {
+                    Ok(()) => libslop::ResponseBody::Sent { pane_id },
+                    Err(message) => libslop::ResponseBody::Error { message },
+                };
+            }
 
             // Clear any residual input first with Ctrl-U (a queued draft, a
             // ghosted autocomplete suggestion, or leftover keystrokes) so the
@@ -8382,15 +8444,6 @@ async fn handle_request(
                     // Repeated empty Enters are harmless after acceptance and
                     // cover a briefly busy TUI event loop.
                     if settle_before_enter {
-                        // Dropping the send (including timeout or cancellation) expires
-                        // the weak reference used to match agy's PreInvocation hook.
-                        let _pending =
-                            (state.runtime().backend() == libslop::Backend::Agy).then(|| {
-                                let pending = Arc::new(prompt);
-                                *state.agy_pending_prompt.lock().unwrap() =
-                                    Arc::downgrade(&pending);
-                                pending
-                            });
                         let deadline = tokio::time::Instant::now()
                             + std::time::Duration::from_secs(timeout_secs);
                         let mut backoff = send_initial_backoff();
@@ -8489,7 +8542,11 @@ async fn handle_request(
                 // agy 1.5.20 cancels the turn on Escape without firing Stop, so
                 // nothing else would return the pane to ready. A later hook still
                 // corrects the state if the turn kept running.
-                if state.runtime().backend() == libslop::Backend::Agy {
+                if let PaneRuntime::Agy(agy) = state.runtime() {
+                    agy.cancel();
+                    // Keep a following paste separate from the standalone Escape,
+                    // as in send --interrupt.
+                    tokio::time::sleep(INTERRUPT_SETTLE).await;
                     let current = state.detailed_state.lock().unwrap().clone();
                     if matches!(
                         current,

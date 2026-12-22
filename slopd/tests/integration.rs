@@ -20364,6 +20364,86 @@ fn opencode_subagent_emits_subagent_hooks() {
 }
 
 #[test]
+fn agy_first_prompt_requires_the_active_conversation_even_without_a_transcript() {
+    build_bin("slopd");
+    build_bin("slopctl");
+    build_bin("mock_agy");
+    let mock = cargo_bin("mock_agy");
+    let slopctl = cargo_bin("slopctl");
+    let Some(env) = TestEnv::new_full(None, Some(slopctl.to_str().unwrap()), None) else {
+        return;
+    };
+    let home = env.config_dir.path();
+    assert!(
+        env.tmux
+            .tmux()
+            .args(["set-environment", "-g", "HOME", home.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    env.append_config(&format!(
+        "\n[accounts.agy]\nbackend = \"agy\"\nexecutable = [{mock:?}, \"--remote-control\"]\n"
+    ));
+    let slopd = env.spawn_slopd();
+    let run = |args: &[&str]| {
+        let mut argv = vec![
+            "run",
+            "--account",
+            "agy",
+            "-c",
+            home.to_str().unwrap(),
+            "--ready-timeout",
+            "10",
+            "--",
+        ];
+        argv.extend_from_slice(args);
+        let out = env.slopctl_raw(&argv);
+        assert!(out.status.success(), "agy startup failed: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+
+    // The mock discards all startup keystrokes. No transcript will ever
+    // appear, even after the model accepts this prompt.
+    let started = Instant::now();
+    let pane = run(&[
+        "--mock-slow-remote-control-ms",
+        "1000",
+        "--mock-no-transcript",
+    ]);
+    let ready = started.elapsed();
+    let sent = env.slopctl_raw(&["send", "--timeout", "4", &pane, "first prompt"]);
+    let transcript_exists = home.join(".gemini/antigravity-cli/brain").exists();
+
+    // An unrelated active conversation supersedes the matching invocation.
+    let other = run(&[
+        "--mock-hijack-first-prompt",
+        "--settings",
+        r#"{"statusLine":{"command":"true"}}"#,
+    ]);
+    let orphaned = env.slopctl_raw(&["send", "--timeout", "4", &other, "orphaned prompt"]);
+    kill_slopd(slopd);
+    assert!(
+        ready >= Duration::from_secs(1),
+        "premature ready after {ready:?}, send={sent:?}, orphaned={orphaned:?}"
+    );
+    assert!(
+        sent.status.success(),
+        "send without transcript failed: {sent:?}"
+    );
+    assert!(!transcript_exists);
+    assert!(
+        !orphaned.status.success(),
+        "orphaned prompt reported as sent"
+    );
+    assert!(
+        String::from_utf8_lossy(&orphaned.stderr)
+            .contains("active Antigravity conversation changed"),
+        "{orphaned:?}"
+    );
+}
+
+#[test]
 fn agy_mock_run_send_interrupt_resume_restore_and_unsupported_paths() {
     build_bin("slopd");
     build_bin("slopctl");

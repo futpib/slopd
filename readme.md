@@ -1549,32 +1549,44 @@ Google's terms allow agy accounts in slopd only with an API key or a Google
 Cloud project. A consumer Google sign-in may not be driven by another agent.
 
 Like Claude and Codex panes with their bypass flags, agy panes run unattended.
-slopd launches agy with `--dangerously-skip-permissions` and a session-only
-`--settings` that trusts the pane's folder (`trustedWorkspaces`; agy never
-saves `--settings`), so neither the folder-trust question nor a permission
-prompt appears. A `--settings` JSON object passed after `--` keeps its keys and
-gains the folder.
+slopd launches agy with `--dangerously-skip-permissions` and adds the pane's
+folder to `trustedWorkspaces` for this session. Pass `--settings` after `--`
+as a JSON object or file. For a file, slopd gives agy a private temporary
+copy with the session settings merged in and removes it on the first status
+callback.
+
+Startup requires an agy version that supports the
+[JSON status callback](https://antigravity.google/docs/cli/statusline/).
+slopd sets a silent `statusLine` command alongside the built-in display. If
+you already have a custom status line, slopd uses the `title` command slot
+for this session, overriding any custom title. The command forwards only
+`agent_state` and `conversation_id`. The pane stays `booting_up` until agy
+reports `idle` and, on resume, the requested conversation ID. Relaunch panes
+started before this callback was installed to enable first-send confirmation.
 
 slopd writes one named hook, `slopd`, into `~/.gemini/config/hooks.json`. The
 Antigravity IDE reads the same file. Each hook runs `slopctl hook --backend agy
 <event>`, which prints `{"decision":"allow"}` for `PreToolUse` (agy fails closed
 on `{}` for `PreToolUse`) and `{}` for the other events, and always exits 0.
-slopd takes `conversationId` as the pane's session id, and maps the hooks to
-pane state as follows:
 
-- `SessionStart`: the pane is ready. agy 1.5.20 fires it only when the first
-  prompt starts a conversation, not at launch or on resume, so slopd marks
-  agy panes ready as soon as they start.
-- `PreInvocation` and `PostInvocation`: the pane is busy. The first
-  `PreInvocation` after a send confirms the prompt.
-- `PreToolUse`: the pane is using a tool.
-- `Stop`: `terminationReason` gives `Stop`, `StopFailure` (`ERROR` and the
+- `SessionStart` binds the pane to `conversationId`. agy can defer it until
+  the first prompt.
+- `PreInvocation` and `PostInvocation` mark the pane busy.
+- `PreToolUse` records tool use.
+- On `Stop`, `terminationReason` gives `Stop`, `StopFailure` (`ERROR` and the
   `MAX_*` limits) or `StopCancelled` (`USER_CANCELED`).
 
-Prompts are pasted into the composer and submitted with Enter. Esc
-interrupts; agy 1.5.20 fires no `Stop` for it, so `slopctl interrupt` marks the
-pane ready itself. An Esc typed directly in the pane leaves it busy until the
-next hook.
+slopd pastes the prompt once, presses Enter and waits for a `PreInvocation`
+whose `lastUserInput` matches. For the first send in a conversation, a
+subsequent status callback must also report that conversation as active.
+This catches a startup switch during `--remote-control`. If the IDs differ
+or confirmation times out, `send` returns an error. The original conversation
+may still process the prompt, so slopd does not automatically resend it.
+These checks use neither terminal output nor transcript contents.
+
+Esc interrupts a turn. agy 1.5.20 fires no `Stop` for it, so `slopctl interrupt`
+marks the pane ready itself. An Esc typed directly in the pane leaves it busy
+until the next hook.
 
 To keep a pane on its main conversation, slopd checks `rootConversationId`,
 `parentConversationId` when present, and agy's on-disk subagent registry.

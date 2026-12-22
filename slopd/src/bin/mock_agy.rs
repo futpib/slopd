@@ -119,6 +119,10 @@ impl Agy {
             return;
         };
         let stdout = String::from_utf8_lossy(&output.stdout);
+        if event == "AgyStatus" {
+            assert!(output.status.success() && stdout.is_empty(), "{output:?}");
+            return;
+        }
         let parsed = serde_json::from_str::<Value>(&stdout);
         let Ok(value) = parsed else {
             self.hook_error(
@@ -177,12 +181,11 @@ fn real_home() -> Option<PathBuf> {
     }
 }
 
-/// The launch's arguments, the conversation it resumes, and the folders its
-/// `--settings` trust.
-fn launch_args() -> (Vec<String>, Option<String>, Vec<PathBuf>) {
+/// The launch arguments, resumed conversation and session settings.
+fn launch_args() -> (Vec<String>, Option<String>, Value) {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut resume = None;
-    let mut trusted = Vec::new();
+    let mut settings = Value::Null;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -193,19 +196,13 @@ fn launch_args() -> (Vec<String>, Option<String>, Vec<PathBuf>) {
             "--model" | "--effort" => index += 1,
             "--settings" => {
                 index += 1;
-                let settings: Value = args
-                    .get(index)
-                    .and_then(|value| serde_json::from_str(value).ok())
-                    .unwrap_or_default();
-                trusted = settings["trustedWorkspaces"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(PathBuf::from)
-                    .collect();
+                let value = &args[index];
+                settings = serde_json::from_str(value).unwrap_or_else(|_| {
+                    serde_json::from_slice(&std::fs::read(value).unwrap()).unwrap()
+                });
             }
-            "--mock-run-child-probe" => {}
+            "--mock-run-child-probe" | "--mock-hijack-first-prompt" | "--mock-no-transcript" => {}
+            "--mock-slow-remote-control-ms" => index += 1,
             option if option.starts_with("--mock-acp=") => {}
             option if option.starts_with("--mock-") => {
                 reject_unknown_mock_option("mock_agy", option)
@@ -214,7 +211,7 @@ fn launch_args() -> (Vec<String>, Option<String>, Vec<PathBuf>) {
         }
         index += 1;
     }
-    (args, resume, trusted)
+    (args, resume, settings)
 }
 
 // Use unbuffered reads throughout the TUI: poll(2) cannot see bytes already
@@ -388,13 +385,15 @@ fn main() {
         run_acp(&raw_args, &home);
         return;
     }
-    let (args, resume, trusted) = launch_args();
+    let (args, resume, settings) = launch_args();
     // Like agy, start a conversation (and fire SessionStart) only at the first
     // prompt; a resumed conversation fires none.
     let mut session_started = resume.is_some();
     let cwd = std::env::current_dir().unwrap();
     // Like agy, ask whether to trust a folder the settings do not trust.
-    let mut untrusted = !trusted.contains(&cwd);
+    let mut untrusted = !settings["trustedWorkspaces"]
+        .as_array()
+        .is_some_and(|folders| folders.contains(&json!(cwd)));
     let conversation = resume.unwrap_or_else(|| format!("mock-agy-{}", uuid::Uuid::new_v4()));
     assert!(
         !home
@@ -457,6 +456,44 @@ fn main() {
     println!("mock agy conversation: {}\r", agy.conversation);
     stdout.flush().unwrap();
 
+    let report = |state: &str, id: &str| {
+        for key in ["statusLine", "title"] {
+            if let Some(command) = settings[key]["command"].as_str()
+                && command.contains("AgyStatus")
+            {
+                agy.run_handler(
+                    key,
+                    "AgyStatus",
+                    command,
+                    &json!({
+                        "agent_state": state, "conversation_id": id,
+                    }),
+                );
+            }
+        }
+    };
+    if let Some(delay) = args
+        .windows(2)
+        .find(|pair| pair[0] == "--mock-slow-remote-control-ms")
+    {
+        report("initializing", "");
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(delay[1].parse().unwrap());
+        while std::time::Instant::now() < deadline {
+            // Remote-control setup discards input pasted before it finishes.
+            let _ = byte_within(10);
+        }
+    }
+    report(
+        "idle",
+        if session_started {
+            &agy.conversation
+        } else {
+            ""
+        },
+    );
+    let mut hijack = args.iter().any(|arg| arg == "--mock-hijack-first-prompt");
+    let no_transcript = args.iter().any(|arg| arg == "--mock-no-transcript");
     let mut line = Vec::new();
     let mut active = false;
     let mut pasting = false;
@@ -510,15 +547,28 @@ fn main() {
                     session_started = true;
                     agy.fire("SessionStart", json!({"lastUserInput": prompt}));
                 }
-                agy.step(
-                    "USER_EXPLICIT",
-                    "USER_INPUT",
-                    &format!("<USER_REQUEST>\n{prompt}\n</USER_REQUEST>"),
-                );
+                if !no_transcript {
+                    agy.step(
+                        "USER_EXPLICIT",
+                        "USER_INPUT",
+                        &format!("<USER_REQUEST>\n{prompt}\n</USER_REQUEST>"),
+                    );
+                }
+                if hijack {
+                    report("working", &agy.conversation);
+                }
                 agy.fire(
                     "PreInvocation",
                     json!({"invocationNum": 0, "initialNumSteps": 0, "lastUserInput": prompt}),
                 );
+                if hijack {
+                    // The orphan still fired a matching hook and recorded the
+                    // prompt. Only the interactive client observed the switch.
+                    hijack = false;
+                    report("idle", "other-conversation");
+                } else {
+                    report("working", &agy.conversation);
+                }
                 match command {
                     Some(MockCommand::Active) => active = true,
                     Some(MockCommand::Tool) => {
@@ -552,7 +602,9 @@ fn main() {
                         };
                         print!("{reply}\r\n");
                         let _ = std::io::stdout().flush();
-                        agy.step("MODEL", "PLANNER_RESPONSE", &reply);
+                        if !no_transcript {
+                            agy.step("MODEL", "PLANNER_RESPONSE", &reply);
+                        }
                         agy.fire("PostInvocation", json!({"invocationNum": 0}));
                         agy.stop("NO_TOOL_CALL", "");
                     }

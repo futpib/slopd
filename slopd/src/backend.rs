@@ -39,7 +39,9 @@ pub(super) struct CodexState;
 pub(super) struct ClaudeState;
 
 #[derive(Clone, Default)]
-pub(super) struct AgyState;
+pub(super) struct AgyState {
+    pub(super) session: Arc<std::sync::Mutex<agy::Session>>,
+}
 
 #[derive(Clone)]
 pub(super) struct GrokState {
@@ -123,6 +125,7 @@ pub(super) enum SendTransport {
     Tui { settle_before_enter: bool },
     Opencode(OpencodeState),
     Grok(GrokState),
+    Agy(AgyState),
 }
 
 impl BackendRuntime for UnboundState {
@@ -235,14 +238,12 @@ impl BackendRuntime for AgyState {
         libslop::Backend::Agy
     }
 
-    fn cancel(&self) {}
+    fn cancel(&self) {
+        self.session.lock().unwrap().cancel();
+    }
 
-    // Prompts are pasted into agy's composer and submitted with Enter, as for
-    // Codex; the first PreInvocation hook confirms the submission.
     fn send_transport(&self) -> SendTransport {
-        SendTransport::Tui {
-            settle_before_enter: true,
-        }
+        SendTransport::Agy(self.clone())
     }
 
     // None: the daemon interrupts with Escape, agy's in-turn cancel key.
@@ -371,6 +372,8 @@ fn codex_unattended_update_args() -> Vec<String> {
 }
 
 pub(super) struct PreparedAgyRun {
+    pub(super) state: AgyState,
+    args: Vec<String>,
     pub(super) resume_session: Option<String>,
 }
 
@@ -398,7 +401,7 @@ impl PreparedBackendRun {
     ) -> Vec<String> {
         match self {
             Self::Claude => extra_args,
-            Self::Agy(_) => agy::launch_args(extra_args, cwd),
+            Self::Agy(run) => run.args.clone(),
             Self::Opencode { resume_session, .. } => {
                 let mut trailing = strip_resume_flags(extra_args);
                 if let Some(session_id) = resume_session {
@@ -452,6 +455,7 @@ impl PreparedBackendRun {
 }
 
 pub(super) struct PrepareRunContext<'a> {
+    pub(super) cwd: &'a std::path::Path,
     pub(super) extra_args: &'a [String],
 }
 
@@ -1243,7 +1247,12 @@ impl BackendLifecycle for AgyBackend {
         &self,
         context: PrepareRunContext<'_>,
     ) -> Result<PreparedBackendRun, String> {
+        let (args, session) = agy::launch_args(context.extra_args.to_vec(), context.cwd)?;
         Ok(PreparedBackendRun::Agy(PreparedAgyRun {
+            state: AgyState {
+                session: Arc::new(std::sync::Mutex::new(session)),
+            },
+            args,
             resume_session: agy::resume_target(context.extra_args),
         }))
     }
@@ -1290,7 +1299,7 @@ impl BackendLifecycle for AgyBackend {
         context
             .panes
             .get_or_insert(context.pane_id)
-            .set_runtime(PaneRuntime::Agy(AgyState));
+            .set_runtime(PaneRuntime::Agy(AgyState::default()));
         Ok(())
     }
 
@@ -1319,20 +1328,21 @@ impl BackendLifecycle for AgyBackend {
                 .to_string_lossy()
                 .into_owned()
         });
+        let (trailing_args, session) = agy::launch_args(
+            vec!["-r".to_string(), context.session_id.to_string()],
+            std::path::Path::new(&cwd),
+        )?;
         let id = spawn_pane(
             context.config,
             context.session_lock,
             &SpawnSpec {
                 disable_mcp: !context.resolved.mcp,
-                working_dir: Some(cwd.clone()),
+                working_dir: Some(cwd),
                 config_dir: None,
                 backend: libslop::Backend::Agy,
                 executable: context.resolved.executable.clone(),
                 extra_env: context.extra_env.to_vec(),
-                trailing_args: agy::launch_args(
-                    vec!["-r".to_string(), context.session_id.to_string()],
-                    std::path::Path::new(&cwd),
-                ),
+                trailing_args,
             },
         )
         .await
@@ -1352,7 +1362,9 @@ impl BackendLifecycle for AgyBackend {
         context
             .panes
             .get_or_insert(&id)
-            .set_runtime(PaneRuntime::Agy(AgyState));
+            .set_runtime(PaneRuntime::Agy(AgyState {
+                session: Arc::new(std::sync::Mutex::new(session)),
+            }));
         Ok(id)
     }
 }
