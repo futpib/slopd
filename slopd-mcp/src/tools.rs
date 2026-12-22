@@ -105,7 +105,7 @@ pub fn all() -> Vec<Tool> {
         ),
         tool(
             "start_new_agent",
-            "Start a new coding agent on a task: launch, spawn, or create a brand-new independent agent or worker VM (account \"vm\") with prompt as its first task. Returns immediately with a pending delivery request_id and subscribable resource (slopd://requests/<id>). Pass parallel=true alongside another pending request; omit backend, account, model, and effort for defaults.",
+            "Start a new coding agent on a task: launch, spawn, or create a brand-new independent agent or worker VM (account \"vm\") with prompt as its first task. Returns immediately with a pending delivery request_id and subscribable resource (slopd://requests/<id>). Independent starts run concurrently. Omit backend, account, model, and effort for defaults.",
             json!({
                 "type": "object",
                 "properties": {
@@ -113,8 +113,7 @@ pub fn all() -> Vec<Tool> {
                     "account": { "type": "string" },
                     "model": model_schema(),
                     "effort": effort_schema(),
-                    "prompt": { "type": "string", "description": "The new agent's first task." },
-                    "parallel":{ "type": "boolean", "default": false, "description": "Start another agent while a previous delivery is pending." }
+                    "prompt": { "type": "string", "description": "The new agent's first task." }
                 },
                 "required": ["prompt"],
                 "additionalProperties": false

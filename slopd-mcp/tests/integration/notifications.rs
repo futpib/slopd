@@ -639,7 +639,7 @@ async fn mcp_tasks_extension_and_resource_templates_work_end_to_end() {
             "tools/call",
             json!({
                 "name": "start_new_agent",
-                "arguments": { "backend": "codex", "account": "codex", "prompt": "::mock active", "parallel": true }
+                "arguments": { "backend": "codex", "account": "codex", "prompt": "::mock active" }
             }),
             task_caps.clone(),
         )

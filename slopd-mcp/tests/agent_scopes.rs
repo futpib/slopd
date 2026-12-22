@@ -385,7 +385,7 @@ async fn scopes_isolate_callers_filter_tools_and_resources_and_survive_restart()
             Some(&session_all),
             20,
             "start_new_agent",
-            json!({ "tags": ["scope-work"], "prompt": "work task", "parallel": true }),
+            json!({ "tags": ["scope-work"], "prompt": "work task" }),
         )
         .await,
     );
@@ -406,7 +406,7 @@ async fn scopes_isolate_callers_filter_tools_and_resources_and_survive_restart()
             Some(&session_pets),
             21,
             "start_new_agent",
-            json!({ "prompt": "pet task", "parallel": true }),
+            json!({ "prompt": "pet task" }),
         )
         .await,
     );
@@ -422,7 +422,7 @@ async fn scopes_isolate_callers_filter_tools_and_resources_and_survive_restart()
             Some(&session_all),
             22,
             "start_new_agent",
-            json!({ "prompt": "shared task", "parallel": true }),
+            json!({ "prompt": "shared task" }),
         )
         .await,
     );

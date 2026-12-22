@@ -2228,6 +2228,8 @@ Neither can be called through `dispatch_tool`.
 
 `start_new_agent`, `fork_agent`, `message_existing_agent` and the full
 endpoint's `ask_or_tell_agent` return a delivery receipt or an MCP task.
+Independent starts and forks run concurrently, even while an earlier pane is
+still starting. This also applies to `ask_or_tell_agent` with `new_agent=true`.
 Check `get_delivery_status` with the `request_id` to track submission. Omit
 it to check the latest delivery for a `pane_id` or the latest overall.
 

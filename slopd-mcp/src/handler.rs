@@ -116,11 +116,6 @@ enum MailboxState {
     Cancelled,
 }
 
-enum MailboxInsert {
-    Accepted(Arc<MailboxEntry>, bool),
-    Blocked(Arc<MailboxEntry>),
-}
-
 impl Mailbox {
     fn entry(&self, selector_key: String, dedupe_key: &str) -> MailboxEntry {
         MailboxEntry::new(
@@ -165,7 +160,7 @@ impl Mailbox {
             .collect()
     }
 
-    fn insert(&self, entry: Arc<MailboxEntry>, block_on_pending: bool) -> MailboxInsert {
+    fn insert(&self, entry: Arc<MailboxEntry>) -> (Arc<MailboxEntry>, bool) {
         let mut entries = self.entries.lock().unwrap_or_else(|lock| lock.into_inner());
         if let Some(existing) = entries.iter().rev().find(|existing| {
             existing.dedupe_key == entry.dedupe_key
@@ -174,26 +169,14 @@ impl Mailbox {
                     .saturating_sub(existing.created_at_unix_ms)
                     <= MAILBOX_DEDUPE_WINDOW_MS
         }) {
-            return MailboxInsert::Accepted(Arc::clone(existing), true);
-        }
-        let scopes = scopes_for_tags(&entry.tags);
-        if block_on_pending
-            && let Some(existing) = entries.iter().rev().find(|existing| {
-                matches!(existing.state(), MailboxState::Pending)
-                    && (scopes.is_empty()
-                        || scopes
-                            .iter()
-                            .any(|scope| matches_scope(scope, &existing.tags)))
-            })
-        {
-            return MailboxInsert::Blocked(Arc::clone(existing));
+            return (Arc::clone(existing), true);
         }
         while entries.len() >= MAILBOX_LIMIT {
             entries.pop_front();
         }
         entries.push_back(Arc::clone(&entry));
         self.changed.notify_one();
-        MailboxInsert::Accepted(entry, false)
+        (entry, false)
     }
 
     fn get(&self, request_id: &str) -> Option<Arc<MailboxEntry>> {
@@ -539,6 +522,22 @@ impl Drop for ResourceSubscriptions {
     }
 }
 
+/// Only callers trying to find or reopen the same agent need to wait for
+/// each other. Keep the map lock out of the async lookup and startup path.
+#[derive(Default)]
+struct SpawnLocks(Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>);
+
+impl SpawnLocks {
+    async fn lock(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.0.lock().unwrap_or_else(|lock| lock.into_inner());
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+            Arc::clone(locks.entry(key.to_owned()).or_default())
+        };
+        lock.lock_owned().await
+    }
+}
+
 #[derive(Clone)]
 pub struct SlopdMcp {
     socket: PathBuf,
@@ -547,7 +546,8 @@ pub struct SlopdMcp {
     session_scopes: SessionScopes,
     session_scope: Arc<Mutex<Option<String>>>,
     mailbox: Mailbox,
-    spawn_lock: Arc<tokio::sync::Mutex<()>>,
+    automatic_starts: Arc<SpawnLocks>,
+    recoveries: Arc<SpawnLocks>,
     surface: ToolSurface,
     resource_subscriptions: Arc<ResourceSubscriptions>,
     notifications: Notifications,
@@ -566,7 +566,8 @@ impl SlopdMcp {
             session_scopes,
             session_scope,
             mailbox: Mailbox::default(),
-            spawn_lock: Arc::new(tokio::sync::Mutex::new(())),
+            automatic_starts: Arc::default(),
+            recoveries: Arc::default(),
             surface: ToolSurface::Full,
             resource_subscriptions: Arc::default(),
             notifications: Notifications::default(),
@@ -1754,7 +1755,6 @@ impl SlopdMcp {
                 Vec::new(),
             ));
         }
-        let _guard = self.spawn_lock.lock().await;
         let mut client = connect(&self.socket).await?;
         let graves = self.all_graves(&mut client).await?;
         let target = select_closed_agent(&graves, grave_id.as_deref(), pane_id.as_deref())?;
@@ -1778,6 +1778,7 @@ impl SlopdMcp {
                 target.pane.pane_id
             )));
         };
+        let _guard = self.recoveries.lock(session_id).await;
         let result = client.ps().await;
         let panes = self.slopd_result(result).await?;
         if let Some(live) = panes
@@ -1982,8 +1983,7 @@ impl SlopdMcp {
         } else {
             AgentTarget::Automatic
         };
-        self.agent_request(arguments, target, false, supports_tasks)
-            .await
+        self.agent_request(arguments, target, supports_tasks).await
     }
 
     async fn start_new_agent(
@@ -2008,20 +2008,13 @@ impl SlopdMcp {
                 "model",
                 "effort",
                 "prompt",
-                "parallel",
                 "provider_options",
                 "tags",
                 "scope",
             ],
         )?;
-        let block_on_pending = !optional_bool(arguments, "parallel")?.unwrap_or(false);
-        self.agent_request(
-            arguments,
-            AgentTarget::New,
-            block_on_pending,
-            supports_tasks,
-        )
-        .await
+        self.agent_request(arguments, AgentTarget::New, supports_tasks)
+            .await
     }
 
     async fn fork_agent(
@@ -2042,7 +2035,7 @@ impl SlopdMcp {
             ],
         )?;
         self.required_pane_id(arguments, "pane_id").await?;
-        self.agent_request(arguments, AgentTarget::Fork, false, supports_tasks)
+        self.agent_request(arguments, AgentTarget::Fork, supports_tasks)
             .await
     }
 
@@ -2073,7 +2066,7 @@ impl SlopdMcp {
                 "scope",
             ],
         )?;
-        self.agent_request(arguments, AgentTarget::Existing, false, supports_tasks)
+        self.agent_request(arguments, AgentTarget::Existing, supports_tasks)
             .await
     }
 
@@ -2081,7 +2074,6 @@ impl SlopdMcp {
         &self,
         arguments: Option<&Map<String, Value>>,
         target: AgentTarget,
-        block_on_pending: bool,
         supports_tasks: bool,
     ) -> Result<CallToolResponse, McpError> {
         let prompt = required_string(arguments, "prompt")?;
@@ -2164,25 +2156,7 @@ impl SlopdMcp {
         {
             candidate.set_pane_id(pane_id.clone());
         }
-        let candidate_id = candidate.request_id.clone();
-        let (entry, request_reused) = match self.mailbox.insert(candidate, block_on_pending) {
-            MailboxInsert::Accepted(entry, request_reused) => (entry, request_reused),
-            MailboxInsert::Blocked(entry) => {
-                let pane_id = entry.pane_id();
-                let target = pane_id.as_deref().unwrap_or("the current agent");
-                let message = format!(
-                    "Agent {target} already has a pending delivery. Message it with message_existing_agent, or pass parallel=true to start another agent alongside it."
-                );
-                return tool_json_error(json!({
-                    "message": message,
-                    "status": "blocked_pending_agent",
-                    "pane_id": pane_id,
-                    "request_id": entry.request_id,
-                }))
-                .map(CallToolResponse::Complete);
-            }
-        };
-        debug_assert_eq!(request_reused, entry.request_id != candidate_id);
+        let (entry, request_reused) = self.mailbox.insert(candidate);
 
         if !request_reused {
             let handler = self.for_connection();
@@ -2298,7 +2272,6 @@ impl SlopdMcp {
         if matches!(target, AgentTarget::Fork) {
             let source = explicit_pane_id
                 .ok_or_else(|| invalid_argument("fork_agent requires the source pane_id"))?;
-            let _guard = self.spawn_lock.lock().await;
             return self
                 .fork_agent_pane(
                     source,
@@ -2313,7 +2286,6 @@ impl SlopdMcp {
             return Ok((pane_id, false));
         }
         if matches!(target, AgentTarget::New) {
-            let _guard = self.spawn_lock.lock().await;
             return self
                 .create_agent_pane(
                     arguments,
@@ -2356,7 +2328,7 @@ impl SlopdMcp {
                 "no existing agent matched{scope_hint}, so no message was sent and no new agent was created; use get_work_overview to identify an existing pane"
             )));
         }
-        let _guard = self.spawn_lock.lock().await;
+        let _guard = self.automatic_starts.lock(selector_key).await;
         if let Some(pane_id) = self.find_agent_pane(arguments, active_scope).await? {
             return Ok((pane_id, false));
         }
@@ -2393,7 +2365,8 @@ impl SlopdMcp {
         if let Some(pane_id) = self.find_agent_pane(arguments, active_scope).await? {
             return Ok(pane_id);
         }
-        let _guard = self.spawn_lock.lock().await;
+        let selector_key = agent_selector_key(arguments, None, active_scope);
+        let _guard = self.automatic_starts.lock(&selector_key).await;
         if let Some(pane_id) = self.find_agent_pane(arguments, active_scope).await? {
             return Ok(pane_id);
         }
@@ -6389,40 +6362,41 @@ mod tests {
     }
 
     #[test]
-    fn pending_requests_block_only_the_selected_scope_and_dedupe_separately() {
-        use super::{Mailbox, MailboxInsert, agent_selector_key, scope_tag};
+    fn pending_requests_deduplicate_only_matching_prompts_and_scopes() {
+        use super::{Mailbox, agent_selector_key};
         use std::sync::Arc;
         assert_eq!(
             agent_selector_key(None, None, None),
             json!({"pane_id":null,"tag":null,"backend":null,"account":null}).to_string()
         );
         let mailbox = Mailbox::default();
-        let candidate = |scope: Option<&str>, prompt: &str| {
+        let insert = |scope: Option<&str>, prompt: &str| {
             let key = agent_selector_key(None, None, scope);
-            let mut entry = mailbox.entry(key.clone(), &format!("{key}:{prompt}"));
-            entry.tags = scope.map(scope_tag).into_iter().collect();
-            Arc::new(entry)
+            let entry = mailbox.entry(key.clone(), &format!("{key}:{prompt}"));
+            mailbox.insert(Arc::new(entry))
         };
-        assert!(matches!(
-            mailbox.insert(candidate(Some("work"), "first"), true),
-            MailboxInsert::Accepted(_, false)
-        ));
-        assert!(matches!(
-            mailbox.insert(candidate(Some("pets"), "first"), true),
-            MailboxInsert::Accepted(_, false)
-        ));
-        assert!(matches!(
-            mailbox.insert(candidate(Some("work"), "first"), true),
-            MailboxInsert::Accepted(_, true)
-        ));
-        assert!(matches!(
-            mailbox.insert(candidate(Some("work"), "next"), true),
-            MailboxInsert::Blocked(_)
-        ));
-        assert!(matches!(
-            mailbox.insert(candidate(None, "next"), true),
-            MailboxInsert::Blocked(_)
-        ));
+        let (first, reused) = insert(Some("work"), "first");
+        assert!(!reused);
+        assert!(!insert(Some("pets"), "first").1);
+        assert!(!insert(Some("work"), "next").1);
+        assert!(!insert(None, "next").1);
+        let (retry, reused) = insert(Some("work"), "first");
+        assert!(reused);
+        assert!(Arc::ptr_eq(&first, &retry));
+    }
+
+    #[tokio::test]
+    async fn only_matching_spawn_keys_wait_for_each_other() {
+        let locks = super::SpawnLocks::default();
+        let first = locks.lock("a").await;
+        let second = locks.lock("a");
+        tokio::pin!(second);
+        assert!(futures_util::poll!(&mut second).is_pending());
+        let other = locks.lock("b");
+        tokio::pin!(other);
+        assert!(futures_util::poll!(&mut other).is_ready());
+        drop(first);
+        assert!(futures_util::poll!(&mut second).is_ready());
     }
 
     #[tokio::test]

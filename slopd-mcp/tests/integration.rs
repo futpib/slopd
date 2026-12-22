@@ -893,10 +893,8 @@ async fn natural_surface_separates_new_and_existing_agents() {
         .find(|tool| tool["name"] == "start_new_agent")
         .unwrap();
     assert!(
-        start["description"]
-            .as_str()
-            .unwrap()
-            .contains("parallel=true"),
+        start["inputSchema"]["properties"].get("parallel").is_none()
+            && !start["description"].as_str().unwrap().contains("parallel="),
         "{start}"
     );
     let message = listed["result"]["tools"]
@@ -1347,116 +1345,80 @@ async fn claude_agents_take_effort_and_existing_ones_refuse_it() {
 }
 
 #[tokio::test]
-async fn natural_surface_blocks_unconfirmed_parallel_starts() {
-    let Some((env, _daemon, _claude_config)) = spawn_env() else {
+async fn independent_starts_and_forks_run_while_another_agent_is_booting() {
+    build_bin("slopd");
+    build_bin("slopctl");
+    build_bin("mock_claude");
+    let mock = cargo_bin("mock_claude");
+    let slopctl = cargo_bin("slopctl");
+    let home = libsloptest::tempfile::tempdir().unwrap();
+    let Some(env) = TestEnv::new_full(
+        Some(&[mock.to_str().unwrap()]),
+        Some(slopctl.to_str().unwrap()),
+        Some(&home.path().to_path_buf()),
+    ) else {
         eprintln!("skipping: tmux is unavailable");
         return;
     };
+    // Keep the first pane booting until we close it. Accepting a second
+    // request alone would miss a lock held across the readiness wait.
+    env.append_config(&format!(
+        "\n[accounts.slow]\nexecutable = [{mock:?}, \"--mock-session-start=skip\"]\n"
+    ));
+    let _daemon = Daemon(Some(env.spawn_slopd()));
     let addr = start_mcp(env.socket_path(), None).await;
     let client = http_client();
     let (_, session) = initialize_at(&client, addr, None, "/mcp").await;
+    let session = session.as_deref();
+    let call = |id, name, args| call_tool_at(&client, addr, None, session, "/mcp", id, name, args);
 
-    let first = call_tool_at(
+    let args = json!({"account": "slow", "prompt": "slow start"});
+    let first = tool_payload(&call(160, "start_new_agent", args.clone()).await);
+    let first_id = first["request_id"].as_str().unwrap();
+    let slow = wait_for_request_pane(&client, addr, None, session, "/mcp", first_id).await;
+    let retry = tool_payload(&call(161, "start_new_agent", args).await);
+    assert_eq!(retry["request_reused"], true, "{retry}");
+    assert_eq!(retry["request_id"], first_id);
+
+    let second = tool_payload(&call(162, "start_new_agent", json!({"prompt": "fast start"})).await);
+    assert_eq!(second["status"], "pending", "{second}");
+    let started = wait_for_delivery(
         &client,
         addr,
         None,
-        session.as_deref(),
+        session,
         "/mcp",
-        160,
-        "start_new_agent",
-        json!({ "prompt": "::mock sleep 10s" }),
+        second["request_id"].as_str().unwrap(),
     )
     .await;
-    let first = tool_payload(&first);
-    assert_eq!(first["status"], "pending", "{first}");
+    assert_eq!(started["status"], "delivered", "{started}");
+    let source = started["pane_id"].as_str().unwrap();
+    assert_ne!(source, slow);
 
-    let blocked = call_tool_at(
-        &client,
-        addr,
-        None,
-        session.as_deref(),
-        "/mcp",
-        161,
-        "start_new_agent",
-        json!({ "prompt": "Actually use the corrected repository name" }),
-    )
-    .await;
-    assert_eq!(blocked["result"]["isError"], true, "{blocked}");
-    let blocked = tool_payload(&blocked);
-    assert_eq!(blocked["status"], "blocked_pending_agent", "{blocked}");
-    assert_eq!(blocked["request_id"], first["request_id"], "{blocked}");
-    let first_pane = wait_for_request_pane(
-        &client,
-        addr,
-        None,
-        session.as_deref(),
-        "/mcp",
-        first["request_id"].as_str().unwrap(),
-    )
-    .await;
-
-    assert!(
-        blocked["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("parallel=true")),
-        "{blocked}"
-    );
-
-    let overview = call_tool_at(
-        &client,
-        addr,
-        None,
-        session.as_deref(),
-        "/mcp",
-        162,
-        "get_work_overview",
-        json!({}),
-    )
-    .await;
-    let overview = tool_payload(&overview);
-    assert_eq!(overview["count"], 1, "{overview}");
-    assert_eq!(overview["panes"][0]["pane_id"], first_pane, "{overview}");
-
-    let parallel = call_tool_at(
-        &client,
-        addr,
-        None,
-        session.as_deref(),
-        "/mcp",
-        163,
-        "start_new_agent",
-        json!({
-            "prompt": "PARALLEL_AGENT_CANARY",
-            "parallel": true
-        }),
-    )
-    .await;
-    let parallel = wait_for_delivery(
-        &client,
-        addr,
-        None,
-        session.as_deref(),
-        "/mcp",
-        tool_payload(&parallel)["request_id"].as_str().unwrap(),
-    )
-    .await;
-    let parallel_pane = parallel["pane_id"].as_str().unwrap().to_string();
-    assert_ne!(parallel_pane, first_pane, "{parallel}");
-
-    for (id, pane_id) in [(164, first_pane), (165, parallel_pane)] {
-        let closed = call_tool_at(
-            &client,
-            addr,
-            None,
-            session.as_deref(),
-            "/mcp",
-            id,
-            "close_agent",
-            json!({ "pane_id": pane_id }),
+    let fork = tool_payload(
+        &call(
+            163,
+            "fork_agent",
+            json!({"pane_id": source, "prompt": "fork"}),
         )
-        .await;
-        assert_eq!(tool_payload(&closed)["closed"], true, "{closed}");
-    }
+        .await,
+    );
+    let forked = wait_for_delivery(
+        &client,
+        addr,
+        None,
+        session,
+        "/mcp",
+        fork["request_id"].as_str().unwrap(),
+    )
+    .await;
+    assert_eq!(forked["status"], "delivered", "{forked}");
+    assert_ne!(forked["pane_id"], source);
+    let pending =
+        tool_payload(&call(164, "get_delivery_status", json!({"request_id": first_id})).await);
+    assert_eq!(pending["status"], "pending", "{pending}");
+    let closed = call(165, "close_agent", json!({"pane_id": slow})).await;
+    assert_eq!(tool_payload(&closed)["closed"], true, "{closed}");
 }
 
 #[tokio::test]
@@ -2132,7 +2094,7 @@ async fn natural_surface_returns_immediately_without_blocking() {
     let client = http_client();
     let (_, session) = initialize_at(&client, addr, None, "/mcp").await;
 
-    // Removed wait_seconds is strictly rejected by the schema.
+    // Removed arguments are rejected even for clients with a cached schema.
     for (id, name, args) in [
         (
             15,
@@ -2150,6 +2112,11 @@ async fn natural_surface_returns_immediately_without_blocking() {
             json!({ "pane_id": "%1", "prompt": "hi", "wait_seconds": 5 }),
         ),
         (18, "get_delivery_status", json!({ "wait_seconds": 5 })),
+        (
+            20,
+            "start_new_agent",
+            json!({ "prompt": "hi", "parallel": true }),
+        ),
     ] {
         let rejected = call_tool_at(
             &client,
