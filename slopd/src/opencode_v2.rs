@@ -78,110 +78,108 @@ pub fn launch_args(input: &[String]) -> Result<(u16, String, Vec<String>, bool),
     ))
 }
 
-/// A ready API session does not mean the TUI has mounted its composer. Before
-/// the first send, require an unsubmitted probe to appear in the alternate
-/// screen. This also excludes terminal echo before the TUI enters raw mode.
-/// The caller holds the pane's input lock and clears the probe before pasting.
+/// The API can be ready while the TUI is still discarding input. The plugin
+/// acknowledges first focus once per pane, including across daemon restarts.
 pub async fn wait_for_input(
     config: &libslop::SlopdConfig,
     pane: &str,
     deadline: tokio::time::Instant,
 ) -> Result<(), String> {
-    let probe = format!(
-        "slopd-ready-{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..8]
-    );
     let check = async {
         loop {
-            let mode = crate::tmux(config)
-                .args(["display-message", "-p", "-t", pane, "#{alternate_on}"])
+            let state = crate::tmux(config)
+                .args([
+                    "display-message",
+                    "-p",
+                    "-t",
+                    pane,
+                    "#{pane_dead} #{@slopd_opencode_input}",
+                ])
                 .output()
                 .await
                 .map_err(|e| e.to_string())?;
-            if !mode.status.success() {
-                return Err(format!(
-                    "OpenCode pane {pane} disappeared before input readiness"
-                ));
-            }
-            if mode.stdout == b"1\n" {
-                let clear = crate::tmux(config)
-                    .args([
-                        "send-keys",
-                        "-t",
-                        pane,
-                        "S-Home",
-                        "BSpace",
-                        "S-End",
-                        "BSpace",
-                    ])
-                    .status()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if !clear.success()
-                    || !crate::tmux_paste_text(config, pane, &probe)
-                        .await
-                        .map_err(|e| e.to_string())?
-                        .success()
-                {
-                    return Err(format!("could not probe OpenCode input in pane {pane}"));
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                let screen = crate::tmux(config)
-                    .args(["capture-pane", "-p", "-t", pane])
-                    .output()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if screen.status.success()
-                    && String::from_utf8_lossy(&screen.stdout).contains(&probe)
-                {
-                    return Ok(());
+            match state.stdout.as_slice() {
+                // Live panes launched by older slopd versions have no plugin.
+                b"0 ready\n" | b"0 \n" if state.status.success() => return Ok(()),
+                b"0 pending\n" if state.status.success() => {}
+                _ => {
+                    return Err(format!(
+                        "OpenCode pane {pane} unavailable before input readiness"
+                    ));
                 }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     };
-    let result = tokio::time::timeout_at(deadline, check)
+    tokio::time::timeout_at(deadline, check)
         .await
-        .unwrap_or_else(|_| {
-            Err(format!(
-                "timed out waiting for OpenCode input in pane {pane}"
-            ))
-        });
-    // Never submit the probe, including when startup fails or times out.
-    let _ = crate::tmux(config)
-        .args([
-            "send-keys",
-            "-t",
-            pane,
-            "S-Home",
-            "BSpace",
-            "S-End",
-            "BSpace",
-        ])
-        .status()
-        .await;
-    result
+        .map_err(|_| format!("timed out waiting for OpenCode input plugin in pane {pane}"))?
+}
+
+fn input_plugin() -> std::io::Result<tempfile::TempDir> {
+    let plugin = tempfile::Builder::new()
+        .prefix("slopd-opencode-")
+        .tempdir_in(libslop::runtime_dir())?;
+    std::fs::write(
+        plugin.path().join("package.json"),
+        r#"{"name":"slopd-opencode-input","version":"1.0.0","type":"module","exports":{"./tui":"./tui.js"}}"#,
+    )?;
+    std::fs::write(
+        plugin.path().join("tui.js"),
+        include_str!("opencode_input.js"),
+    )?;
+    Ok(plugin)
 }
 
 /// Keep managed panes on one visible conversation by default, without dropping
 /// other CLI overrides or an explicit per-launch choice to enable tabs.
-fn cli_config(content: Option<&str>) -> Result<String, String> {
+fn cli_config(content: Option<&str>) -> Result<Value, String> {
     let mut config: Value = match content.filter(|value| !value.trim().is_empty()) {
         Some(content) => json5::from_str(content)
             .map_err(|_| "OPENCODE_CLI_CONFIG_CONTENT must be a JSON object".to_string())?,
         None => json!({}),
     };
-    let config = config
+    let overrides = config
         .as_object_mut()
         .ok_or("OPENCODE_CLI_CONFIG_CONTENT must be a JSON object")?;
-    let tabs = config.entry("tabs").or_insert_with(|| json!({}));
+    let tabs = overrides.entry("tabs").or_insert_with(|| json!({}));
     let tabs = tabs
         .as_object_mut()
         .ok_or("OPENCODE_CLI_CONFIG_CONTENT.tabs must be an object")?;
     if !tabs.contains_key("mode") && !tabs.contains_key("enabled") {
         tabs.insert("mode".into(), json!("off"));
     }
-    serde_json::to_string(config).map_err(|e| e.to_string())
+    Ok(config)
+}
+
+// OpenCode merges objects but replaces arrays. Inherit the saved plugin list
+// only when the launch did not already override it (including with []).
+fn add_input_plugin(
+    config: &mut Value,
+    saved: &Path,
+    plugin: &Path,
+    session: &str,
+) -> Result<(), String> {
+    if config.get("plugins").is_none() {
+        let saved = std::fs::read_to_string(saved)
+            .ok()
+            .and_then(|text| json5::from_str::<Value>(&text).ok());
+        config["plugins"] = saved
+            .and_then(|value| value.get("plugins").cloned())
+            .filter(Value::is_array)
+            .unwrap_or_else(|| json!([]));
+    }
+    config["plugins"]
+        .as_array_mut()
+        .ok_or("OPENCODE_CLI_CONFIG_CONTENT.plugins must be an array")?
+        .push(json!({
+            "package": plugin,
+            "options": {
+                "sessionID": session,
+                "readyOption": libslop::TmuxOption::SlopdOpencodeInput.as_str(),
+            }
+        }));
+    Ok(())
 }
 
 // Keep diagnostics visible in the pane. A SQLite error can straddle reads,
@@ -248,7 +246,17 @@ pub async fn run(
 ) -> Result<i32, String> {
     let token = std::env::var("SLOPD_OPENCODE_TOKEN").map_err(|e| e.to_string())?;
     let program = command.first().ok_or("missing OpenCode executable")?;
-    let cli_config = cli_config(std::env::var("OPENCODE_CLI_CONFIG_CONTENT").ok().as_deref())?;
+    let mut cli_config = cli_config(std::env::var("OPENCODE_CLI_CONFIG_CONTENT").ok().as_deref())?;
+    let config_dir = std::env::var_os("OPENCODE_CONFIG_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| libslop::config_dir().join("opencode"));
+    let plugin = input_plugin().map_err(|e| format!("could not prepare input plugin: {e}"))?;
+    add_input_plugin(
+        &mut cli_config,
+        &config_dir.join("cli.json"),
+        plugin.path(),
+        session,
+    )?;
     let mut command_line = Command::new(program);
     command_line
         .args(server_args)
@@ -291,7 +299,7 @@ pub async fn run(
     let mut tui = Command::new(program)
         .args(&command[1..])
         .args(["--server", &url, "--session", session])
-        .env("OPENCODE_CLI_CONFIG_CONTENT", cli_config)
+        .env("OPENCODE_CLI_CONFIG_CONTENT", cli_config.to_string())
         .env_remove("SLOPD_OPENCODE_TOKEN")
         .env("OPENCODE_PASSWORD", token)
         .kill_on_drop(true)
@@ -493,18 +501,15 @@ mod tests {
     #[test]
     fn managed_cli_defaults_preserve_overrides() {
         for content in [None, Some(""), Some("  "), Some("{}")] {
-            assert_eq!(cli_config(content).unwrap(), r#"{"tabs":{"mode":"off"}}"#);
+            assert_eq!(cli_config(content).unwrap(), json!({"tabs":{"mode":"off"}}));
         }
-        let config: Value = serde_json::from_str(
-            &cli_config(Some(
-                r#"{
+        let config = cli_config(Some(
+            r#"{
             // OpenCode accepts comments and trailing commas in CLI overrides.
             "tabs": {"layout": "vertical",},
             "plugins": ["monitor"], "session": {"thinking": "hide"},
         }"#,
-            ))
-            .unwrap(),
-        )
+        ))
         .unwrap();
         assert_eq!(
             config,
@@ -519,10 +524,32 @@ mod tests {
             json!({"enabled":false}),
         ] {
             let original = json!({"tabs":tabs});
-            let actual: Value =
-                serde_json::from_str(&cli_config(Some(&original.to_string())).unwrap()).unwrap();
+            let actual = cli_config(Some(&original.to_string())).unwrap();
             assert_eq!(actual, original);
         }
+    }
+
+    #[test]
+    fn input_plugin_respects_launch_plugin_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join("cli.json");
+        std::fs::write(&saved, r#"{"plugins": ["saved",],}"#).unwrap();
+        let custom = json!({"package":"custom","options":{"enabled":true}});
+        for (mut config, expected) in [
+            (json!({}), json!(["saved"])),
+            (json!({"plugins":[]}), json!([])),
+            (json!({"plugins":[custom]}), json!([custom])),
+        ] {
+            add_input_plugin(&mut config, &saved, dir.path(), "ses_original").unwrap();
+            let plugin = config["plugins"].as_array_mut().unwrap().pop().unwrap();
+            assert_eq!(plugin["package"], json!(dir.path()));
+            assert_eq!(plugin["options"]["sessionID"], "ses_original");
+            assert_eq!(config["plugins"], expected);
+        }
+        let mut invalid = json!({"plugins":"do-not-print"});
+        let error = add_input_plugin(&mut invalid, &saved, dir.path(), "ses_original").unwrap_err();
+        assert!(error.contains("OPENCODE_CLI_CONFIG_CONTENT.plugins"));
+        assert!(!error.contains("do-not-print"));
     }
 
     #[test]

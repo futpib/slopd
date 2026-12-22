@@ -5449,6 +5449,10 @@ async fn spawn_pane_with_env(
                 let token = uuid::Uuid::new_v4().to_string();
                 for (key, value) in [
                     (libslop::TmuxOption::SlopdOpencodeVersion, "2".to_string()),
+                    (
+                        libslop::TmuxOption::SlopdOpencodeInput,
+                        "pending".to_string(),
+                    ),
                     (libslop::TmuxOption::SlopdOpencodeToken, token.clone()),
                     (libslop::TmuxOption::SlopdSessionId, session.clone()),
                 ] {
@@ -8087,11 +8091,9 @@ async fn handle_request(
             );
             let backend_name = state.runtime().backend().canonical_executable();
 
-            // OpenCode lifecycle and composer insertion use its embedded HTTP
-            // server, but submission is a real Enter in the pane. This is one
-            // generic path for every input: OpenCode's own TUI decides whether
-            // it is a normal prompt, built-in slash command, configured command,
-            // or anything added in a future release.
+            // Both OpenCode versions submit with a real Enter in the pane.
+            // The TUI interprets the text as a prompt, built-in slash command,
+            // or configured command.
             if let SendTransport::Opencode(oc) = &send_transport {
                 if interrupt && let Err(e) = oc.client.abort(&oc.session_id).await {
                     warn!("opencode abort failed for pane {}: {}", pane_id, e);

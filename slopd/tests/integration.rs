@@ -18729,8 +18729,8 @@ fn opencode_v2_tabs_default_and_launch_overrides() {
     build_bin("mock_opencode");
     let env = TestEnv::new_full(None, None, None).expect("tmux required");
     env.append_config(&format!(
-        "\n[accounts.oc]\nbackend = \"opencode\"\nexecutable = [{:?}, \"--mock-v2\"]\n",
-        cargo_bin("mock_opencode").to_str().unwrap(),
+        "\n[accounts.oc]\nbackend = \"opencode\"\nconfig_dir = {:?}\nexecutable = [{:?}, \"--mock-v2\"]\n",
+        env.config_dir.path(), cargo_bin("mock_opencode").to_str().unwrap(),
     ));
     let slopd = env.spawn_slopd();
     let settings = serde_json::json!({"session":{"thinking":"hide"},"tabs":{"layout":"vertical"}});
@@ -18779,8 +18779,14 @@ fn opencode_v2_tabs_default_and_launch_overrides() {
                 .map(|line| serde_json::from_str(line).unwrap())
                 .collect();
             if let Some(tui) = records.iter().find(|record| record["role"] == "tui") {
-                let actual: serde_json::Value =
+                let mut actual: serde_json::Value =
                     serde_json::from_str(tui["cli_config"].as_str().unwrap()).unwrap();
+                let plugins = actual.as_object_mut().unwrap().remove("plugins").unwrap();
+                assert_eq!(plugins.as_array().unwrap().len(), 1);
+                assert_eq!(
+                    plugins[0]["options"]["readyOption"],
+                    "@slopd_opencode_input"
+                );
                 assert_eq!(actual, expected);
                 let server = records
                     .iter()
@@ -18811,6 +18817,61 @@ fn opencode_v2_tabs_default_and_launch_overrides() {
         }
         assert!(env.slopctl(&["kill", &pane]).status.success());
     }
+    kill_slopd(slopd);
+}
+
+#[test]
+fn opencode_v2_missing_focus_leaves_draft_untouched() {
+    build_bin("slopctl");
+    build_bin("mock_opencode");
+    let env = TestEnv::new_full(None, None, None).expect("tmux required");
+    env.append_config(&format!(
+        "\n[accounts.oc]\nbackend = \"opencode\"\nconfig_dir = {:?}\nexecutable = [{:?}, \"--mock-v2\"]\n",
+        env.config_dir.path(), cargo_bin("mock_opencode").to_str().unwrap(),
+    ));
+    let slopd = env.spawn_slopd();
+    let log = env.config_dir.path().join("input.jsonl");
+    let run = env.slopctl_raw(&[
+        "run",
+        "--account",
+        "oc",
+        "--env",
+        "MOCK_OPENCODE_NO_FOCUS=1",
+        "--env",
+        &format!("MOCK_OPENCODE_INPUT_LOG={}", log.display()),
+    ]);
+    assert!(run.status.success(), "{run:?}");
+    let pane = String::from_utf8(run.stdout).unwrap().trim().to_string();
+    let keys = |key: &str| {
+        assert!(
+            env.tmux
+                .tmux()
+                .args(["send-keys", "-t", &pane, key])
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    keys("unfinished draft");
+    let result = env.slopctl(&["send", &pane, "must not arrive", "--timeout", "1"]);
+    assert!(!result.status.success(), "{result:?}");
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("OpenCode input plugin"),
+        "{result:?}"
+    );
+
+    // Submit the draft manually. Even a temporary paste or clearing keystroke
+    // during the timeout would corrupt it.
+    keys("Enter");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while std::fs::read_to_string(&log).unwrap_or_default().is_empty() {
+        assert!(Instant::now() < deadline, "draft was lost");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        std::fs::read_to_string(log).unwrap(),
+        "\"unfinished draft\"\n"
+    );
     kill_slopd(slopd);
 }
 

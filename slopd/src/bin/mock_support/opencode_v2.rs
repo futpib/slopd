@@ -240,6 +240,27 @@ fn tui(server: &str, session: &str) {
             libc::tcflush(0, libc::TCIFLUSH);
         }
     }
+    // Model the TUI plugin separately from the earlier API readiness event.
+    let plugin = config["plugins"].as_array().unwrap().last().unwrap();
+    assert_eq!(plugin["options"]["sessionID"], session);
+    let path = std::path::Path::new(plugin["package"].as_str().unwrap());
+    assert!(path.join("package.json").is_file() && path.join("tui.js").is_file());
+    if std::env::var_os("MOCK_OPENCODE_NO_FOCUS").is_none() {
+        assert!(
+            std::process::Command::new("tmux")
+                .args([
+                    "set-option",
+                    "-p",
+                    "-t",
+                    &std::env::var("TMUX_PANE").unwrap(),
+                    plugin["options"]["readyOption"].as_str().unwrap(),
+                    "ready"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
     println!("mock OpenCode v2 session={session} tabs={mode}");
     std::io::stdout().flush().unwrap();
     let mut input = Vec::new();

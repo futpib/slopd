@@ -93,7 +93,7 @@ impl Live {
                 "models":{"test":{"name":"Test","limit":{"context":32768,"output":1024}}}}}
         }).to_string()).unwrap();
         fs::write(sandbox.path("slopd.toml"), format!(
-            "config_dir = {}\ndefault_account = \"oc\"\n[tmux]\nsocket = {}\n[run]\nslopctl = {}\nstart_directory = {}\n[accounts.oc]\nbackend = \"opencode\"\nexecutable = {}\n[backup]\nauto_backup = false\nauto_restore = false\n",
+            "config_dir = {}\ndefault_account = \"oc\"\n[tmux]\nsocket = {}\nstart_server = true\n[run]\nslopctl = {}\nstart_directory = {}\n[accounts.oc]\nbackend = \"opencode\"\nexecutable = {}\n[backup]\nauto_backup = false\nauto_restore = false\n",
             json!(sandbox.path("claude")), json!(sandbox.path("tmux.sock")), json!(cargo_bin("slopctl")),
             json!(sandbox.root.path()), if v2 { json!(["env", binary]) } else { json!(binary) })).unwrap();
         Self {
@@ -503,11 +503,27 @@ fn opencode_live_native_session_switch() {
     live.start_tmux();
     live.start_daemon();
     let cli_config = live.sandbox.path("config/opencode/cli.json");
-    let saved_config = "{\"animations\":false,\"session\":{\"sidebar\":\"show\"}}\n";
+    let plugin = live.sandbox.path("user-plugin");
+    let saved_config = json!({
+        "animations": false,
+        "session": {"sidebar": "show"},
+        "plugins": [{"package": plugin}],
+    })
+    .to_string();
     let tabs_on = "OPENCODE_CLI_CONFIG_CONTENT={\"tabs\":{\"mode\":\"on\"}}";
     let saved_tabs = if v2 {
         fs::create_dir_all(cli_config.parent().unwrap()).unwrap();
-        fs::write(&cli_config, saved_config).unwrap();
+        fs::create_dir(&plugin).unwrap();
+        fs::write(plugin.join("package.json"), r#"{"name":"user-plugin","version":"1.0.0","type":"module","exports":{"./tui":"./tui.js"}}"#).unwrap();
+        fs::write(plugin.join("tui.js"), r#"
+            import { Plugin } from "@opencode/plugin/tui"
+            import { writeFileSync } from "node:fs"
+            export default Plugin.define({
+              id: "test.user.plugin",
+              setup() { writeFileSync(process.env.OPENCODE_TEST_HOME + "/loaded-" + process.env.TMUX_PANE, "") },
+            })
+        "#).unwrap();
+        fs::write(&cli_config, &saved_config).unwrap();
         live.pane = live.cli(&["run", "--ready-timeout", "60", "--env", tabs_on]);
         live.bind_api();
         let seed = live.session(&live.pane);
@@ -540,6 +556,17 @@ fn opencode_live_native_session_switch() {
         &live.pane,
         "SLOPD_COLD_START: reply once without tools.",
     ]);
+    if v2 {
+        assert_eq!(live.option(&live.pane, "@slopd_opencode_input"), "ready");
+        assert!(
+            live.sandbox
+                .root
+                .path()
+                .join(format!("loaded-{}", live.pane))
+                .is_file(),
+            "saved CLI plugin did not load"
+        );
+    }
     wait("cold-start prompt reaching provider", 30, || {
         live.provider
             .requests

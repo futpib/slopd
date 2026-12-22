@@ -258,6 +258,8 @@ pub enum TmuxOption {
     SlopdOpencodeToken,
     /// OpenCode wire protocol version, retained across daemon restarts.
     SlopdOpencodeVersion,
+    /// First composer focus reported by the managed OpenCode 2 TUI plugin.
+    SlopdOpencodeInput,
     /// For Grok panes: the private leader socket shared by the visible TUI and
     /// slopd's ACP sidecar.
     SlopdGrokLeaderSocket,
@@ -279,6 +281,7 @@ impl TmuxOption {
             TmuxOption::SlopdOpencodePort => "@slopd_opencode_port",
             TmuxOption::SlopdOpencodeToken => "@slopd_opencode_token",
             TmuxOption::SlopdOpencodeVersion => "@slopd_opencode_version",
+            TmuxOption::SlopdOpencodeInput => "@slopd_opencode_input",
             TmuxOption::SlopdGrokLeaderSocket => "@slopd_grok_leader_socket",
         }
     }

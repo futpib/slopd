@@ -1279,15 +1279,20 @@ and `--session`. Each v2 pane has its own authentication token and pipe lease:
 the server survives a daemon restart and stops when its pane owner exits,
 including after loss of the tmux server.
 
-Before the first v2 send, slopd checks that the terminal composer accepts input;
-API readiness alone can precede plugin loading and discard an early prompt.
-The check never submits its temporary text and uses the send timeout if the
-composer cannot become ready.
+The v2 API can become ready before the TUI accepts input. A bundled TUI
+plugin sets the pane option `@slopd_opencode_input` to `ready` when the
+requested session has a focused editor and the submit command is available.
+The first send waits for this signal without typing or reading the screen.
+If the plugin does not report readiness within the send timeout, the draft
+stays untouched. The signal survives daemon restarts. Live panes launched
+before this plugin was added remain usable without the check.
 
 Managed v2 TUIs default to `tabs.mode = "off"`, so saved tabs from another pane
 do not appear beside the tracked conversation. This is a per-process
 `OPENCODE_CLI_CONFIG_CONTENT` overlay; it does not edit `cli.json` or saved tabs.
-Other CLI override fields are preserved, and an explicit `tabs.mode` or legacy
+slopd appends its plugin to the launch's `plugins` list, inheriting the list
+from `cli.json` when the launch omits it. Other CLI override fields are
+preserved, and an explicit `tabs.mode` or legacy
 `tabs.enabled` in that environment variable wins. For example, to enable tabs
 for one pane:
 
